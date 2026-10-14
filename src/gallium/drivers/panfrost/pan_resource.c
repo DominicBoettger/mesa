@@ -1164,8 +1164,14 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
        * care to map e.g. FBOs which the CPU probably won't touch */
       uint32_t flags = PAN_BO_DELAY_MMAP;
 
-      /* If the resource is never exported, we can make the BO private. */
-      if (template->bind & PIPE_BIND_SHARED)
+      /* A private BO (exclusive VM) can't be exported: panthor refuses it
+       * with EINVAL. Only buffers that aren't shared stay private: an image
+       * can be exported long after it was created without
+       * PIPE_BIND_SHARED (eglExportDMABUFImageMESA on a GL texture, as GTK
+       * does to hand a GL-rendered texture to its Vulkan renderer).
+       */
+      if ((template->bind & PIPE_BIND_SHARED) ||
+          template->target != PIPE_BUFFER)
          flags |= PAN_BO_SHAREABLE;
 
       char *res_label =
