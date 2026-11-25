@@ -10,10 +10,68 @@
 #include <vulkan/vulkan.h>
 
 #include "hwdef/volcanic_hw_utils.h"
-#include "pvr_descriptor_set.h"
+#include "pvr_bo.h"
+#include "pvr_entrypoints.h"
+#include "pvr_free_list.h"
+#include "pvr_instance.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_volcanic_private.h"
+#include "pvr_winsys.h"
+#include "util/u_atomic.h"
+#include "vk_alloc.h"
 #include "vk_log.h"
+#include "wsi_common.h"
+
+#define PVR_VOLCANIC_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
+#define PVR_VOLCANIC_GLOBAL_FREE_LIST_MAX_SIZE (256U * 1024U * 1024U)
+#define PVR_VOLCANIC_GLOBAL_FREE_LIST_GROW_SIZE (1U * 1024U * 1024U)
+#define PVR_VOLCANIC_GLOBAL_FREE_LIST_GROW_THRESHOLD 13U
+
+#define PVR_VOLCANIC_SUBALLOCATOR_SIZE (128U * 1024U)
+
+static VkResult pvr_volcanic_init_null_pages(struct pvr_device *device)
+{
+   const uint32_t size = device->ws->page_size;
+   VkResult result;
+
+   result = pvr_bo_alloc(device,
+                         device->heaps.general_heap,
+                         size,
+                         size,
+                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                         &device->null_state.zero_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   memset(device->null_state.zero_bo->bo->map, 0, size);
+
+   result = pvr_bo_alloc(device,
+                         device->heaps.general_heap,
+                         size,
+                         size,
+                         0,
+                         &device->null_state.null_bo);
+   if (result != VK_SUCCESS) {
+      pvr_bo_free(device, device->null_state.zero_bo);
+      device->null_state.zero_bo = NULL;
+      return result;
+   }
+
+   return VK_SUCCESS;
+}
+
+static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
+{
+   if (device->null_state.null_bo) {
+      pvr_bo_free(device, device->null_state.null_bo);
+      device->null_state.null_bo = NULL;
+   }
+   if (device->null_state.zero_bo) {
+      pvr_bo_free(device, device->null_state.zero_bo);
+      device->null_state.zero_bo = NULL;
+   }
+}
 
 VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                      const VkDeviceCreateInfo *pCreateInfo,
@@ -21,55 +79,165 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                      VkDevice *pDevice)
 {
    const struct pvr_device_info *dev_info = &pdevice->dev_info;
+   struct pvr_instance *instance = pdevice->instance;
+   struct vk_device_dispatch_table dispatch_table;
+   struct pvr_device *device;
+   struct pvr_winsys *ws;
+   VkResult result;
 
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
    assert(dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC);
 
-   (void)pAllocator;
-   (void)pDevice;
+   result = pvr_winsys_create(pdevice->render_path,
+                              pdevice->display_path,
+                              false,
+                              pAllocator ? pAllocator : &instance->vk.alloc,
+                              &ws);
+   if (result != VK_SUCCESS)
+      return result;
 
-   const uint32_t tile_x = PVR_GET_FEATURE_VALUE(dev_info, tile_size_x, 32U);
-   const uint32_t tile_y = PVR_GET_FEATURE_VALUE(dev_info, tile_size_y, 32U);
-   const uint32_t num_spus = volcanic_get_num_spus(dev_info);
-   const uint32_t num_clusters =
-      PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U);
-   const uint32_t mmu_version =
-      PVR_GET_FEATURE_VALUE(dev_info, mmu_version, VOLCANIC_MMU_VERSION);
+   device = vk_zalloc2(&instance->vk.alloc,
+                       pAllocator,
+                       sizeof(*device),
+                       8,
+                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!device) {
+      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_winsys_destroy;
+   }
 
-   pvr_finishme(
-      "Volcanic VkDevice creation for %s (%u.%u.%u.%u, %ux%u tiles, "
-      "%u SPUs / %u USC clusters, MMUv%u) requires Stage G2/G3 VDM/PPP CSB "
-      "emission and Volcanic USC ISA binary encoding in pco.",
-      dev_info->ident.public_name,
-      dev_info->ident.b,
-      dev_info->ident.v,
-      dev_info->ident.n,
-      dev_info->ident.c,
-      tile_x,
-      tile_y,
-      num_spus,
-      num_clusters,
-      mmu_version);
+   vk_device_dispatch_table_from_entrypoints(&dispatch_table,
+                                             &PVR_PER_ARCH(device_entrypoints),
+                                             true);
+   vk_device_dispatch_table_from_entrypoints(&dispatch_table,
+                                             &pvr_device_entrypoints,
+                                             false);
+   vk_device_dispatch_table_from_entrypoints(&dispatch_table,
+                                             &wsi_device_entrypoints,
+                                             false);
 
-   return vk_errorf(pdevice->instance,
-                    VK_ERROR_INCOMPATIBLE_DRIVER,
-                    "PowerVR Volcanic (%s) device creation is staged for "
-                    "live Stage G2/G3 bring-up",
-                    dev_info->ident.public_name);
+   result = vk_device_init(&device->vk,
+                           &pdevice->vk,
+                           &dispatch_table,
+                           pCreateInfo,
+                           pAllocator);
+   if (result != VK_SUCCESS)
+      goto err_free_device;
+
+   device->instance = instance;
+   device->pdevice = pdevice;
+   device->ws = ws;
+
+   vk_device_set_drm_fd(&device->vk, ws->render_fd);
+
+   if (ws->features.supports_threaded_submit)
+      vk_device_enable_threaded_submit(&device->vk);
+
+   ws->ops->get_heaps_info(ws, &device->heaps);
+
+   result = pvr_bo_store_create(device);
+   if (result != VK_SUCCESS)
+      goto err_vk_device_finish;
+
+   pvr_bo_suballocator_init(&device->suballoc_general,
+                            device->heaps.general_heap,
+                            device,
+                            PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   pvr_bo_suballocator_init(&device->suballoc_pds,
+                            device->heaps.pds_heap,
+                            device,
+                            PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   pvr_bo_suballocator_init(&device->suballoc_transfer,
+                            device->heaps.transfer_frag_heap,
+                            device,
+                            PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   pvr_bo_suballocator_init(&device->suballoc_usc,
+                            device->heaps.usc_heap,
+                            device,
+                            PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   pvr_bo_suballocator_init(&device->suballoc_vis_test,
+                            device->heaps.vis_test_heap,
+                            device,
+                            PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+
+   p_atomic_inc(&instance->active_device_count);
+
+   result = pvr_volcanic_init_null_pages(device);
+   if (result != VK_SUCCESS)
+      goto err_dec_device_count;
+
+   result = pvr_free_list_create(device,
+                                 PVR_VOLCANIC_GLOBAL_FREE_LIST_INITIAL_SIZE,
+                                 PVR_VOLCANIC_GLOBAL_FREE_LIST_MAX_SIZE,
+                                 PVR_VOLCANIC_GLOBAL_FREE_LIST_GROW_SIZE,
+                                 PVR_VOLCANIC_GLOBAL_FREE_LIST_GROW_THRESHOLD,
+                                 NULL,
+                                 &device->global_free_list);
+   if (result != VK_SUCCESS)
+      goto err_finish_null_pages;
+
+   simple_mtx_init(&device->tile_buffer_state.mtx, mtx_plain);
+   simple_mtx_init(&device->rs_mtx, mtx_plain);
+   list_inithead(&device->render_states);
+
+   result = pvr_volcanic_queues_create(device, pCreateInfo);
+   if (result != VK_SUCCESS)
+      goto err_free_list_destroy;
+
+   device->global_cmd_buffer_submit_count = 0;
+   device->global_queue_present_count = 0;
+
+   *pDevice = pvr_device_to_handle(device);
+   return VK_SUCCESS;
+
+err_free_list_destroy:
+   simple_mtx_destroy(&device->rs_mtx);
+   simple_mtx_destroy(&device->tile_buffer_state.mtx);
+   pvr_free_list_destroy(device->global_free_list);
+err_finish_null_pages:
+   pvr_volcanic_finish_null_pages(device);
+err_dec_device_count:
+   p_atomic_dec(&instance->active_device_count);
+   pvr_bo_suballocator_fini(&device->suballoc_vis_test);
+   pvr_bo_suballocator_fini(&device->suballoc_usc);
+   pvr_bo_suballocator_fini(&device->suballoc_transfer);
+   pvr_bo_suballocator_fini(&device->suballoc_pds);
+   pvr_bo_suballocator_fini(&device->suballoc_general);
+   pvr_bo_store_destroy(device);
+err_vk_device_finish:
+   vk_device_finish(&device->vk);
+err_free_device:
+   vk_free2(&instance->vk.alloc, pAllocator, device);
+err_winsys_destroy:
+   pvr_winsys_destroy(ws);
+   return result;
 }
 
 void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
                                   const VkAllocationCallbacks *pAllocator)
 {
-   (void)device;
-   (void)pAllocator;
-}
+   if (!device)
+      return;
 
-void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
-   struct pvr_descriptor_set_layout *layout,
-   struct pvr_descriptor_set *set)
-{
-   (void)layout;
-   (void)set;
-   pvr_finishme("Volcanic immutable sampler descriptor writes pending Stage G3");
+   pvr_volcanic_queues_destroy(device);
+
+   pvr_device_free_tile_buffer_state(device);
+   simple_mtx_destroy(&device->tile_buffer_state.mtx);
+   simple_mtx_destroy(&device->rs_mtx);
+
+   pvr_free_list_destroy(device->global_free_list);
+   pvr_volcanic_finish_null_pages(device);
+
+   pvr_bo_suballocator_fini(&device->suballoc_vis_test);
+   pvr_bo_suballocator_fini(&device->suballoc_usc);
+   pvr_bo_suballocator_fini(&device->suballoc_transfer);
+   pvr_bo_suballocator_fini(&device->suballoc_pds);
+   pvr_bo_suballocator_fini(&device->suballoc_general);
+
+   pvr_bo_store_destroy(device);
+   pvr_winsys_destroy(device->ws);
+   p_atomic_dec(&device->instance->active_device_count);
+
+   vk_device_finish(&device->vk);
+   vk_free2(&device->instance->vk.alloc, pAllocator, device);
 }

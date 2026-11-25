@@ -291,6 +291,7 @@ pvr_dev_query_heap_info_get(struct drm_pvr_ioctl_dev_query_args *args)
 {
    struct drm_pvr_dev_query_heap_info *heap_info =
       (struct drm_pvr_dev_query_heap_info *)args->pointer;
+   struct drm_pvr_heap heaps[DRM_PVR_HEAP_COUNT];
 
    if (!heap_info)
       goto dev_query_heap_info_set_size;
@@ -301,11 +302,17 @@ pvr_dev_query_heap_info_get(struct drm_pvr_ioctl_dev_query_args *args)
       goto dev_query_heap_info_set_size;
    }
 
-   if (heap_info->heaps.count > ARRAY_SIZE(pvr_heaps))
-      heap_info->heaps.count = ARRAY_SIZE(pvr_heaps);
+   memcpy(heaps, pvr_heaps, sizeof(heaps));
+   if (device_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      /* Stage G1 Volcanic kernel contract reports RGNHDR heap size = 0. */
+      heaps[DRM_PVR_HEAP_RGNHDR].size = 0;
+   }
+
+   if (heap_info->heaps.count > ARRAY_SIZE(heaps))
+      heap_info->heaps.count = ARRAY_SIZE(heaps);
 
    memcpy((void *)heap_info->heaps.array,
-          pvr_heaps,
+          heaps,
           heap_info->heaps.stride * heap_info->heaps.count);
 
 dev_query_heap_info_set_size:
@@ -549,6 +556,16 @@ static void init_overrides(void)
       num_quirks = count_elems(quirk_list, delims);
       quirks = malloc(num_quirks * sizeof(*quirks));
       u32_str_list_to_array(quirk_list, delims, num_quirks, quirks);
+   } else if (device_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      static const uint32_t volcanic_default_quirks[] = {
+         65104U, 69700U, 74812U, 77899U,
+      };
+      num_quirks = ARRAY_SIZE(volcanic_default_quirks);
+      quirks = malloc(sizeof(volcanic_default_quirks));
+      if (quirks)
+         memcpy(quirks, volcanic_default_quirks, sizeof(volcanic_default_quirks));
+      else
+         num_quirks = 0;
    }
 
    const char *enhancement_list =

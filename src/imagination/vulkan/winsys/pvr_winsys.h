@@ -205,6 +205,20 @@ struct pvr_winsys_render_ctx_create_info {
             uint64_t vdm_ctx_resume_task2;
          } geom_state[2];
       } rogue;
+      struct pvr_volcanic_winsys_render_ctx_static_state {
+         uint64_t vdm_ctx_state_base_addr;
+         uint64_t geom_ctx_state_base_addr;
+
+         struct {
+            uint64_t vdm_ctx_store_task0;
+            uint32_t vdm_ctx_store_task1;
+            uint64_t vdm_ctx_store_task2;
+
+            uint64_t vdm_ctx_resume_task0;
+            uint32_t vdm_ctx_resume_task1;
+            uint64_t vdm_ctx_resume_task2;
+         } geom_state[2];
+      } volcanic;
    } static_state;
 };
 
@@ -227,6 +241,17 @@ struct pvr_winsys_compute_ctx_create_info {
          uint64_t cdm_ctx_resume_pds0;
          uint64_t cdm_ctx_resume_pds0_b;
       } rogue;
+      struct pvr_volcanic_winsys_compute_ctx_static_state {
+         uint64_t cdm_ctx_store_pds0;
+         uint64_t cdm_ctx_store_pds0_b;
+         uint32_t cdm_ctx_store_pds1;
+
+         uint64_t cdm_ctx_terminate_pds;
+         uint32_t cdm_ctx_terminate_pds1;
+
+         uint64_t cdm_ctx_resume_pds0;
+         uint64_t cdm_ctx_resume_pds0_b;
+      } volcanic;
    } static_state;
 };
 

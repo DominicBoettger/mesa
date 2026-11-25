@@ -154,3 +154,15 @@ struct pvr_format_table PVR_PER_ARCH(get_format_table)(void)
       .count = ARRAY_SIZE(pvr_volcanic_format_table),
    };
 }
+
+uint32_t PVR_PER_ARCH(get_tex_format)(VkFormat vk_format)
+{
+   const enum pipe_format pformat = vk_format_to_pipe_format(vk_format);
+
+   if (pformat < ARRAY_SIZE(pvr_volcanic_format_table) &&
+       pvr_volcanic_format_table[pformat].bind != 0) {
+      return pvr_volcanic_format_table[pformat].tex_format;
+   }
+
+   return VOLCANIC_TEXSTATE_FORMAT_INVALID;
+}

@@ -11,6 +11,7 @@ pvr_entrypoints = custom_target(
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'pvr',
     '--device-prefix', 'pvr_rogue',
+    '--device-prefix', 'pvr_volcanic',
     vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
@@ -143,9 +144,15 @@ rogue_files = files(
 )
 
 volcanic_files = files(
+  'volcanic/pvr_volcanic_cmd_buffer.c',
   'volcanic/pvr_volcanic_csb.c',
+  'volcanic/pvr_volcanic_descriptor_set.c',
   'volcanic/pvr_volcanic_device.c',
   'volcanic/pvr_volcanic_formats.c',
+  'volcanic/pvr_volcanic_image.c',
+  'volcanic/pvr_volcanic_pass.c',
+  'volcanic/pvr_volcanic_pipeline.c',
+  'volcanic/pvr_volcanic_queue.c',
 )
 
 powervr_per_arch_libs = []

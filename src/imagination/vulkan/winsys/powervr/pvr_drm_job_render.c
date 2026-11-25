@@ -148,35 +148,66 @@ static void pvr_drm_render_ctx_static_state_init(
    uint8_t *stream_ptr_start,
    uint32_t *stream_len_ptr)
 {
-   /* TODO: handle non-rogue GPUs */
-   assert(arch == PVR_DEVICE_ARCH_ROGUE);
-   struct pvr_rogue_winsys_render_ctx_static_state *ws_static_state =
-      &create_info->static_state.rogue;
-
    uint64_t *stream_ptr = (uint64_t *)stream_ptr_start;
 
    /* Leave space for stream header. */
    stream_ptr++;
 
-   *stream_ptr++ = ws_static_state->vdm_ctx_state_base_addr;
-   /* geom_reg_vdm_context_state_resume_addr is unused and zeroed. */
-   *stream_ptr++ = 0;
-   *stream_ptr++ = ws_static_state->geom_ctx_state_base_addr;
+   switch (arch) {
+   case PVR_DEVICE_ARCH_ROGUE: {
+      struct pvr_rogue_winsys_render_ctx_static_state *ws_static_state =
+         &create_info->static_state.rogue;
 
-   for (uint32_t i = 0; i < ARRAY_SIZE(ws_static_state->geom_state); i++) {
-      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task0;
-      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task1;
-      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task2;
-      /* {store, resume}_task{3, 4} are unused and zeroed. */
+      *stream_ptr++ = ws_static_state->vdm_ctx_state_base_addr;
+      /* geom_reg_vdm_context_state_resume_addr is unused and zeroed. */
       *stream_ptr++ = 0;
-      *stream_ptr++ = 0;
+      *stream_ptr++ = ws_static_state->geom_ctx_state_base_addr;
 
-      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task0;
-      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task1;
-      *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task2;
-      /* {store, resume}_task{3, 4} are unused and zeroed. */
+      for (uint32_t i = 0; i < ARRAY_SIZE(ws_static_state->geom_state); i++) {
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task0;
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task1;
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task2;
+         /* {store, resume}_task{3, 4} are unused and zeroed. */
+         *stream_ptr++ = 0;
+         *stream_ptr++ = 0;
+
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task0;
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task1;
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task2;
+         /* {store, resume}_task{3, 4} are unused and zeroed. */
+         *stream_ptr++ = 0;
+         *stream_ptr++ = 0;
+      }
+      break;
+   }
+   case PVR_DEVICE_ARCH_VOLCANIC: {
+      struct pvr_volcanic_winsys_render_ctx_static_state *ws_static_state =
+         &create_info->static_state.volcanic;
+
+      *stream_ptr++ = ws_static_state->vdm_ctx_state_base_addr;
+      /* geom_reg_vdm_context_state_resume_addr is unused and zeroed. */
       *stream_ptr++ = 0;
-      *stream_ptr++ = 0;
+      *stream_ptr++ = ws_static_state->geom_ctx_state_base_addr;
+
+      for (uint32_t i = 0; i < ARRAY_SIZE(ws_static_state->geom_state); i++) {
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task0;
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task1;
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_store_task2;
+         /* {store, resume}_task{3, 4} are unused and zeroed. */
+         *stream_ptr++ = 0;
+         *stream_ptr++ = 0;
+
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task0;
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task1;
+         *stream_ptr++ = ws_static_state->geom_state[i].vdm_ctx_resume_task2;
+         /* {store, resume}_task{3, 4} are unused and zeroed. */
+         *stream_ptr++ = 0;
+         *stream_ptr++ = 0;
+      }
+      break;
+   }
+   default:
+      UNREACHABLE("Unsupported device architecture");
    }
 
    *stream_len_ptr = ((uint8_t *)stream_ptr - stream_ptr_start);

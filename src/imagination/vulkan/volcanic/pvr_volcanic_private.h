@@ -1,0 +1,163 @@
+/*
+ * Copyright © 2026 Omamobile Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef PVR_VOLCANIC_PRIVATE_H
+#define PVR_VOLCANIC_PRIVATE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+#include "pco/pco.h"
+#include "pvr_bo.h"
+#include "pvr_common.h"
+#include "pvr_csb.h"
+#include "pvr_device.h"
+#include "pvr_device_info.h"
+#include "pvr_macros.h"
+#include "pvr_types.h"
+#include "pvr_winsys.h"
+#include "util/list.h"
+#include "vk_command_buffer.h"
+#include "vk_object.h"
+#include "vk_pipeline_layout.h"
+
+struct pvr_volcanic_compute_ctx {
+   struct pvr_device *device;
+   struct pvr_winsys_compute_ctx *ws_ctx;
+   struct pvr_bo *context_state_bo;
+};
+
+struct pvr_volcanic_render_ctx {
+   struct pvr_device *device;
+   struct pvr_winsys_render_ctx *ws_ctx;
+   struct pvr_bo *vdm_callstack_bo;
+   struct pvr_bo *vdm_state_bo;
+   struct pvr_bo *geom_state_bo;
+};
+
+struct pvr_volcanic_transfer_ctx {
+   struct pvr_device *device;
+   struct pvr_winsys_transfer_ctx *ws_ctx;
+};
+
+struct pvr_volcanic_pipeline {
+   struct vk_object_base base;
+   enum pvr_pipeline_type type;
+   struct vk_pipeline_layout *layout;
+   VkPipelineCreateFlags2KHR pipeline_flags;
+
+   struct pco_target_info target_info;
+   bool binary_encoded;
+
+   union {
+      struct {
+         uint32_t workgroup_size[PVR_WORKGROUP_DIMENSIONS];
+         uint32_t subgroup_size;
+         uint32_t max_instances;
+         uint32_t shared_size;
+         uint32_t nir_instr_count;
+      } compute;
+      struct {
+         uint32_t stage_mask;
+         uint32_t vs_nir_instr_count;
+         uint32_t fs_nir_instr_count;
+         uint32_t color_attachment_count;
+         VkFormat color_formats[8];
+      } graphics;
+   };
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_pipeline,
+                               base,
+                               VkPipeline,
+                               VK_OBJECT_TYPE_PIPELINE)
+
+struct pvr_volcanic_render_pass {
+   struct vk_object_base base;
+   uint32_t attachment_count;
+   VkFormat *attachment_formats;
+   uint32_t subpass_count;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_render_pass,
+                               base,
+                               VkRenderPass,
+                               VK_OBJECT_TYPE_RENDER_PASS)
+
+struct pvr_volcanic_framebuffer {
+   struct vk_object_base base;
+   uint32_t width;
+   uint32_t height;
+   uint32_t layers;
+   uint32_t attachment_count;
+   struct pvr_image_view **attachments;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_framebuffer,
+                               base,
+                               VkFramebuffer,
+                               VK_OBJECT_TYPE_FRAMEBUFFER)
+
+struct pvr_volcanic_sub_cmd {
+   struct list_head link;
+   enum pvr_sub_cmd_type type;
+   struct pvr_csb control_stream;
+   uint32_t dispatch_count;
+   uint32_t draw_count;
+   uint32_t num_shared_regs;
+   bool uses_barrier;
+};
+
+struct pvr_volcanic_cmd_buffer {
+   struct vk_command_buffer vk;
+   struct pvr_device *device;
+
+   VkCommandBufferUsageFlags usage_flags;
+   VkResult status;
+
+   struct list_head sub_cmds;
+   struct list_head bo_list;
+
+   struct pvr_volcanic_sub_cmd *current_sub_cmd;
+   const struct pvr_volcanic_pipeline *compute_pipeline;
+   const struct pvr_volcanic_pipeline *gfx_pipeline;
+   const struct pvr_volcanic_render_pass *render_pass;
+   const struct pvr_volcanic_framebuffer *framebuffer;
+   bool in_render_pass;
+
+   uint8_t push_constants[PVR_MAX_PUSH_CONSTANTS_SIZE];
+   uint32_t push_constants_size;
+};
+
+VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,
+                       vk.base,
+                       VkCommandBuffer,
+                       VK_OBJECT_TYPE_COMMAND_BUFFER)
+
+VkResult pvr_volcanic_queues_create(struct pvr_device *device,
+                                    const VkDeviceCreateInfo *pCreateInfo);
+void pvr_volcanic_queues_destroy(struct pvr_device *device);
+
+VkResult pvr_volcanic_compute_ctx_create(
+   struct pvr_device *device,
+   enum pvr_winsys_ctx_priority priority,
+   struct pvr_volcanic_compute_ctx **ctx_out);
+void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx);
+
+VkResult pvr_volcanic_render_ctx_create(
+   struct pvr_device *device,
+   enum pvr_winsys_ctx_priority priority,
+   struct pvr_volcanic_render_ctx **ctx_out);
+void pvr_volcanic_render_ctx_destroy(struct pvr_volcanic_render_ctx *ctx);
+
+VkResult pvr_volcanic_transfer_ctx_create(
+   struct pvr_device *device,
+   enum pvr_winsys_ctx_priority priority,
+   struct pvr_volcanic_transfer_ctx **ctx_out);
+void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx);
+
+#endif /* PVR_VOLCANIC_PRIVATE_H */

@@ -1,0 +1,269 @@
+/*
+ * Copyright © 2026 Omamobile Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+
+#include "hwdef/volcanic_hw_defs.h"
+#include "pvr_buffer.h"
+#include "pvr_csb.h"
+#include "pvr_device.h"
+#include "pvr_entrypoints.h"
+#include "pvr_formats.h"
+#include "pvr_image.h"
+#include "pvr_macros.h"
+#include "pvr_physical_device.h"
+#include "pvr_sampler.h"
+#include "pvr_volcanic_csb.h"
+#include "util/u_math.h"
+#include "vk_format.h"
+#include "vk_log.h"
+#include "vk_object.h"
+
+static uint32_t pvr_volcanic_sampler_filter(VkFilter filter)
+{
+   switch (filter) {
+   case VK_FILTER_NEAREST:
+      return VOLCANIC_TEXSTATE_FILTER_POINT;
+   case VK_FILTER_LINEAR:
+      return VOLCANIC_TEXSTATE_FILTER_LINEAR;
+   default:
+      return VOLCANIC_TEXSTATE_FILTER_POINT;
+   }
+}
+
+static uint32_t pvr_volcanic_sampler_addr_mode(VkSamplerAddressMode mode)
+{
+   switch (mode) {
+   case VK_SAMPLER_ADDRESS_MODE_REPEAT:
+      return VOLCANIC_TEXSTATE_ADDRMODE_REPEAT;
+   case VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT:
+      return VOLCANIC_TEXSTATE_ADDRMODE_FLIP;
+   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:
+      return VOLCANIC_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+   case VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE:
+      return VOLCANIC_TEXSTATE_ADDRMODE_FLIP_ONCE_THEN_CLAMP;
+   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:
+      return VOLCANIC_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
+   default:
+      return VOLCANIC_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+   }
+}
+
+static uint32_t pvr_volcanic_textype_from_view(VkImageViewType view_type,
+                                               enum pvr_memlayout memlayout)
+{
+   if (memlayout == PVR_MEMLAYOUT_LINEAR)
+      return VOLCANIC_TEXSTATE_TEXTYPE_STRIDE;
+
+   switch (view_type) {
+   case VK_IMAGE_VIEW_TYPE_1D:
+   case VK_IMAGE_VIEW_TYPE_1D_ARRAY:
+      return VOLCANIC_TEXSTATE_TEXTYPE_1D;
+   case VK_IMAGE_VIEW_TYPE_3D:
+      return VOLCANIC_TEXSTATE_TEXTYPE_3D;
+   case VK_IMAGE_VIEW_TYPE_CUBE:
+   case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
+      return VOLCANIC_TEXSTATE_TEXTYPE_CUBE;
+   case VK_IMAGE_VIEW_TYPE_2D:
+   case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+   default:
+      return VOLCANIC_TEXSTATE_TEXTYPE_2D;
+   }
+}
+
+VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
+                                       const VkImageViewCreateInfo *pCreateInfo,
+                                       const VkAllocationCallbacks *pAllocator,
+                                       VkImageView *pView)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   const struct pvr_image *image;
+   struct pvr_image_view *iview;
+   uint64_t words[3] = { 0 };
+
+   iview = vk_image_view_create(&device->vk,
+                                pCreateInfo,
+                                pAllocator,
+                                sizeof(*iview));
+   if (!iview)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   image = pvr_image_view_get_image(iview);
+
+   const uint32_t texformat = pvr_arch_get_tex_format(pCreateInfo->format);
+   const struct pvr_image_plane *plane = &image->planes[0];
+   const uint32_t textype =
+      pvr_volcanic_textype_from_view(iview->vk.view_type, image->memlayout);
+
+   struct pvr_volcanic_tex_image_info tex_info = {
+      .width = MAX2(image->vk.extent.width, 1U),
+      .height = MAX2(image->vk.extent.height, 1U),
+      .depth = MAX2(image->vk.extent.depth, 1U),
+      .stride = MAX2(plane->physical_extent.width, 1U),
+      .texformat = texformat == VOLCANIC_TEXSTATE_FORMAT_INVALID
+                      ? VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8
+                      : texformat,
+      .textype = textype,
+      .num_mip_levels = MIN2(iview->vk.level_count, 15U),
+      .baselevel = MIN2(iview->vk.base_mip_level, 15U),
+      .mipmaps_present = image->vk.mip_levels > 1U,
+      .texaddr = PVR_DEV_ADDR_OFFSET(image->dev_addr,
+                                     iview->vk.base_array_layer *
+                                        plane->layer_size),
+   };
+
+   if (image->memlayout == PVR_MEMLAYOUT_LINEAR)
+      pvr_volcanic_pack_tex_stride_image_words(&tex_info, words);
+   else
+      pvr_volcanic_pack_tex_image_words(&tex_info, words);
+
+   for (unsigned i = 0; i < PVR_TEXTURE_STATE_MAX_ENUM; i++) {
+      iview->image_state[i].words[0] = words[0];
+      iview->image_state[i].words[1] = words[1];
+   }
+
+   *pView = pvr_image_view_to_handle(iview);
+   return VK_SUCCESS;
+}
+
+void PVR_PER_ARCH(DestroyImageView)(VkDevice _device,
+                                    VkImageView _iview,
+                                    const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VK_FROM_HANDLE(pvr_image_view, iview, _iview);
+
+   if (!iview)
+      return;
+
+   vk_image_view_destroy(&device->vk, pAllocator, &iview->vk);
+}
+
+VkResult PVR_PER_ARCH(CreateBufferView)(
+   VkDevice _device,
+   const VkBufferViewCreateInfo *pCreateInfo,
+   const VkAllocationCallbacks *pAllocator,
+   VkBufferView *pView)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VK_FROM_HANDLE(pvr_buffer, buffer, pCreateInfo->buffer);
+   struct pvr_buffer_view *bview;
+
+   bview = vk_buffer_view_create(&device->vk,
+                                 pCreateInfo,
+                                 pAllocator,
+                                 sizeof(*bview));
+   if (!bview)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const uint32_t texformat = pvr_arch_get_tex_format(pCreateInfo->format);
+   uint64_t words[3] = { 0 };
+   struct pvr_volcanic_tex_image_info tex_info = {
+      .width = MAX2((uint32_t)MIN2(bview->vk.elements, 16384U), 1U),
+      .height = 1U,
+      .depth = 1U,
+      .texformat = texformat == VOLCANIC_TEXSTATE_FORMAT_INVALID
+                      ? VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8
+                      : texformat,
+      .textype = VOLCANIC_TEXSTATE_TEXTYPE_BUFFER_LOOKUP,
+      .num_mip_levels = 1U,
+      .baselevel = 0U,
+      .mipmaps_present = false,
+      .texaddr = PVR_DEV_ADDR_OFFSET(buffer->dev_addr, pCreateInfo->offset),
+   };
+
+   pvr_volcanic_pack_tex_image_words(&tex_info, words);
+   bview->image_state.words[0] = words[0];
+   bview->image_state.words[1] = words[1];
+
+   *pView = pvr_buffer_view_to_handle(bview);
+   return VK_SUCCESS;
+}
+
+void PVR_PER_ARCH(DestroyBufferView)(VkDevice _device,
+                                     VkBufferView _bview,
+                                     const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VK_FROM_HANDLE(pvr_buffer_view, bview, _bview);
+
+   if (!bview)
+      return;
+
+   vk_buffer_view_destroy(&device->vk, pAllocator, &bview->vk);
+}
+
+VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
+                                     const VkSamplerCreateInfo *pCreateInfo,
+                                     const VkAllocationCallbacks *pAllocator,
+                                     VkSampler *pSampler)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   struct pvr_sampler *sampler;
+
+   sampler =
+      vk_sampler_create(&device->vk, pCreateInfo, pAllocator, sizeof(*sampler));
+   if (!sampler)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (pCreateInfo->compareEnable)
+      sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] =
+         pCreateInfo->compareOp;
+   else
+      sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP] =
+         VK_COMPARE_OP_NEVER;
+
+   pvr_csb_pack (&sampler->descriptor.words[0], TEXSTATE_SAMPLER_WORD0, word) {
+      word.magfilter = pvr_volcanic_sampler_filter(pCreateInfo->magFilter);
+      word.minfilter = pvr_volcanic_sampler_filter(pCreateInfo->minFilter);
+      word.mipfilter =
+         (pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR);
+      word.addrmode_u =
+         pvr_volcanic_sampler_addr_mode(pCreateInfo->addressModeU);
+      word.addrmode_v =
+         pvr_volcanic_sampler_addr_mode(pCreateInfo->addressModeV);
+      word.addrmode_w =
+         pvr_volcanic_sampler_addr_mode(pCreateInfo->addressModeW);
+      word.dadjust = VOLCANIC_TEXSTATE_DADJUST_ZERO_UINT;
+      word.anisoctl = VOLCANIC_TEXSTATE_ANISOCTL_DISABLED;
+      if (pCreateInfo->anisotropyEnable) {
+         if (pCreateInfo->maxAnisotropy >= 16.0f)
+            word.anisoctl = VOLCANIC_TEXSTATE_ANISOCTL_X16;
+         else if (pCreateInfo->maxAnisotropy >= 8.0f)
+            word.anisoctl = VOLCANIC_TEXSTATE_ANISOCTL_X8;
+         else if (pCreateInfo->maxAnisotropy >= 4.0f)
+            word.anisoctl = VOLCANIC_TEXSTATE_ANISOCTL_X4;
+         else if (pCreateInfo->maxAnisotropy >= 2.0f)
+            word.anisoctl = VOLCANIC_TEXSTATE_ANISOCTL_X2;
+      }
+      word.non_normalized_coords = pCreateInfo->unnormalizedCoordinates;
+      word.cemedge_dontfilter =
+         (pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
+   }
+
+   sampler->descriptor.words[1] = 0U;
+   sampler->descriptor.gather_words[0] = sampler->descriptor.words[0];
+   sampler->descriptor.gather_words[1] = 0U;
+
+   *pSampler = pvr_sampler_to_handle(sampler);
+   return VK_SUCCESS;
+}
+
+void PVR_PER_ARCH(DestroySampler)(VkDevice _device,
+                                  VkSampler _sampler,
+                                  const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VK_FROM_HANDLE(pvr_sampler, sampler, _sampler);
+
+   if (!sampler)
+      return;
+
+   vk_sampler_destroy(&device->vk, pAllocator, &sampler->vk);
+}

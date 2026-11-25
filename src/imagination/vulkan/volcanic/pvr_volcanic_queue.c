@@ -1,0 +1,508 @@
+/*
+ * Copyright © 2026 Omamobile Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+
+#include "hwdef/pvr_hw_utils.h"
+#include "hwdef/volcanic_hw_utils.h"
+#include "pvr_bo.h"
+#include "pvr_csb.h"
+#include "pvr_device.h"
+#include "pvr_entrypoints.h"
+#include "pvr_macros.h"
+#include "pvr_physical_device.h"
+#include "pvr_queue.h"
+#include "pvr_volcanic_csb.h"
+#include "pvr_volcanic_private.h"
+#include "pvr_winsys.h"
+#include "util/macros.h"
+#include "vk_alloc.h"
+#include "vk_log.h"
+#include "vk_queue.h"
+#include "vk_sync.h"
+#include "vk_util.h"
+
+static inline enum pvr_winsys_ctx_priority
+pvr_volcanic_winsys_priority(const VkQueueGlobalPriority priority)
+{
+   switch (priority) {
+   case VK_QUEUE_GLOBAL_PRIORITY_LOW:
+      return PVR_WINSYS_CTX_PRIORITY_LOW;
+   case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM:
+   default:
+      return PVR_WINSYS_CTX_PRIORITY_MEDIUM;
+   }
+}
+
+VkResult pvr_volcanic_compute_ctx_create(
+   struct pvr_device *device,
+   enum pvr_winsys_ctx_priority priority,
+   struct pvr_volcanic_compute_ctx **ctx_out)
+{
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   struct pvr_winsys_compute_ctx_create_info create_info = {
+      .priority = priority,
+   };
+   struct pvr_volcanic_compute_ctx *ctx;
+   VkResult result;
+
+   ctx = vk_zalloc(&device->vk.alloc,
+                   sizeof(*ctx),
+                   8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!ctx)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   ctx->device = device;
+
+   result = pvr_bo_alloc(
+      device,
+      device->heaps.general_heap,
+      volcanic_get_cdm_context_resume_buffer_size(dev_info),
+      volcanic_get_cdm_context_resume_buffer_alignment(dev_info),
+      0,
+      &ctx->context_state_bo);
+   if (result != VK_SUCCESS)
+      goto err_free_ctx;
+
+   result = device->ws->ops->compute_ctx_create(device->ws,
+                                                &create_info,
+                                                dev_info,
+                                                &ctx->ws_ctx);
+   if (result != VK_SUCCESS)
+      goto err_free_bo;
+
+   *ctx_out = ctx;
+   return VK_SUCCESS;
+
+err_free_bo:
+   pvr_bo_free(device, ctx->context_state_bo);
+err_free_ctx:
+   vk_free(&device->vk.alloc, ctx);
+   return result;
+}
+
+void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx)
+{
+   if (!ctx)
+      return;
+
+   if (ctx->ws_ctx)
+      ctx->device->ws->ops->compute_ctx_destroy(ctx->ws_ctx);
+
+   if (ctx->context_state_bo)
+      pvr_bo_free(ctx->device, ctx->context_state_bo);
+
+   vk_free(&ctx->device->vk.alloc, ctx);
+}
+
+VkResult pvr_volcanic_render_ctx_create(
+   struct pvr_device *device,
+   enum pvr_winsys_ctx_priority priority,
+   struct pvr_volcanic_render_ctx **ctx_out)
+{
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
+   struct pvr_winsys_render_ctx_create_info create_info = {
+      .priority = priority,
+   };
+   struct pvr_volcanic_render_ctx *ctx;
+   VkResult result;
+
+   ctx = vk_zalloc(&device->vk.alloc,
+                   sizeof(*ctx),
+                   8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!ctx)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   ctx->device = device;
+
+   result = pvr_bo_alloc(device,
+                         device->heaps.general_heap,
+                         device->ws->page_size,
+                         cache_line_size,
+                         0,
+                         &ctx->vdm_callstack_bo);
+   if (result != VK_SUCCESS)
+      goto err_free_ctx;
+
+   result = pvr_bo_alloc(device,
+                         device->heaps.general_heap,
+                         ALIGN_POT(VOLCANIC_LLS_TA_STATE_BUFFER_SIZE,
+                                   cache_line_size),
+                         MAX2(cache_line_size,
+                              (uint32_t)VOLCANIC_LLS_TA_STATE_BUFFER_ALIGNMENT),
+                         0,
+                         &ctx->vdm_state_bo);
+   if (result != VK_SUCCESS)
+      goto err_free_callstack;
+
+   result = pvr_bo_alloc(device,
+                         device->heaps.general_heap,
+                         ALIGN_POT(VOLCANIC_LLS_TA_STATE_BUFFER_SIZE,
+                                   cache_line_size),
+                         MAX2(cache_line_size,
+                              (uint32_t)VOLCANIC_LLS_TA_STATE_BUFFER_ALIGNMENT),
+                         0,
+                         &ctx->geom_state_bo);
+   if (result != VK_SUCCESS)
+      goto err_free_vdm_state;
+
+   create_info.vdm_callstack_addr = ctx->vdm_callstack_bo->vma->dev_addr;
+   create_info.static_state.volcanic.vdm_ctx_state_base_addr =
+      ctx->vdm_state_bo->vma->dev_addr.addr;
+   create_info.static_state.volcanic.geom_ctx_state_base_addr =
+      ctx->geom_state_bo->vma->dev_addr.addr;
+
+   result = device->ws->ops->render_ctx_create(device->ws,
+                                               &create_info,
+                                               dev_info,
+                                               &ctx->ws_ctx);
+   if (result != VK_SUCCESS)
+      goto err_free_geom_state;
+
+   *ctx_out = ctx;
+   return VK_SUCCESS;
+
+err_free_geom_state:
+   pvr_bo_free(device, ctx->geom_state_bo);
+err_free_vdm_state:
+   pvr_bo_free(device, ctx->vdm_state_bo);
+err_free_callstack:
+   pvr_bo_free(device, ctx->vdm_callstack_bo);
+err_free_ctx:
+   vk_free(&device->vk.alloc, ctx);
+   return result;
+}
+
+void pvr_volcanic_render_ctx_destroy(struct pvr_volcanic_render_ctx *ctx)
+{
+   if (!ctx)
+      return;
+
+   if (ctx->ws_ctx)
+      ctx->device->ws->ops->render_ctx_destroy(ctx->ws_ctx);
+
+   if (ctx->geom_state_bo)
+      pvr_bo_free(ctx->device, ctx->geom_state_bo);
+   if (ctx->vdm_state_bo)
+      pvr_bo_free(ctx->device, ctx->vdm_state_bo);
+   if (ctx->vdm_callstack_bo)
+      pvr_bo_free(ctx->device, ctx->vdm_callstack_bo);
+
+   vk_free(&ctx->device->vk.alloc, ctx);
+}
+
+VkResult pvr_volcanic_transfer_ctx_create(
+   struct pvr_device *device,
+   enum pvr_winsys_ctx_priority priority,
+   struct pvr_volcanic_transfer_ctx **ctx_out)
+{
+   struct pvr_winsys_transfer_ctx_create_info create_info = {
+      .priority = priority,
+   };
+   struct pvr_volcanic_transfer_ctx *ctx;
+   VkResult result;
+
+   ctx = vk_zalloc(&device->vk.alloc,
+                   sizeof(*ctx),
+                   8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!ctx)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   ctx->device = device;
+
+   result = device->ws->ops->transfer_ctx_create(device->ws,
+                                                 &create_info,
+                                                 &ctx->ws_ctx);
+   if (result != VK_SUCCESS) {
+      vk_free(&device->vk.alloc, ctx);
+      return result;
+   }
+
+   *ctx_out = ctx;
+   return VK_SUCCESS;
+}
+
+void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx)
+{
+   if (!ctx)
+      return;
+
+   if (ctx->ws_ctx)
+      ctx->device->ws->ops->transfer_ctx_destroy(ctx->ws_ctx);
+
+   vk_free(&ctx->device->vk.alloc, ctx);
+}
+
+static VkResult pvr_volcanic_submit_compute_sub_cmd(
+   struct pvr_device *device,
+   struct pvr_queue *queue,
+   struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   struct pvr_volcanic_compute_ctx *compute_ctx =
+      (struct pvr_volcanic_compute_ctx *)queue->compute_ctx;
+   struct pvr_winsys_compute_submit_info submit_info = { 0 };
+   struct vk_sync *signal_sync = NULL;
+   VkResult result;
+
+   if (pvr_csb_is_empty(&sub_cmd->control_stream))
+      return VK_SUCCESS;
+
+   struct pvr_volcanic_kmd_compute_stream_info kmd_info = {
+      .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
+      .cdm_ctrl_stream_base =
+         pvr_csb_get_start_address(&sub_cmd->control_stream),
+      .cdm_context_state_base =
+         compute_ctx->context_state_bo->vma->dev_addr,
+      .cdm_resume_pds1 = 0U,
+      .compute_cluster_mask = 0U,
+      .force_linear_morton = true,
+   };
+
+   submit_info.frame_num = device->global_queue_present_count;
+   submit_info.job_num = device->global_cmd_buffer_submit_count++;
+   submit_info.wait = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE];
+   submit_info.fw_stream_len = pvr_volcanic_pack_kmd_compute_stream(
+      dev_info,
+      &kmd_info,
+      submit_info.fw_stream,
+      sizeof(submit_info.fw_stream));
+   submit_info.flags.prevent_all_overlap = sub_cmd->uses_barrier;
+
+   result = vk_sync_create(&device->vk,
+                           &device->pdevice->ws->syncobj_type,
+                           0U,
+                           0UL,
+                           &signal_sync);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = device->ws->ops->compute_submit(compute_ctx->ws_ctx,
+                                            &submit_info,
+                                            dev_info,
+                                            signal_sync);
+   if (result != VK_SUCCESS) {
+      vk_sync_destroy(&device->vk, signal_sync);
+      return result;
+   }
+
+   if (queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE]) {
+      vk_sync_destroy(&device->vk,
+                      queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE]);
+      queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE] = NULL;
+   }
+
+   if (queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE]) {
+      vk_sync_destroy(&device->vk,
+                      queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE]);
+   }
+   queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE] = signal_sync;
+
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
+                                                 struct vk_queue_submit *submit)
+{
+   struct pvr_queue *queue = container_of(vk_queue, struct pvr_queue, vk);
+   struct pvr_device *device = queue->device;
+   VkResult result;
+
+   for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
+      struct pvr_volcanic_cmd_buffer *cmd_buffer =
+         container_of(submit->command_buffers[i],
+                      struct pvr_volcanic_cmd_buffer,
+                      vk);
+
+      list_for_each_entry (struct pvr_volcanic_sub_cmd,
+                           sub_cmd,
+                           &cmd_buffer->sub_cmds,
+                           link) {
+         if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+            result = pvr_volcanic_submit_compute_sub_cmd(device, queue, sub_cmd);
+            if (result != VK_SUCCESS)
+               return result;
+         } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+                    sub_cmd->draw_count > 0U) {
+            pvr_finishme(
+               "[GAP-CSB-VDM/PPP] Volcanic graphics sub-command (%u draws) "
+               "awaiting verified VDM/PPP CSB submit stream.",
+               sub_cmd->draw_count);
+         }
+      }
+   }
+
+   for (uint32_t i = 0U; i < submit->signal_count; i++) {
+      struct vk_sync_wait signal_waits[PVR_JOB_TYPE_MAX];
+      uint32_t wait_count = 0U;
+
+      for (uint32_t j = 0U; j < PVR_JOB_TYPE_MAX; j++) {
+         if (!queue->last_job_signal_sync[j])
+            continue;
+
+         signal_waits[wait_count++] = (struct vk_sync_wait){
+            .sync = queue->last_job_signal_sync[j],
+            .stage_mask = ~(VkPipelineStageFlags2)0,
+            .wait_value = 0,
+         };
+      }
+
+      result = device->ws->ops->null_job_submit(device->ws,
+                                                signal_waits,
+                                                wait_count,
+                                                &submit->signals[i]);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_volcanic_queue_init(
+   struct pvr_device *device,
+   struct pvr_queue *queue,
+   const VkDeviceQueueCreateInfo *pCreateInfo,
+   uint32_t index_in_family)
+{
+   struct pvr_volcanic_transfer_ctx *transfer_ctx;
+   struct pvr_volcanic_compute_ctx *compute_ctx;
+   struct pvr_volcanic_render_ctx *gfx_ctx;
+   VkResult result;
+
+   const VkDeviceQueueGlobalPriorityCreateInfo *gp =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO);
+   const VkQueueGlobalPriority global_priority =
+      gp ? gp->globalPriority : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+   const enum pvr_winsys_ctx_priority ws_priority =
+      pvr_volcanic_winsys_priority(global_priority);
+
+   *queue = (struct pvr_queue){ 0 };
+
+   result =
+      vk_queue_init(&queue->vk, &device->vk, pCreateInfo, index_in_family);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (device->ws->features.supports_threaded_submit) {
+      result = vk_queue_enable_submit_thread(&queue->vk);
+      if (result != VK_SUCCESS)
+         goto err_vk_queue_finish;
+   }
+
+   result = pvr_volcanic_transfer_ctx_create(device, ws_priority, &transfer_ctx);
+   if (result != VK_SUCCESS)
+      goto err_vk_queue_finish;
+
+   result = pvr_volcanic_compute_ctx_create(device, ws_priority, &compute_ctx);
+   if (result != VK_SUCCESS)
+      goto err_transfer_ctx_destroy;
+
+   result = pvr_volcanic_render_ctx_create(device, ws_priority, &gfx_ctx);
+   if (result != VK_SUCCESS)
+      goto err_compute_ctx_destroy;
+
+   queue->device = device;
+   queue->transfer_ctx = (struct pvr_transfer_ctx *)transfer_ctx;
+   queue->compute_ctx = (struct pvr_compute_ctx *)compute_ctx;
+   queue->gfx_ctx = (struct pvr_render_ctx *)gfx_ctx;
+   queue->vk.driver_submit = pvr_volcanic_driver_queue_submit;
+
+   return VK_SUCCESS;
+
+err_compute_ctx_destroy:
+   pvr_volcanic_compute_ctx_destroy(compute_ctx);
+err_transfer_ctx_destroy:
+   pvr_volcanic_transfer_ctx_destroy(transfer_ctx);
+err_vk_queue_finish:
+   vk_queue_finish(&queue->vk);
+   return result;
+}
+
+static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
+{
+   for (uint32_t i = 0; i < ARRAY_SIZE(queue->next_job_wait_sync); i++) {
+      if (queue->next_job_wait_sync[i])
+         vk_sync_destroy(&queue->device->vk, queue->next_job_wait_sync[i]);
+   }
+
+   for (uint32_t i = 0; i < ARRAY_SIZE(queue->last_job_signal_sync); i++) {
+      if (queue->last_job_signal_sync[i])
+         vk_sync_destroy(&queue->device->vk, queue->last_job_signal_sync[i]);
+   }
+
+   pvr_volcanic_render_ctx_destroy((struct pvr_volcanic_render_ctx *)queue->gfx_ctx);
+   pvr_volcanic_compute_ctx_destroy(
+      (struct pvr_volcanic_compute_ctx *)queue->compute_ctx);
+   pvr_volcanic_transfer_ctx_destroy(
+      (struct pvr_volcanic_transfer_ctx *)queue->transfer_ctx);
+
+   vk_queue_finish(&queue->vk);
+}
+
+VkResult pvr_volcanic_queues_create(struct pvr_device *device,
+                                    const VkDeviceCreateInfo *pCreateInfo)
+{
+   const VkDeviceQueueCreateInfo *queue_create =
+      &pCreateInfo->pQueueCreateInfos[0];
+   VkResult result;
+
+   assert(pCreateInfo->queueCreateInfoCount == 1);
+   assert(queue_create->queueFamilyIndex == 0);
+   assert(queue_create->queueCount <= PVR_MAX_QUEUES);
+
+   device->queues = vk_alloc(&device->vk.alloc,
+                             queue_create->queueCount * sizeof(*device->queues),
+                             8,
+                             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!device->queues)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   device->queue_count = 0U;
+
+   for (uint32_t i = 0U; i < queue_create->queueCount; i++) {
+      result = pvr_volcanic_queue_init(device,
+                                       &device->queues[i],
+                                       queue_create,
+                                       i);
+      if (result != VK_SUCCESS) {
+         pvr_volcanic_queues_destroy(device);
+         return result;
+      }
+      device->queue_count++;
+   }
+
+   return VK_SUCCESS;
+}
+
+void pvr_volcanic_queues_destroy(struct pvr_device *device)
+{
+   for (uint32_t i = 0U; i < device->queue_count; i++)
+      pvr_volcanic_queue_finish(&device->queues[i]);
+
+   vk_free(&device->vk.alloc, device->queues);
+   device->queues = NULL;
+   device->queue_count = 0U;
+}
+
+VkResult PVR_PER_ARCH(QueueBindSparse)(VkQueue _queue,
+                                       uint32_t bindInfoCount,
+                                       const VkBindSparseInfo *pBindInfo,
+                                       VkFence fence)
+{
+   (void)_queue;
+   (void)bindInfoCount;
+   (void)pBindInfo;
+   (void)fence;
+   return VK_SUCCESS;
+}

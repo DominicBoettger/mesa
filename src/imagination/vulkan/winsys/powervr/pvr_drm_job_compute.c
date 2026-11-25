@@ -56,23 +56,41 @@ static void pvr_drm_compute_ctx_static_state_init(
    uint8_t *stream_ptr_start,
    uint32_t *stream_len_ptr)
 {
-   /* TODO: handle non-rogue GPUs */
-   assert(arch == PVR_DEVICE_ARCH_ROGUE);
-   const struct pvr_rogue_winsys_compute_ctx_static_state *ws_static_state =
-      &create_info->static_state.rogue;
-
    uint64_t *stream_ptr = (uint64_t *)stream_ptr_start;
 
    /* Leave space for stream header. */
    stream_ptr++;
 
-   *stream_ptr++ = ws_static_state->cdm_ctx_store_pds0;
-   *stream_ptr++ = ws_static_state->cdm_ctx_store_pds1;
-   *stream_ptr++ = ws_static_state->cdm_ctx_terminate_pds;
-   *stream_ptr++ = ws_static_state->cdm_ctx_terminate_pds1;
-   *stream_ptr++ = ws_static_state->cdm_ctx_resume_pds0;
-   *stream_ptr++ = ws_static_state->cdm_ctx_store_pds0_b;
-   *stream_ptr++ = ws_static_state->cdm_ctx_resume_pds0_b;
+   switch (arch) {
+   case PVR_DEVICE_ARCH_ROGUE: {
+      const struct pvr_rogue_winsys_compute_ctx_static_state *ws_static_state =
+         &create_info->static_state.rogue;
+
+      *stream_ptr++ = ws_static_state->cdm_ctx_store_pds0;
+      *stream_ptr++ = ws_static_state->cdm_ctx_store_pds1;
+      *stream_ptr++ = ws_static_state->cdm_ctx_terminate_pds;
+      *stream_ptr++ = ws_static_state->cdm_ctx_terminate_pds1;
+      *stream_ptr++ = ws_static_state->cdm_ctx_resume_pds0;
+      *stream_ptr++ = ws_static_state->cdm_ctx_store_pds0_b;
+      *stream_ptr++ = ws_static_state->cdm_ctx_resume_pds0_b;
+      break;
+   }
+   case PVR_DEVICE_ARCH_VOLCANIC: {
+      const struct pvr_volcanic_winsys_compute_ctx_static_state *ws_static_state =
+         &create_info->static_state.volcanic;
+
+      *stream_ptr++ = ws_static_state->cdm_ctx_store_pds0;
+      *stream_ptr++ = ws_static_state->cdm_ctx_store_pds1;
+      *stream_ptr++ = ws_static_state->cdm_ctx_terminate_pds;
+      *stream_ptr++ = ws_static_state->cdm_ctx_terminate_pds1;
+      *stream_ptr++ = ws_static_state->cdm_ctx_resume_pds0;
+      *stream_ptr++ = ws_static_state->cdm_ctx_store_pds0_b;
+      *stream_ptr++ = ws_static_state->cdm_ctx_resume_pds0_b;
+      break;
+   }
+   default:
+      UNREACHABLE("Unsupported device architecture");
+   }
 
    *stream_len_ptr = ((uint8_t *)stream_ptr - stream_ptr_start);
 
