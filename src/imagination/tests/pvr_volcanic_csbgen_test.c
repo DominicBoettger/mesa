@@ -7,9 +7,11 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_csb.h"
+#include "pvr_device_info.h"
 #include "pvr_formats.h"
 #include "volcanic/pvr_volcanic_csb.h"
 
@@ -75,11 +77,12 @@ int main(void)
       pvr_csb_unpack(&term_word, CDMCTRL_STREAM_TERMINATE);
    assert(term.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_TERMINATE);
 
-   /* 3. Volcanic TEXSTATE image & sampler packing. */
+   /* 3. Volcanic TEXSTATE image (twiddled + linear stride) & sampler packing. */
    const struct pvr_volcanic_tex_image_info tinfo = {
       .width = 1080U,
       .height = 2424U,
       .depth = 1U,
+      .stride = 1088U,
       .texformat = VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8,
       .textype = VOLCANIC_TEXSTATE_TEXTYPE_2D,
       .num_mip_levels = 1U,
@@ -102,6 +105,16 @@ int main(void)
    assert(w0.textype == VOLCANIC_TEXSTATE_TEXTYPE_2D);
    assert(w1.texaddr.addr == UINT64_C(0x8000040000));
    assert(w2.num_mip_levels == 1U);
+
+   uint64_t stride_words[3] = { 0 };
+   pvr_volcanic_pack_tex_stride_image_words(&tinfo, stride_words);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD0 sw0 =
+      pvr_csb_unpack(&stride_words[0], TEXSTATE_IMAGE_WORD0);
+   struct VOLCANIC_TEXSTATE_STRIDE_IMAGE_WORD1 sw1 =
+      pvr_csb_unpack(&stride_words[1], TEXSTATE_STRIDE_IMAGE_WORD1);
+   assert(sw0.textype == VOLCANIC_TEXSTATE_TEXTYPE_STRIDE);
+   assert(sw1.stride == 1087U);
+   assert(sw1.texaddr.addr == UINT64_C(0x8000040000));
 
    uint64_t smp_word = pvr_volcanic_pack_tex_sampler_point_clamp(true);
    struct VOLCANIC_TEXSTATE_SAMPLER_WORD0 smp =
@@ -131,6 +144,72 @@ int main(void)
    assert(table.formats[PIPE_FORMAT_ETC2_RGB8].tex_format ==
           VOLCANIC_TEXSTATE_FORMAT_ETC2_RGB);
 
-   printf("PASS: pvr_volcanic_csbgen (CDM/TEXSTATE/PBESTATE/IPF/formats)\n");
+   /* 5. Verified Volcanic CR offsets & bitfields (Stage G1 pvr_volcanic_defs.h). */
+   assert(VOLCANIC_CR_CORE_ID_OFFSET == 0x0020U);
+   assert(VOLCANIC_CR_SPU_ENABLE_OFFSET == 0x0050U);
+   assert(VOLCANIC_CR_IRQ_OS0_EVENT_STATUS_OFFSET == 0x0BD0U);
+   assert(VOLCANIC_CR_IRQ_OS0_EVENT_CLEAR_OFFSET == 0x0BD8U);
+   assert(VOLCANIC_CR_FWCORE_ADDR_REMAP_CONFIG0_OFFSET == 0x7020U);
+   assert(VOLCANIC_CR_FWCORE_BOOT_OFFSET == 0x70C0U);
+   assert(VOLCANIC_CR_JONES_IDLE_OFFSET == 0x8328U);
+   assert(VOLCANIC_CR_MMU_CBASE_MAPPING_OFFSET == 0xE148U);
+
+   uint64_t core_id = pvr_volcanic_pack_cr_core_id(71U, 2U, 2448U, 1212U);
+   assert(core_id == UINT64_C(0x00470002099004bc));
+
+   uint32_t cbase =
+      pvr_volcanic_pack_cr_mmu_cbase_mapping(PVR_DEV_ADDR(UINT64_C(0xbc000000)));
+   struct VOLCANIC_CR_MMU_CBASE_MAPPING cbase_u =
+      pvr_csb_unpack(&cbase, CR_MMU_CBASE_MAPPING);
+   assert(cbase_u.addr.addr == UINT64_C(0xbc000000));
+
+   uint32_t te_screen = pvr_volcanic_pack_cr_te_screen(34U, 76U);
+   struct VOLCANIC_CR_TE_SCREEN te_u = pvr_csb_unpack(&te_screen, CR_TE_SCREEN);
+   assert(te_u.xmax == 34U && te_u.ymax == 76U);
+
+   uint32_t ppp_screen = pvr_volcanic_pack_cr_ppp_screen(1080U, 2424U);
+   struct VOLCANIC_CR_PPP_SCREEN ppp_u =
+      pvr_csb_unpack(&ppp_screen, CR_PPP_SCREEN);
+   assert(ppp_u.pixxmax == 1080U && ppp_u.pixymax == 2424U);
+
+   uint32_t mtile = pvr_volcanic_pack_cr_isp_mtile_size(16U, 24U);
+   struct VOLCANIC_CR_ISP_MTILE_SIZE mtile_u =
+      pvr_csb_unpack(&mtile, CR_ISP_MTILE_SIZE);
+   assert(mtile_u.x == 16U && mtile_u.y == 24U);
+
+   /* 6. Verified Volcanic KMD_STREAM compute submit stream round-trip. */
+   struct pvr_device_info dev_info = { 0 };
+   assert(pvr_device_info_init(&dev_info, PVR_BVNC_PACK(71, 2, 2448, 1212)) == 0);
+
+   const struct pvr_volcanic_kmd_compute_stream_info kmd_info = {
+      .border_color_table_addr = PVR_DEV_ADDR(UINT64_C(0x8000001000)),
+      .cdm_ctrl_stream_base = PVR_DEV_ADDR(UINT64_C(0x8000020000)),
+      .cdm_context_state_base = PVR_DEV_ADDR(UINT64_C(0x8000030000)),
+      .cdm_resume_pds1 = 0x1234U,
+      .compute_cluster_mask = 0x3FU,
+      .force_linear_morton = true,
+   };
+   uint8_t kmd_buf[128] = { 0 };
+   uint32_t kmd_len = pvr_volcanic_pack_kmd_compute_stream(&dev_info,
+                                                           &kmd_info,
+                                                           kmd_buf,
+                                                           sizeof(kmd_buf));
+   assert(kmd_len >= 36U && kmd_len <= sizeof(kmd_buf));
+
+   struct VOLCANIC_KMD_STREAM_HDR hdr =
+      pvr_csb_unpack((uint64_t *)&kmd_buf[0], KMD_STREAM_HDR);
+   struct VOLCANIC_CR_TPU_BORDER_COLOUR_TABLE_CDM bct =
+      pvr_csb_unpack((uint64_t *)&kmd_buf[8], CR_TPU_BORDER_COLOUR_TABLE_CDM);
+   struct VOLCANIC_CR_CDM_CTRL_STREAM_BASE cs_base =
+      pvr_csb_unpack((uint64_t *)&kmd_buf[16], CR_CDM_CTRL_STREAM_BASE);
+   struct VOLCANIC_CR_CDM_CONTEXT_STATE_BASE ctx_base =
+      pvr_csb_unpack((uint64_t *)&kmd_buf[24], CR_CDM_CONTEXT_STATE_BASE);
+
+   assert(hdr.length == kmd_len);
+   assert(bct.border_colour_table_address.addr == UINT64_C(0x8000001000));
+   assert(cs_base.addr.addr == UINT64_C(0x8000020000));
+   assert(ctx_base.addr.addr == UINT64_C(0x8000030000));
+
+   printf("PASS: pvr_volcanic_csbgen (CDM/CR/KMD_STREAM/TEXSTATE/PBESTATE/IPF/formats)\n");
    return 0;
 }
