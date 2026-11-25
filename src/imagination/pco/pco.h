@@ -14,18 +14,45 @@
  */
 
 #include "compiler/nir/nir.h"
+#include "pvr_device_info.h"
 
 /* Defines. */
 #define PCO_REG_UNUSED (~0U)
 
 /* Driver-specific forward-declarations. */
-struct pvr_device_info;
 struct pvr_device_runtime_info;
 
 /* Compiler-specific forward-declarations. */
 typedef struct _pco_shader pco_shader;
 typedef struct _pco_ctx pco_ctx;
 typedef struct _pco_data pco_data;
+
+/** Target architecture capabilities and Volcanic delta exposed by PCO. */
+struct pco_target_info {
+   enum pvr_device_arch arch;
+   uint32_t subgroup_size;
+   uint32_t ballot_bit_size;
+   uint32_t ballot_components;
+   uint32_t max_instances_per_task;
+   uint32_t num_spus;
+   uint32_t num_clusters;
+   uint32_t tile_size_x;
+   uint32_t tile_size_y;
+   uint32_t mmu_version;
+   uint32_t fbcdc_algorithm;
+   uint32_t fbcdc_architecture;
+   bool uses_volcanic_usc_isa;
+   bool binary_encoding_supported;
+   bool supports_bda_40bit_global;
+   bool has_brn65104;
+   bool has_brn69700;
+   bool has_brn74812;
+   bool has_brn77899;
+};
+
+void pco_get_target_info(const struct pvr_device_info *dev_info,
+                         struct pco_target_info *info_out);
+bool pco_arch_supports_binary_encoding(const struct pvr_device_info *dev_info);
 
 pco_ctx *pco_ctx_create(const struct pvr_device_info *dev_info,
                         const struct pvr_device_runtime_info *dev_runtime_info,

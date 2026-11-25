@@ -11,9 +11,11 @@
  */
 
 #include "compiler/glsl_types.h"
+#include "hwdef/volcanic_hw_defs.h"
 #include "nir_serialize.h"
 #include "pco.h"
 #include "pco_internal.h"
+#include "pvr_limits.h"
 #include "util/blob.h"
 #include "util/hash_table.h"
 #include "util/list.h"
@@ -50,6 +52,8 @@ pco_ctx *pco_ctx_create(const struct pvr_device_info *dev_info,
 
    ctx->dev_info = dev_info;
    ctx->dev_runtime_info = dev_runtime_info;
+   pco_setup_spirv_options(dev_info, dev_runtime_info, &ctx->spirv_options);
+   pco_setup_nir_options(dev_info, dev_runtime_info, &ctx->nir_options);
 
    pco_debug_init();
 
@@ -62,6 +66,54 @@ pco_ctx *pco_ctx_create(const struct pvr_device_info *dev_info,
    ralloc_set_destructor(ctx, pco_ctx_destructor);
 
    return ctx;
+}
+
+void pco_get_target_info(const struct pvr_device_info *dev_info,
+                         struct pco_target_info *info_out)
+{
+   assert(dev_info && info_out);
+
+   const bool is_volcanic = dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   const uint32_t max_instances = pvr_get_max_instances_per_task(dev_info);
+   const uint32_t subgroup_size =
+      is_volcanic ? max_instances : ROGUE_MAX_INSTANCES_PER_TASK;
+
+   *info_out = (struct pco_target_info){
+      .arch = dev_info->ident.arch,
+      .subgroup_size = subgroup_size,
+      .ballot_bit_size = subgroup_size,
+      .ballot_components = DIV_ROUND_UP(subgroup_size, 32U),
+      .max_instances_per_task = max_instances,
+      .num_spus =
+         is_volcanic ? PVR_GET_FEATURE_VALUE(dev_info, num_spus, 1U) : 1U,
+      .num_clusters = PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 1U),
+      .tile_size_x = pvr_get_tile_size_x(dev_info),
+      .tile_size_y = pvr_get_tile_size_y(dev_info),
+      .mmu_version =
+         is_volcanic
+            ? PVR_GET_FEATURE_VALUE(dev_info, mmu_version, VOLCANIC_MMU_VERSION)
+            : 3U,
+      .fbcdc_algorithm =
+         PVR_HAS_FEATURE(dev_info, fbcdc_algorithm)
+            ? PVR_GET_FEATURE_VALUE(dev_info, fbcdc_algorithm, 0U)
+            : 0U,
+      .fbcdc_architecture =
+         PVR_HAS_FEATURE(dev_info, fbcdc_architecture)
+            ? PVR_GET_FEATURE_VALUE(dev_info, fbcdc_architecture, 0U)
+            : 0U,
+      .uses_volcanic_usc_isa = is_volcanic,
+      .binary_encoding_supported = !is_volcanic,
+      .supports_bda_40bit_global = false,
+      .has_brn65104 = PVR_HAS_QUIRK(dev_info, 65104),
+      .has_brn69700 = PVR_HAS_QUIRK(dev_info, 69700),
+      .has_brn74812 = PVR_HAS_QUIRK(dev_info, 74812),
+      .has_brn77899 = PVR_HAS_QUIRK(dev_info, 77899),
+   };
+}
+
+bool pco_arch_supports_binary_encoding(const struct pvr_device_info *dev_info)
+{
+   return dev_info && dev_info->ident.arch == PVR_DEVICE_ARCH_ROGUE;
 }
 
 void pco_ctx_setup_usclib(pco_ctx *ctx, const void *data, unsigned size)
@@ -81,6 +133,8 @@ void pco_ctx_update_dev_info(pco_ctx *ctx,
                              const struct pvr_device_info *dev_info)
 {
    ctx->dev_info = dev_info;
+   pco_setup_spirv_options(dev_info, ctx->dev_runtime_info, &ctx->spirv_options);
+   pco_setup_nir_options(dev_info, ctx->dev_runtime_info, &ctx->nir_options);
 }
 
 /**

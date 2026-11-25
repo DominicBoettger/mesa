@@ -103,6 +103,30 @@ const nir_shader_compiler_options *pco_nir_options(void)
    return &nir_options;
 }
 
+void pco_setup_spirv_options(
+   UNUSED const struct pvr_device_info *dev_info,
+   UNUSED const struct pvr_device_runtime_info *dev_runtime_info,
+   struct spirv_to_nir_options *out_spirv_options)
+{
+   *out_spirv_options = spirv_options;
+}
+
+void pco_setup_nir_options(
+   const struct pvr_device_info *dev_info,
+   UNUSED const struct pvr_device_runtime_info *dev_runtime_info,
+   nir_shader_compiler_options *out_nir_options)
+{
+   *out_nir_options = nir_options;
+
+   if (dev_info && dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      /* Volcanic DXT-48-1536 supports up to 4x MSAA and 128-wide subgroups.
+       * 64-bit / BDA lowering stays enabled until Stage G4 40-bit global LD/ST.
+       */
+      out_nir_options->max_samples =
+         PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4U);
+   }
+}
+
 /**
  * \brief Returns the GLSL type size.
  *

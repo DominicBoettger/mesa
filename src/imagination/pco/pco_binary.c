@@ -115,6 +115,11 @@ void pco_encode_ir(pco_ctx *ctx, pco_shader *shader)
 
    util_dynarray_init(&shader->binary, shader);
 
+   if (!pco_arch_supports_binary_encoding(ctx->dev_info)) {
+      mesa_loge("PCO binary encoding is not yet implemented for Volcanic ISA");
+      return;
+   }
+
    unsigned bytes_encoded = 0;
    pco_foreach_func_in_shader (func, shader) {
       if (func->type == PCO_FUNC_TYPE_PREAMBLE)
