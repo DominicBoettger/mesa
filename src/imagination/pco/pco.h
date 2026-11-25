@@ -27,6 +27,16 @@ typedef struct _pco_shader pco_shader;
 typedef struct _pco_ctx pco_ctx;
 typedef struct _pco_data pco_data;
 
+/** Encoding status for a compiled PCO shader. */
+enum pco_encode_status {
+   /** pco_encode_ir() has not been run on this shader yet. */
+   PCO_ENCODE_STATUS_NOT_ENCODED = 0,
+   /** Binary encoding succeeded for the target architecture. */
+   PCO_ENCODE_STATUS_OK,
+   /** Target architecture USC ISA binary encoding is not yet implemented. */
+   PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA,
+};
+
 /** Target architecture capabilities and Volcanic delta exposed by PCO. */
 struct pco_target_info {
    enum pvr_device_arch arch;
@@ -48,6 +58,10 @@ struct pco_target_info {
    bool has_brn69700;
    bool has_brn74812;
    bool has_brn77899;
+   uint32_t max_compute_workgroup_invocations;
+   uint32_t max_compute_workgroup_subgroups;
+   uint32_t usc_slots;
+   uint32_t unified_store_depth;
 };
 
 void pco_get_target_info(const struct pvr_device_info *dev_info,
@@ -62,6 +76,9 @@ void pco_ctx_update_dev_info(pco_ctx *ctx,
                              const struct pvr_device_info *dev_info);
 const struct spirv_to_nir_options *pco_spirv_options(void);
 const nir_shader_compiler_options *pco_nir_options(void);
+const struct spirv_to_nir_options *pco_ctx_spirv_options(const pco_ctx *ctx);
+const nir_shader_compiler_options *pco_ctx_nir_options(const pco_ctx *ctx);
+uint32_t pco_ctx_subgroup_size(const pco_ctx *ctx);
 
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 void pco_link_nir(pco_ctx *ctx,
@@ -82,6 +99,7 @@ pco_data *pco_shader_data(pco_shader *shader);
 
 unsigned pco_shader_binary_size(pco_shader *shader);
 const void *pco_shader_binary_data(pco_shader *shader);
+enum pco_encode_status pco_shader_encode_status(const pco_shader *shader);
 
 void pco_validate_shader(pco_shader *shader, const char *when);
 

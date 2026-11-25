@@ -12,6 +12,7 @@
 
 #include "compiler/glsl_types.h"
 #include "hwdef/volcanic_hw_defs.h"
+#include "hwdef/volcanic_hw_utils.h"
 #include "nir_serialize.h"
 #include "pco.h"
 #include "pco_internal.h"
@@ -77,6 +78,9 @@ void pco_get_target_info(const struct pvr_device_info *dev_info,
    const uint32_t max_instances = pvr_get_max_instances_per_task(dev_info);
    const uint32_t subgroup_size =
       is_volcanic ? max_instances : ROGUE_MAX_INSTANCES_PER_TASK;
+   const uint32_t max_wg_invocations =
+      is_volcanic ? volcanic_get_compute_max_work_group_invocations(dev_info)
+                  : rogue_get_compute_max_work_group_size(dev_info);
 
    *info_out = (struct pco_target_info){
       .arch = dev_info->ident.arch,
@@ -108,6 +112,12 @@ void pco_get_target_info(const struct pvr_device_info *dev_info,
       .has_brn69700 = PVR_HAS_QUIRK(dev_info, 69700),
       .has_brn74812 = PVR_HAS_QUIRK(dev_info, 74812),
       .has_brn77899 = PVR_HAS_QUIRK(dev_info, 77899),
+      .max_compute_workgroup_invocations = max_wg_invocations,
+      .max_compute_workgroup_subgroups =
+         DIV_ROUND_UP(max_wg_invocations, subgroup_size),
+      .usc_slots = PVR_GET_FEATURE_VALUE(dev_info, usc_slots, 0U),
+      .unified_store_depth =
+         PVR_GET_FEATURE_VALUE(dev_info, unified_store_depth, 0U),
    };
 }
 
@@ -116,11 +126,32 @@ bool pco_arch_supports_binary_encoding(const struct pvr_device_info *dev_info)
    return dev_info && dev_info->ident.arch == PVR_DEVICE_ARCH_ROGUE;
 }
 
+const struct spirv_to_nir_options *pco_ctx_spirv_options(const pco_ctx *ctx)
+{
+   return ctx ? &ctx->spirv_options : pco_spirv_options();
+}
+
+const nir_shader_compiler_options *pco_ctx_nir_options(const pco_ctx *ctx)
+{
+   return ctx ? &ctx->nir_options : pco_nir_options();
+}
+
+uint32_t pco_ctx_subgroup_size(const pco_ctx *ctx)
+{
+   if (!ctx || !ctx->dev_info)
+      return ROGUE_MAX_INSTANCES_PER_TASK;
+
+   if (ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      return volcanic_get_max_instances_per_task(ctx->dev_info);
+
+   return ROGUE_MAX_INSTANCES_PER_TASK;
+}
+
 void pco_ctx_setup_usclib(pco_ctx *ctx, const void *data, unsigned size)
 {
    struct blob_reader blob_reader;
    blob_reader_init(&blob_reader, data, size);
-   ctx->usclib = nir_deserialize(ctx, pco_nir_options(), &blob_reader);
+   ctx->usclib = nir_deserialize(ctx, pco_ctx_nir_options(ctx), &blob_reader);
 }
 
 /**
@@ -387,7 +418,8 @@ struct pvr_stats pco_get_pvr_stats(pco_shader *shader)
    assert(shader->is_grouped);
 
    unsigned shader_size = pco_shader_binary_size(shader);
-   assert(shader_size > 0);
+   if (pco_arch_supports_binary_encoding(shader->ctx->dev_info))
+      assert(shader_size > 0);
 
    unsigned loop_count = 0;
    unsigned igrp_count = 0;

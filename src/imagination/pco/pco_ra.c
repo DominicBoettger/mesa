@@ -14,6 +14,7 @@
  */
 
 #include "hwdef/rogue_hw_utils.h"
+#include "hwdef/volcanic_hw_utils.h"
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
@@ -1142,6 +1143,40 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    return true;
 }
 
+static unsigned pco_max_wg_temps(const pco_ctx *ctx,
+                                 unsigned temps,
+                                 unsigned wg_size,
+                                 bool has_barrier)
+{
+   const struct pvr_device_info *dev_info = ctx->dev_info;
+
+   if (!dev_info || dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC)
+      return rogue_max_wg_temps(dev_info, temps, wg_size, has_barrier);
+
+   const unsigned max_instances = pco_ctx_subgroup_size(ctx);
+   const unsigned usc_slots = PVR_GET_FEATURE_VALUE(dev_info, usc_slots, 16U);
+   assert(wg_size <= usc_slots * max_instances);
+
+   if (!wg_size)
+      wg_size = volcanic_get_compute_max_work_group_invocations(dev_info);
+
+   if (wg_size > max_instances && has_barrier) {
+      unsigned slots_per_wg = DIV_ROUND_UP(wg_size, max_instances);
+      unsigned min_attr_lines = rogue_get_min_attr_in_usrm_lines(dev_info);
+      unsigned lines_per_slot = min_attr_lines / (slots_per_wg + 1U);
+      unsigned max_allocs =
+         lines_per_slot != 0U
+            ? lines_per_slot * ROGUE_USRM_LINE_SIZE
+            : (min_attr_lines * ROGUE_USRM_LINE_SIZE) / (slots_per_wg + 1U);
+      unsigned max_temps_for_barrier =
+         max_allocs * ROGUE_USRM_GRANULARITY_IN_REGISTERS;
+
+      temps = MIN2(temps, max_temps_for_barrier);
+   }
+
+   return temps;
+}
+
 /**
  * \brief Register allocation pass.
  *
@@ -1189,10 +1224,10 @@ bool pco_ra(pco_shader *shader)
       unsigned wg_size = shader->data.cs.workgroup_size[0] *
                          shader->data.cs.workgroup_size[1] *
                          shader->data.cs.workgroup_size[2];
-      max_temps = rogue_max_wg_temps(shader->ctx->dev_info,
-                                     max_temps,
-                                     wg_size,
-                                     shader->data.common.uses.barriers);
+      max_temps = pco_max_wg_temps(shader->ctx,
+                                   max_temps,
+                                   wg_size,
+                                   shader->data.common.uses.barriers);
       if (max_temps <= opt_temps)
          alloc_max |= true;
    }

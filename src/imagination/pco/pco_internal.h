@@ -391,6 +391,7 @@ typedef struct _pco_shader {
 
    pco_data data; /** Shader data. */
    struct util_dynarray binary; /** Shader binary. */
+   enum pco_encode_status encode_status; /** Binary encoding status. */
 } pco_shader;
 
 /** Op info. */

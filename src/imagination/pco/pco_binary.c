@@ -116,6 +116,13 @@ void pco_encode_ir(pco_ctx *ctx, pco_shader *shader)
    util_dynarray_init(&shader->binary, shader);
 
    if (!pco_arch_supports_binary_encoding(ctx->dev_info)) {
+      /* [GAP-ISA-1..4]: Volcanic USC binary ISA encoding (instruction-group
+       * headers, ALU/bitwise/control/backend opcodes, register-bank/mux
+       * encodings, and special register indices) has no public Imagination
+       * specification or upstream Mesa definition. Fail closed with 0 bytes
+       * rather than emitting Rogue opcodes for Volcanic silicon.
+       */
+      shader->encode_status = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
       mesa_loge("PCO binary encoding is not yet implemented for Volcanic ISA");
       return;
    }
@@ -134,6 +141,8 @@ void pco_encode_ir(pco_ctx *ctx, pco_shader *shader)
          }
       }
    }
+
+   shader->encode_status = PCO_ENCODE_STATUS_OK;
 
    if (pco_should_print_binary(shader))
       pco_print_binary(shader, stdout, "after encoding");
@@ -167,4 +176,18 @@ const void *pco_shader_binary_data(pco_shader *shader)
    if (!shader)
       return NULL;
    return shader->binary.data;
+}
+
+/**
+ * \brief Returns the binary encoding status of a PCO shader.
+ *
+ * \param[in] shader PCO shader.
+ * \return The binary encoding status.
+ */
+enum pco_encode_status pco_shader_encode_status(const pco_shader *shader)
+{
+   if (!shader)
+      return PCO_ENCODE_STATUS_NOT_ENCODED;
+
+   return shader->encode_status;
 }

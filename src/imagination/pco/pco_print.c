@@ -1321,9 +1321,17 @@ void pco_print_binary(pco_shader *shader, FILE *fp, const char *when)
 
    _pco_print_shader_info(&state, shader);
 
+   unsigned binary_size = pco_shader_binary_size(shader);
+   if (!binary_size) {
+      fprintf(fp,
+              "  [no binary emitted: encode_status=%u]\n",
+              (unsigned)pco_shader_encode_status(shader));
+      return;
+   }
+
    return u_hexdump(fp,
                     pco_shader_binary_data(shader),
-                    pco_shader_binary_size(shader),
+                    binary_size,
                     false);
 }
 
