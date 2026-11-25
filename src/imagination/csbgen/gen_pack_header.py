@@ -997,7 +997,7 @@ class Group:
                     v = v_accumulated_addr
 
             print("    dw[%d] = %s;" % (index, v))
-            print("    dw[%d] = %s >> 32;" % (index + 1, v))
+            print("    dw[%d] = (%s) >> 32;" % (index + 1, v))
 
     def emit_unpack_function(self, root: Csbgen, dwords: t.Dict[int, Group.DWord], length: int) -> None:
         for index in range(length):
