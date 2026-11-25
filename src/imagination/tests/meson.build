@@ -106,6 +106,7 @@ if with_imagination_vk and with_tools.contains('drm-shim')
   test(
     'vk_volcanic_compute_smoke',
     vk_volcanic_compute_smoke,
+    args : ['--require-binary'],
     depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
     env : {
       'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),

@@ -213,12 +213,8 @@ usclib_twiddle3d(uint3 coords, uint3 size)
 }
 
 /*
- * Volcanic texture/sampler state unpack helpers strictly backed by upstream
+ * Volcanic texture/sampler state unpack helpers backed by verified
  * src/imagination/csbgen/volcanic/texstate.xml (IMAGE_WORD0/1/2, SAMPLER_WORD0).
- *
- * [GAP-ISA-6]: upstream csbgen/volcanic/texstate.xml does not yet define a
- * multisample count (smpcnt) field in IMAGE_WORD0/1/2, so
- * usclib_volcanic_tex_state_samples() is intentionally omitted until verified.
  */
 
 uint
@@ -230,6 +226,17 @@ usclib_volcanic_tex_state_levels(uint2 tex_word2)
    VOLCANIC_TEXSTATE_IMAGE_WORD2_unpack(word2, &image_struct2);
 
    return image_struct2.num_mip_levels;
+}
+
+uint
+usclib_volcanic_tex_state_samples(uint2 tex_word2)
+{
+   uint32_t word2[] = { tex_word2.x, tex_word2.y };
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD2 image_struct2;
+
+   VOLCANIC_TEXSTATE_IMAGE_WORD2_unpack(word2, &image_struct2);
+
+   return 1u << image_struct2.smpcnt;
 }
 
 uint2
