@@ -63,7 +63,9 @@
 #   include "csbgen/rogue/vdm.h"
 #elif defined(PVR_BUILD_ARCH_VOLCANIC)
 #   include "csbgen/volcanic/cdm.h"
+#   include "csbgen/volcanic/cr.h"
 #   include "csbgen/volcanic/ipf.h"
+#   include "csbgen/volcanic/kmd_stream.h"
 #   include "csbgen/volcanic/lls.h"
 #   include "csbgen/volcanic/pbestate.h"
 #   include "csbgen/volcanic/pds.h"

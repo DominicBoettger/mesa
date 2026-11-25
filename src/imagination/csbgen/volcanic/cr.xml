@@ -1,0 +1,211 @@
+<?xml version="1.0" ?>
+
+<!--
+Copyright © 2026 Omamobile Contributors
+Based in part on Linux drivers/gpu/drm/imagination/{pvr_volcanic_defs.h,pvr_rogue_cr_defs_client.h,pvr_rogue_cr_defs.h}
+Copyright © 2023 Imagination Technologies Ltd.
+
+SPDX-License-Identifier: MIT
+-->
+
+<!--
+Clean-room Volcanic Control Register (CR) definitions restricted strictly to
+registers and bitfields with verified provenance:
+  1. Volcanic hardware CR offsets and bitfields verified in Linux Stage G1
+     drivers/gpu/drm/imagination/pvr_volcanic_defs.h (DXT-48-1536, S7_TOP, MMUv4).
+  2. Shared drm/imagination KMD-stream client CRs verified in Linux
+     drivers/gpu/drm/imagination/pvr_rogue_cr_defs_client.h and pvr_rogue_cr_defs.h.
+
+Explicit [GAP] items intentionally NOT fabricated here (pending live silicon
+or clean-room spec verification):
+  - [GAP-CR-SOFT-RESET] Volcanic SOFT_RESET domain bit layout (DPP/AXI/TPU2/GEO_VDM/RAC).
+  - [GAP-CR-ISP-S7] Volcanic S7_TOP ISP_XTP_PIPE_ENABLE, ISP_CTL, ISP_AA, and
+    ISP_ZLSCTL Volcanic-specific bitfield deltas vs Rogue.
+  - [GAP-CR-PBE-WORDS] Volcanic PBE_WORD register-word bitfields beyond
+    PBESTATE_STATE_WORD0 already provided by upstream volcanic/pbestate.xml.
+-->
+<csbgen name="VOLCANIC" prefix="CR">
+
+  <!-- Verified Volcanic CR byte offsets (relative to rgx MMIO base) -->
+  <define name="CLK_CTRL0_OFFSET" value="0x0000"/>
+  <define name="CORE_ID_OFFSET" value="0x0020"/>
+  <define name="SPU_ENABLE_OFFSET" value="0x0050"/>
+  <define name="SOFT_RESET_OFFSET" value="0x0100"/>
+  <define name="EVENT_STATUS_OFFSET" value="0x0130"/>
+  <define name="MTS_SCHEDULE_OFFSET" value="0x0B00"/>
+  <define name="MTS_GARTEN_WRAPPER_CONFIG_OFFSET" value="0x0B50"/>
+  <define name="MTS_INTCTX_OFFSET" value="0x0B98"/>
+  <define name="IRQ_OS0_EVENT_STATUS_OFFSET" value="0x0BD0"/>
+  <define name="IRQ_OS0_EVENT_CLEAR_OFFSET" value="0x0BD8"/>
+  <define name="FWCORE_ADDR_REMAP_CONFIG0_OFFSET" value="0x7020"/>
+  <define name="FWCORE_BOOT_OFFSET" value="0x70C0"/>
+  <define name="JONES_IDLE_OFFSET" value="0x8328"/>
+  <define name="MMU_CBASE_MAPPING_CONTEXT_OFFSET" value="0xE140"/>
+  <define name="MMU_CBASE_MAPPING_OFFSET" value="0xE148"/>
+
+  <!-- Verified Linux drm/imagination client CR byte offsets -->
+  <define name="TE_AA_OFFSET" value="0x0C00"/>
+  <define name="TE_MTILE1_OFFSET" value="0x0C08"/>
+  <define name="TE_MTILE2_OFFSET" value="0x0C10"/>
+  <define name="TE_SCREEN_OFFSET" value="0x0C18"/>
+  <define name="PPP_SCREEN_OFFSET" value="0x0C98"/>
+  <define name="ISP_MTILE_SIZE_OFFSET" value="0x0F18"/>
+
+  <enum name="CDM_ITEM_MODE">
+    <value name="FORCE_LINEAR" value="0"/>
+    <value name="2D_MORTON"    value="1"/>
+    <value name="3D_MORTON"    value="2"/>
+  </enum>
+
+  <!-- Volcanic PBVNC CORE_ID register (0x0020) -->
+  <struct name="CORE_ID" length="2">
+    <field name="branch_id" start="48" end="63" type="uint"/>
+    <field name="version_id" start="32" end="47" type="uint"/>
+    <field name="number_of_scalable_units" start="16" end="31" type="uint"/>
+    <field name="config_id" start="0" end="15" type="uint"/>
+  </struct>
+
+  <!-- Volcanic multi-SPU enable mask (0x0050) -->
+  <struct name="SPU_ENABLE" length="1">
+    <field name="mask" start="0" end="1" type="uint"/>
+  </struct>
+
+  <!-- Volcanic OS0 IRQ status / clear (0x0BD0 / 0x0BD8) -->
+  <struct name="IRQ_OS0_EVENT_STATUS" length="1">
+    <field name="source_en" start="0" end="0" type="bool"/>
+  </struct>
+
+  <struct name="IRQ_OS0_EVENT_CLEAR" length="1">
+    <field name="source_en" start="0" end="0" type="bool"/>
+  </struct>
+
+  <!-- Volcanic RISC-V FW wrapper boot register (0x70C0) -->
+  <struct name="FWCORE_BOOT" length="1">
+    <field name="enable_en" start="0" end="0" type="bool"/>
+  </struct>
+
+  <!-- Volcanic S7_TOP Jones idle status (0x8328) -->
+  <struct name="JONES_IDLE" length="1">
+    <field name="maskfull" start="0" end="14" type="uint"/>
+  </struct>
+
+  <!-- Volcanic MMUv4 40-bit catalogue base register (0xE148) -->
+  <struct name="MMU_CBASE_MAPPING" length="1">
+    <field name="addr" start="0" end="27" shift="12" type="address"/>
+  </struct>
+
+  <!-- Shared KMD-stream CDM / VDM / TPU address & PDS registers -->
+  <struct name="VDM_CTRL_STREAM_BASE" length="2">
+    <field name="addr" start="2" end="39" shift="2" type="address"/>
+  </struct>
+
+  <struct name="VDM_CALL_STACK_POINTER" length="2">
+    <field name="addr" start="3" end="39" shift="3" type="address"/>
+  </struct>
+
+  <struct name="VDM_CONTEXT_STATE_BASE" length="2">
+    <field name="addr" start="4" end="39" shift="4" type="address"/>
+  </struct>
+
+  <struct name="CDM_CTRL_STREAM_BASE" length="2">
+    <field name="addr" start="2" end="39" shift="2" type="address"/>
+  </struct>
+
+  <struct name="CDM_CONTEXT_STATE_BASE" length="2">
+    <field name="addr" start="4" end="39" shift="4" type="address"/>
+  </struct>
+
+  <struct name="CDM_CONTEXT_PDS0" length="2">
+    <field name="data_addr" start="36" end="63" shift="4" type="address"/>
+    <field name="code_addr" start="4" end="31" shift="4" type="address"/>
+  </struct>
+
+  <struct name="CDM_CONTEXT_PDS1" length="1">
+    <field name="pds_seq_dep" start="29" end="29" type="bool"/>
+    <field name="usc_seq_dep" start="28" end="28" type="bool"/>
+    <field name="target" start="27" end="27" type="bool"/>
+    <field name="unified_size" start="21" end="26" type="uint"/>
+    <field name="common_shared" start="20" end="20" type="bool"/>
+    <field name="common_size" start="11" end="19" type="uint">
+      <define name="UNIT_SIZE" value="64"/>
+    </field>
+    <field name="temp_size" start="7" end="10" type="uint"/>
+    <field name="data_size" start="1" end="6" type="uint">
+      <define name="UNIT_SIZE" value="16"/>
+    </field>
+    <field name="fence" start="0" end="0" type="bool"/>
+  </struct>
+
+  <struct name="CDM_TERMINATE_PDS" length="2">
+    <field name="data_addr" start="36" end="63" shift="4" type="address"/>
+    <field name="code_addr" start="4" end="31" shift="4" type="address"/>
+  </struct>
+
+  <struct name="CDM_TERMINATE_PDS1" length="1">
+    <field name="pds_seq_dep" start="29" end="29" type="bool"/>
+    <field name="usc_seq_dep" start="28" end="28" type="bool"/>
+    <field name="target" start="27" end="27" type="bool"/>
+    <field name="unified_size" start="21" end="26" type="uint"/>
+    <field name="common_shared" start="20" end="20" type="bool"/>
+    <field name="common_size" start="11" end="19" type="uint"/>
+    <field name="temp_size" start="7" end="10" type="uint"/>
+    <field name="data_size" start="1" end="6" type="uint"/>
+    <field name="fence" start="0" end="0" type="bool"/>
+  </struct>
+
+  <struct name="COMPUTE_CLUSTER" length="1">
+    <field name="mask" start="0" end="31" type="uint"/>
+  </struct>
+
+  <struct name="CDM_ITEM" length="1">
+    <field name="mode" start="0" end="1" type="CDM_ITEM_MODE"/>
+  </struct>
+
+  <struct name="TPU_BORDER_COLOUR_TABLE_PDM" length="2">
+    <field name="border_colour_table_address" start="0" end="37" shift="2" type="address"/>
+  </struct>
+
+  <struct name="TPU_BORDER_COLOUR_TABLE_VDM" length="2">
+    <field name="border_colour_table_address" start="0" end="37" shift="2" type="address"/>
+  </struct>
+
+  <struct name="TPU_BORDER_COLOUR_TABLE_CDM" length="2">
+    <field name="border_colour_table_address" start="0" end="37" shift="2" type="address"/>
+  </struct>
+
+  <!-- Verified Linux drm/imagination client tiling / screen registers -->
+  <struct name="TE_AA" length="1">
+    <field name="y2" start="3" end="3" type="bool"/>
+    <field name="y" start="2" end="2" type="bool"/>
+    <field name="x" start="1" end="1" type="bool"/>
+    <field name="x2" start="0" end="0" type="bool"/>
+  </struct>
+
+  <struct name="TE_MTILE1" length="1">
+    <field name="x1" start="18" end="26" type="uint"/>
+    <field name="x2" start="9" end="17" type="uint"/>
+    <field name="x3" start="0" end="8" type="uint"/>
+  </struct>
+
+  <struct name="TE_MTILE2" length="1">
+    <field name="y1" start="18" end="26" type="uint"/>
+    <field name="y2" start="9" end="17" type="uint"/>
+    <field name="y3" start="0" end="8" type="uint"/>
+  </struct>
+
+  <struct name="TE_SCREEN" length="1">
+    <field name="ymax" start="12" end="20" type="uint"/>
+    <field name="xmax" start="0" end="8" type="uint"/>
+  </struct>
+
+  <struct name="PPP_SCREEN" length="1">
+    <field name="pixymax" start="16" end="30" type="uint"/>
+    <field name="pixxmax" start="0" end="14" type="uint"/>
+  </struct>
+
+  <struct name="ISP_MTILE_SIZE" length="1">
+    <field name="x" start="16" end="25" type="uint"/>
+    <field name="y" start="0" end="9" type="uint"/>
+  </struct>
+
+</csbgen>
