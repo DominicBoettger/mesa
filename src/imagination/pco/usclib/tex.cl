@@ -10,6 +10,7 @@
 #endif /* __pvr_address_type */
 
 #include "csbgen/rogue/texstate.h"
+#include "csbgen/volcanic/texstate.h"
 #include "libcl.h"
 #include "util/u_math.h"
 
@@ -209,4 +210,113 @@ usclib_twiddle3d(uint3 coords, uint3 size)
     uint32_t r = (coords.y & 1) | ((coords.x & 1) << 1) | (((coords.y & 2) >> 1) << 2) | (((coords.x & 2) >> 1) << 3);
 
     return cubeoffset + r;
+}
+
+/*
+ * Volcanic texture/sampler state unpack helpers strictly backed by upstream
+ * src/imagination/csbgen/volcanic/texstate.xml (IMAGE_WORD0/1/2, SAMPLER_WORD0).
+ *
+ * [GAP-ISA-6]: upstream csbgen/volcanic/texstate.xml does not yet define a
+ * multisample count (smpcnt) field in IMAGE_WORD0/1/2, so
+ * usclib_volcanic_tex_state_samples() is intentionally omitted until verified.
+ */
+
+uint
+usclib_volcanic_tex_state_levels(uint2 tex_word2)
+{
+   uint32_t word2[] = { tex_word2.x, tex_word2.y };
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD2 image_struct2;
+
+   VOLCANIC_TEXSTATE_IMAGE_WORD2_unpack(word2, &image_struct2);
+
+   return image_struct2.num_mip_levels;
+}
+
+uint2
+usclib_volcanic_tex_state_address(uint2 tex_word1)
+{
+   uint32_t word1[] = { tex_word1.x, tex_word1.y };
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD1 image_struct1;
+
+   VOLCANIC_TEXSTATE_IMAGE_WORD1_unpack(word1, &image_struct1);
+
+   uint64_t addr = image_struct1.texaddr;
+
+   return (uint2)(addr & 0xffffffff, addr >> 32);
+}
+
+uint
+usclib_volcanic_tex_state_array_max(uint2 tex_word1)
+{
+   uint32_t word1[] = { tex_word1.x, tex_word1.y };
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD1 image_struct1;
+
+   VOLCANIC_TEXSTATE_IMAGE_WORD1_unpack(word1, &image_struct1);
+
+   return image_struct1.depth;
+}
+
+uint
+usclib_volcanic_tex_state_base_level(uint2 tex_word2)
+{
+   uint32_t word2[] = { tex_word2.x, tex_word2.y };
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD2 image_struct2;
+
+   VOLCANIC_TEXSTATE_IMAGE_WORD2_unpack(word2, &image_struct2);
+
+   return image_struct2.baselevel;
+}
+
+uint3
+usclib_volcanic_tex_state_size(uint2 tex_word0,
+                               uint2 tex_word1,
+                               uint2 tex_word2,
+                               uint num_comps,
+                               enum glsl_sampler_dim dim,
+                               bool is_array,
+                               bool is_image,
+                               uint lod)
+{
+   uint32_t word0[] = { tex_word0.x, tex_word0.y };
+   uint32_t word1[] = { tex_word1.x, tex_word1.y };
+   uint32_t word2[] = { tex_word2.x, tex_word2.y };
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD0 image_struct0;
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD1 image_struct1;
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD2 image_struct2;
+
+   VOLCANIC_TEXSTATE_IMAGE_WORD0_unpack(word0, &image_struct0);
+   VOLCANIC_TEXSTATE_IMAGE_WORD1_unpack(word1, &image_struct1);
+   VOLCANIC_TEXSTATE_IMAGE_WORD2_unpack(word2, &image_struct2);
+
+   lod += image_struct2.baselevel;
+
+   uint3 size_comps = (uint3)(image_struct0.width + 1,
+                              image_struct0.height + 1,
+                              image_struct1.depth + 1);
+
+   if (is_array)
+      --num_comps;
+
+   for (unsigned u = 0; u < num_comps; ++u)
+      size_comps[u] = MAX2(size_comps[u] >> lod, 1);
+
+   if (is_array) {
+      if (dim == GLSL_SAMPLER_DIM_1D)
+         size_comps.y = size_comps.z;
+      else if (dim == GLSL_SAMPLER_DIM_CUBE && is_image)
+         size_comps.z /= 6;
+   }
+
+   return size_comps;
+}
+
+bool
+usclib_volcanic_smp_state_mipfilter(uint2 smp_word0)
+{
+   uint32_t word0[] = { smp_word0.x, smp_word0.y };
+   struct VOLCANIC_TEXSTATE_SAMPLER_WORD0 sampler_struct0;
+
+   VOLCANIC_TEXSTATE_SAMPLER_WORD0_unpack(word0, &sampler_struct0);
+
+   return sampler_struct0.mipfilter;
 }
