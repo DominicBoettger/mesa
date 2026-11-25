@@ -13,16 +13,123 @@
 #include "hwdef/volcanic_hw_utils.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
+#include "pvr_descriptor_set.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_volcanic_private.h"
+#include "util/bitset.h"
 #include "util/ralloc.h"
+#include "util/u_math.h"
 #include "vk_log.h"
 #include "vk_object.h"
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
+
+static void pvr_volcanic_init_descriptors(pco_data *data,
+                                          nir_shader *nir,
+                                          struct vk_pipeline_layout *layout,
+                                          void *mem_ctx)
+{
+   if (!layout)
+      return;
+
+   for (unsigned s = 0; s < layout->set_count; ++s) {
+      if (!layout->set_layouts[s])
+         continue;
+      const struct pvr_descriptor_set_layout *set_layout =
+         vk_to_pvr_descriptor_set_layout(layout->set_layouts[s]);
+      pco_descriptor_set_data *desc_set_data = &data->common.desc_sets[s];
+
+      if (!(BITFIELD_BIT(nir->info.stage) & set_layout->stage_flags))
+         continue;
+
+      desc_set_data->binding_count = set_layout->binding_count;
+      desc_set_data->bindings =
+         rzalloc_array_size(mem_ctx,
+                            sizeof(*desc_set_data->bindings),
+                            set_layout->binding_count);
+
+      for (unsigned b = 0; b < set_layout->binding_count; ++b) {
+         const struct pvr_descriptor_set_layout_binding *lb =
+            &set_layout->bindings[b];
+         desc_set_data->bindings[b].is_img_smp =
+            lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+         desc_set_data->bindings[b].is_inline_ubo =
+            lb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+      }
+   }
+}
+
+static void pvr_volcanic_setup_compute_data(pco_data *data,
+                                            nir_shader *nir,
+                                            struct vk_pipeline_layout *layout)
+{
+   static const gl_system_value vtxin_sys_vals[] = {
+      SYSTEM_VALUE_LOCAL_INVOCATION_INDEX,
+   };
+   static const gl_system_value coeff_sys_vals[] = {
+      SYSTEM_VALUE_WORKGROUP_ID,
+      SYSTEM_VALUE_NUM_WORKGROUPS,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(vtxin_sys_vals); i++) {
+      gl_system_value sv = vtxin_sys_vals[i];
+      if (BITSET_TEST(nir->info.system_values_read, sv)) {
+         nir_intrinsic_op op = nir_intrinsic_from_system_value(sv);
+         unsigned dwords = nir_intrinsic_infos[op].dest_components;
+         data->common.sys_vals[sv].start = data->common.vtxins;
+         data->common.sys_vals[sv].count = dwords;
+         data->common.vtxins += dwords;
+      }
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(coeff_sys_vals); i++) {
+      gl_system_value sv = coeff_sys_vals[i];
+      if (BITSET_TEST(nir->info.system_values_read, sv)) {
+         nir_intrinsic_op op = nir_intrinsic_from_system_value(sv);
+         unsigned dwords = nir_intrinsic_infos[op].dest_components;
+         if (dwords > 1U && (data->common.coeffs & 1U))
+            data->common.coeffs++;
+         data->common.sys_vals[sv].start = data->common.coeffs;
+         data->common.sys_vals[sv].count = dwords;
+         data->common.coeffs += dwords;
+      }
+   }
+
+   if (!layout)
+      return;
+
+   data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+   for (unsigned s = 0; s < layout->set_count; ++s) {
+      if (!layout->set_layouts[s])
+         continue;
+      const struct pvr_descriptor_set_layout *set_layout =
+         vk_to_pvr_descriptor_set_layout(layout->set_layouts[s]);
+      pco_descriptor_set_data *desc_set_data = &data->common.desc_sets[s];
+
+      if (!desc_set_data->used)
+         continue;
+
+      const unsigned desc_set_size_dw = set_layout->size / sizeof(uint32_t);
+      desc_set_data->range.start = data->common.shareds;
+      desc_set_data->range.count = desc_set_size_dw;
+      data->common.shareds += desc_set_size_dw;
+
+      for (unsigned b = 0; b < set_layout->binding_count; ++b) {
+         const struct pvr_descriptor_set_layout_binding *lb =
+            &set_layout->bindings[b];
+         if (lb->offset == ~0U)
+            continue;
+         desc_set_data->bindings[b].range = (pco_range){
+            .start = desc_set_data->range.start + (lb->offset / sizeof(uint32_t)),
+            .count = (lb->stride * lb->descriptor_count) / sizeof(uint32_t),
+            .stride = lb->stride / sizeof(uint32_t),
+         };
+      }
+   }
+}
 
 static uint32_t pvr_volcanic_count_nir_instrs(const nir_shader *nir)
 {
@@ -44,9 +151,11 @@ static VkResult pvr_volcanic_compile_stage_nir(
    struct pvr_device *device,
    VkPipelineCreateFlags2KHR flags,
    const VkPipelineShaderStageCreateInfo *stage_info,
+   struct vk_pipeline_layout *layout,
    void *mem_ctx,
    nir_shader **nir_out,
-   uint32_t *instr_count_out)
+   uint32_t *instr_count_out,
+   enum pco_encode_status *encode_status_out)
 {
    pco_ctx *ctx = device->pdevice->pco_ctx;
    pco_data data = { 0 };
@@ -56,16 +165,35 @@ static VkResult pvr_volcanic_compile_stage_nir(
    result = vk_pipeline_shader_stage_to_nir(&device->vk,
                                             flags,
                                             stage_info,
-                                            pco_spirv_options(),
-                                            pco_nir_options(),
+                                            pco_ctx_spirv_options(ctx),
+                                            pco_ctx_nir_options(ctx),
                                             mem_ctx,
                                             &nir);
    if (result != VK_SUCCESS)
       return result;
 
    pco_preprocess_nir(ctx, nir, &data);
+   pvr_volcanic_init_descriptors(&data, nir, layout, mem_ctx);
 
    *instr_count_out = pvr_volcanic_count_nir_instrs(nir);
+   *encode_status_out = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
+
+   if (stage_info->stage == VK_SHADER_STAGE_COMPUTE_BIT) {
+      pco_shader *shader;
+
+      pco_lower_nir(ctx, nir, &data);
+      pco_postprocess_nir(ctx, nir, &data);
+      pvr_volcanic_setup_compute_data(&data, nir, layout);
+      shader = pco_trans_nir(ctx, nir, &data, mem_ctx);
+      if (shader) {
+         pco_process_ir(ctx, shader);
+         pco_encode_ir(ctx, shader);
+         *encode_status_out = pco_shader_encode_status(shader);
+         assert(pco_shader_binary_size(shader) == 0U ||
+                *encode_status_out == PCO_ENCODE_STATUS_OK);
+      }
+   }
+
    *nir_out = nir;
    return VK_SUCCESS;
 }
@@ -119,12 +247,15 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          break;
       }
 
+      enum pco_encode_status encode_status = PCO_ENCODE_STATUS_NOT_ENCODED;
       result = pvr_volcanic_compile_stage_nir(device,
                                               pipeline->pipeline_flags,
                                               &info->stage,
+                                              pipeline->layout,
                                               mem_ctx,
                                               &nir,
-                                              &pipeline->compute.nir_instr_count);
+                                              &pipeline->compute.nir_instr_count,
+                                              &encode_status);
       if (result != VK_SUCCESS) {
          ralloc_free(mem_ctx);
          if (pipeline->layout)
@@ -132,6 +263,10 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          vk_object_free(&device->vk, pAllocator, pipeline);
          break;
       }
+
+      assert(pco_ctx_subgroup_size(device->pdevice->pco_ctx) ==
+             pipeline->target_info.subgroup_size);
+      pipeline->binary_encoded = (encode_status == PCO_ENCODE_STATUS_OK);
 
       pipeline->compute.workgroup_size[0] =
          MAX2(nir->info.workgroup_size[0], 1U);
@@ -224,16 +359,20 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       for (uint32_t s = 0; s < info->stageCount; s++) {
          nir_shader *nir = NULL;
          uint32_t instrs = 0U;
+         enum pco_encode_status encode_status = PCO_ENCODE_STATUS_NOT_ENCODED;
 
          result = pvr_volcanic_compile_stage_nir(device,
                                                  pipeline->pipeline_flags,
                                                  &info->pStages[s],
+                                                 pipeline->layout,
                                                  mem_ctx,
                                                  &nir,
-                                                 &instrs);
+                                                 &instrs,
+                                                 &encode_status);
          if (result != VK_SUCCESS)
             break;
 
+         (void)encode_status;
          pipeline->graphics.stage_mask |= info->pStages[s].stage;
          if (info->pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT)
             pipeline->graphics.vs_nir_instr_count = instrs;
