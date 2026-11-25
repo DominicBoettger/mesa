@@ -27,3 +27,7 @@ if with_imagination_vk
     subdir('drm-shim')
   endif
 endif
+
+if with_tests and (with_imagination_vk or with_tools.contains('imagination'))
+  subdir('tests')
+endif
