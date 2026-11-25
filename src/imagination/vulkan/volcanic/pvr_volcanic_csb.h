@@ -14,17 +14,24 @@
 #include "pvr_types.h"
 
 struct pvr_volcanic_cdm_kernel_info {
+   bool use_ext_block_type;
    bool indirect_present;
+   bool event_object_present;
+   bool pds_seq_dep;
+   uint32_t wg_mode;
    uint32_t usc_unified_size;
    uint32_t pds_temp_size;
    uint32_t pds_data_size;
    pvr_dev_addr_t pds_data_addr;
    pvr_dev_addr_t pds_code_addr;
    uint32_t sd_type;
+   bool usc_common_shared;
    uint32_t workgroup_x;
    uint32_t workgroup_y;
    uint32_t workgroup_z;
    uint32_t max_instances;
+   uint32_t event_type;
+   uint32_t usc_common_size;
    uint32_t workgroup_size_x;
    uint32_t workgroup_size_y;
    uint32_t workgroup_size_z;
@@ -39,8 +46,154 @@ struct pvr_volcanic_tex_image_info {
    uint32_t textype;
    uint32_t num_mip_levels;
    uint32_t baselevel;
+   uint32_t smpcnt;
+   uint32_t fmt_flags;
    bool mipmaps_present;
+   bool srgb_or_aux_flag;
    pvr_dev_addr_t texaddr;
+};
+
+struct pvr_volcanic_pbe_info {
+   pvr_dev_addr_t surface_addr;
+   uint32_t packmode;
+   uint32_t mrt_index;
+   uint32_t source_pos;
+   uint32_t source_format;
+   bool emptytile;
+   bool norm;
+   bool gamma;
+   uint32_t yuv_pack_flags;
+   uint32_t linestride;
+   uint32_t size_x_log2;
+   uint32_t size_y_log2;
+   uint32_t size_z_log2;
+   uint32_t memlayout;
+   bool dither;
+   bool tirt_enable;
+   uint32_t downscale;
+   uint32_t fbc_mode;
+   uint32_t rotation;
+   bool y_flip;
+   uint16_t minclip_x;
+   uint16_t maxclip_x;
+   uint16_t minclip_y;
+   uint16_t maxclip_y;
+   uint16_t zslice;
+};
+
+struct pvr_volcanic_dce_shader_info {
+   uint32_t stage;
+   uint32_t sync_or_pred_flags;
+   bool stage_aux_flag;
+   bool present;
+   uint32_t max_instances;
+   bool prim_id_enable;
+   uint32_t flatshade_ctrl;
+   uint32_t vertex_output_stride;
+   uint32_t output_size;
+   uint32_t input_size;
+   uint32_t cam_vertex_count;
+   uint32_t cam_size;
+   uint32_t usc_unified_size;
+   uint32_t usc_common_size;
+   uint32_t local_mem_alloc;
+   uint32_t pds_data_size;
+   uint32_t pds_temp_size;
+   pvr_dev_addr_t pds_code_addr;
+   pvr_dev_addr_t pds_data_addr;
+};
+
+struct pvr_volcanic_dce_draw_info {
+   uint32_t cut_index;
+   bool cut_index_enable;
+   uint32_t primitive_topology;
+   uint32_t patch_count_m1;
+   bool tess_enable;
+   bool gs_enable;
+   bool aux_geom_flag;
+   bool degen_cull_enable;
+   bool indirect_count_present;
+   bool multi_draw_present;
+   uint32_t arg_desc_count;
+   pvr_dev_addr_t arg_desc_addr;
+   uint32_t split_count;
+   pvr_dev_addr_t draw_data_addr;
+   pvr_dev_addr_t indirect_count_addr;
+   uint32_t draw_stride_bytes;
+   uint32_t max_draw_count;
+};
+
+struct pvr_volcanic_dce_non_indexed_draw_data {
+   uint32_t vertex_count;
+   uint32_t instance_count;
+   uint32_t first_vertex;
+   uint32_t first_instance;
+};
+
+struct pvr_volcanic_dce_indexed_draw_data {
+   uint64_t index_buffer_va;
+   uint32_t index_buffer_size;
+   uint32_t index_type;
+   uint32_t index_count;
+   uint32_t instance_count;
+   uint32_t first_index;
+   int32_t vertex_offset;
+   uint32_t first_instance;
+};
+
+struct pvr_volcanic_ppp_single_vp_info {
+   bool dce_scissor_active;
+   uint32_t upass;
+   bool two_sided;
+   bool db_enable;
+   bool sc_enable;
+   uint32_t objtype;
+   uint32_t passtype;
+   bool tag_write_disable;
+   bool depth_write_disable;
+   uint32_t depth_cmp_mode;
+   uint32_t point_line_width;
+   uint32_t stencil_ref;
+   pvr_dev_addr_t pds_data_addr;
+   uint32_t shader_table_index;
+   uint32_t fsr_width_log2;
+   uint32_t fsr_height_log2;
+   uint32_t region_clip_left;
+   uint32_t region_clip_right;
+   uint32_t region_clip_top;
+   uint32_t region_clip_bottom;
+   float viewport_a[6];
+   uint32_t wclamp;
+   uint32_t vtxsize;
+   bool rhw_pres;
+   uint32_t f32_linear;
+   uint32_t f32_flat;
+   uint32_t f32_npc;
+   bool winding_ccw;
+   bool pres_prim_id_mode;
+   bool clip_mode;
+   uint32_t cullmode;
+};
+
+struct pvr_volcanic_zls_v2_info {
+   uint32_t zformat;
+   uint32_t z_resolve_mode;
+   uint32_t s_resolve_mode;
+   bool zloaden;
+   bool zstoreen;
+   bool sloaden;
+   bool sstoreen;
+   bool z_fbc_or_flush;
+   bool s_fbc_or_flush;
+   uint32_t size_x_log2;
+   uint32_t size_y_log2;
+   bool twiddled;
+   bool fbcdc_enable;
+   uint16_t min_x;
+   uint16_t max_x;
+   uint16_t min_y;
+   uint16_t max_y;
+   uint16_t stride_pixels;
 };
 
 struct pvr_volcanic_kmd_compute_stream_info {
@@ -52,6 +205,7 @@ struct pvr_volcanic_kmd_compute_stream_info {
    bool force_linear_morton;
 };
 
+/* CDM */
 void pvr_volcanic_pack_cdm_kernel(
    const struct pvr_volcanic_cdm_kernel_info *info,
    uint32_t dwords_out[static 8]);
@@ -61,6 +215,7 @@ void pvr_volcanic_pack_cdm_stream_link(pvr_dev_addr_t target_addr,
 
 uint32_t pvr_volcanic_pack_cdm_terminate(void);
 
+/* TEXSTATE */
 void pvr_volcanic_pack_tex_image_words(
    const struct pvr_volcanic_tex_image_info *info,
    uint64_t words_out[static 3]);
@@ -69,12 +224,88 @@ void pvr_volcanic_pack_tex_stride_image_words(
    const struct pvr_volcanic_tex_image_info *info,
    uint64_t words_out[static 3]);
 
-uint64_t pvr_volcanic_pack_tex_sampler_point_clamp(bool non_normalized_coords);
+uint64_t pvr_volcanic_pack_tex_image_word3(uint32_t fbc_mode,
+                                           bool astc_flag,
+                                           uint32_t yuv_chroma_flags,
+                                           pvr_dev_addr_t plane3_addr);
 
+uint64_t pvr_volcanic_pack_tex_sampler_point_clamp(bool non_normalized_coords);
+uint64_t pvr_volcanic_pack_tex_sampler_word1(uint32_t bordercolor_index);
+
+/* PBESTATE */
 uint32_t pvr_volcanic_pack_pbe_state_word0(pvr_dev_addr_t surface_addr);
 
+void pvr_volcanic_pack_pbe_state_words(const struct pvr_volcanic_pbe_info *info,
+                                       uint32_t state_words_out[static 3]);
+
+void pvr_volcanic_pack_pbe_reg_words(const struct pvr_volcanic_pbe_info *info,
+                                     uint64_t reg_words_out[static 3]);
+
+/* IPF */
 uint32_t pvr_volcanic_pack_ipf_stream_link(pvr_dev_addr_t next_ctrl_addr);
 
+/* DCE (Volcanic 64-bit QWORD VDM replacement) */
+uint64_t pvr_volcanic_pack_dce_handle_entry(pvr_dev_addr_t stream_addr,
+                                            uint32_t qword_count);
+
+void pvr_volcanic_pack_dce_resident_desc(pvr_dev_addr_t handle_buf_addr,
+                                         pvr_dev_addr_t desc_addr,
+                                         uint64_t desc_out[static 2]);
+
+uint64_t pvr_volcanic_pack_dce_ppp_state_update(pvr_dev_addr_t ppp_addr,
+                                                uint32_t word_count);
+
+void pvr_volcanic_pack_dce_shader_state(
+   const struct pvr_volcanic_dce_shader_info *info,
+   uint64_t qwords_out[static 3]);
+
+uint32_t pvr_volcanic_pack_dce_draw(
+   const struct pvr_volcanic_dce_draw_info *info,
+   uint64_t qwords_out[static 5]);
+
+uint64_t pvr_volcanic_dce_non_indexed_arg_desc(void);
+void pvr_volcanic_dce_indexed_arg_desc(uint64_t desc_out[static 2]);
+
+void pvr_volcanic_pack_dce_depth_bias(float constant_factor,
+                                      float slope_factor,
+                                      float clamp,
+                                      uint64_t qwords_out[static 2]);
+
+uint64_t pvr_volcanic_pack_dce_sample_mask(uint32_t sample_mask);
+
+uint64_t pvr_volcanic_pack_dce_scissor_hdr(uint32_t count,
+                                           uint32_t table_select);
+
+uint64_t pvr_volcanic_pack_dce_scissor_rect(uint16_t min_x,
+                                            uint16_t max_x,
+                                            uint16_t min_y,
+                                            uint16_t max_y);
+
+uint64_t pvr_volcanic_pack_dce_scissor_dbias_emit(uint32_t viewport_count,
+                                                  bool dbias_mask_emit,
+                                                  bool scissor_emit);
+
+uint64_t pvr_volcanic_pack_dce_barrier(void);
+
+/* PPP (Volcanic TA_STATE_* & Indirect Pixel Shader Table) */
+uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
+   const struct pvr_volcanic_ppp_single_vp_info *info,
+   uint32_t *dwords_out,
+   uint32_t dword_capacity);
+
+void pvr_volcanic_pack_ppp_terminate(uint32_t width_px,
+                                     uint32_t height_px,
+                                     uint32_t dwords_out[static 3]);
+
+void pvr_volcanic_pack_pixel_shader_table_entry(
+   pvr_dev_addr_t pds_shader_base,
+   pvr_dev_addr_t pds_tex_unicode_base,
+   uint32_t pds_data_dwords,
+   uint32_t pds_temp_dwords,
+   uint32_t usc_unified_bytes,
+   uint64_t entry_out[static 2]);
+
+/* KMD_STREAM & CR */
 uint32_t pvr_volcanic_pack_kmd_compute_stream(
    const struct pvr_device_info *dev_info,
    const struct pvr_volcanic_kmd_compute_stream_info *info,
@@ -86,6 +317,8 @@ uint64_t pvr_volcanic_pack_cr_core_id(uint16_t b,
                                       uint16_t n,
                                       uint16_t c);
 
+uint64_t pvr_volcanic_pack_cr_soft_reset(bool garten_en);
+
 uint32_t pvr_volcanic_pack_cr_mmu_cbase_mapping(pvr_dev_addr_t pc_phys_addr);
 
 uint32_t pvr_volcanic_pack_cr_te_screen(uint32_t xmax_tiles,
@@ -96,5 +329,16 @@ uint32_t pvr_volcanic_pack_cr_ppp_screen(uint32_t width_px,
 
 uint32_t pvr_volcanic_pack_cr_isp_mtile_size(uint32_t mtile_x,
                                              uint32_t mtile_y);
+
+uint32_t pvr_volcanic_pack_cr_isp_ctl(uint16_t tiles_in_flight_pipe_ctl,
+                                      uint16_t upass_and_mode_ctl);
+
+uint32_t pvr_volcanic_pack_cr_isp_xtp_pipe_enable(uint32_t pipe_width_mode);
+
+uint32_t pvr_volcanic_pack_cr_isp_aa(uint32_t mode);
+
+void pvr_volcanic_pack_cr_zls_v2(const struct pvr_volcanic_zls_v2_info *info,
+                                 uint32_t *zlsctl_out,
+                                 uint64_t zls_words_out[static 3]);
 
 #endif /* PVR_VOLCANIC_CSB_H */

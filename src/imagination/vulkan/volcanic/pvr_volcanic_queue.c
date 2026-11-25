@@ -335,9 +335,11 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
                     sub_cmd->draw_count > 0U) {
             pvr_finishme(
-               "[GAP-CSB-VDM/PPP] Volcanic graphics sub-command (%u draws) "
-               "awaiting verified VDM/PPP CSB submit stream.",
-               sub_cmd->draw_count);
+               "Volcanic graphics sub-command recorded (%u draws, %u DCE QWs, "
+               "%u PPP updates); HWRT dataset & render KMD submit pending.",
+               sub_cmd->draw_count,
+               sub_cmd->dce_qword_count,
+               sub_cmd->ppp_state_count);
          }
       }
    }

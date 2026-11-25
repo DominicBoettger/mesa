@@ -20,8 +20,13 @@ void pvr_volcanic_pack_cdm_kernel(
           info->max_instances <= VOLCANIC_MAX_INSTANCES_PER_TASK);
 
    pvr_csb_pack (&dwords_out[0], CDMCTRL_KERNEL0, k0) {
-      k0.block_type = VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL;
+      k0.block_type = info->use_ext_block_type
+                         ? VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT
+                         : VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL;
       k0.indirect_present = info->indirect_present;
+      k0.event_object_present = info->event_object_present;
+      k0.pds_seq_dep = info->pds_seq_dep;
+      k0.wg_mode = info->wg_mode;
       k0.usc_unified_size = info->usc_unified_size;
       k0.pds_temp_size = info->pds_temp_size;
       k0.pds_data_size = info->pds_data_size;
@@ -31,6 +36,7 @@ void pvr_volcanic_pack_cdm_kernel(
    pvr_csb_pack (&dwords_out[1], CDMCTRL_KERNEL1, k1) {
       k1.data_addr = info->pds_data_addr;
       k1.sd_type = info->sd_type;
+      k1.usc_common_shared = info->usc_common_shared;
    }
 
    pvr_csb_pack (&dwords_out[2], CDMCTRL_KERNEL2, k2) {
@@ -51,6 +57,8 @@ void pvr_volcanic_pack_cdm_kernel(
 
    pvr_csb_pack (&dwords_out[6], CDMCTRL_KERNEL8, k8) {
       k8.max_instances = info->max_instances - 1U;
+      k8.event_type = info->event_type;
+      k8.usc_common_size = info->usc_common_size;
    }
 
    pvr_csb_pack (&dwords_out[7], CDMCTRL_KERNEL9, k9) {
@@ -104,11 +112,15 @@ void pvr_volcanic_pack_tex_image_words(
    pvr_csb_pack (&words_out[1], TEXSTATE_IMAGE_WORD1, w1) {
       w1.mipmaps_present = info->mipmaps_present;
       w1.depth = info->depth > 0U ? info->depth - 1U : 0U;
-      w1.texaddr = info->texaddr;
+      w1.srgb_or_aux_flag = info->srgb_or_aux_flag;
+      w1.texaddr_top = (uint32_t)((info->texaddr.addr >> 47) & 1U);
+      w1.texaddr = PVR_DEV_ADDR(info->texaddr.addr & ((UINT64_C(1) << 45) - 1U));
    }
 
    pvr_csb_pack (&words_out[2], TEXSTATE_IMAGE_WORD2, w2) {
       w2.num_mip_levels = info->num_mip_levels;
+      w2.fmt_flags = info->fmt_flags;
+      w2.smpcnt = info->smpcnt;
       w2.twocomp_gamma = VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF;
       w2.baselevel = info->baselevel;
    }
@@ -135,14 +147,36 @@ void pvr_volcanic_pack_tex_stride_image_words(
    pvr_csb_pack (&words_out[1], TEXSTATE_STRIDE_IMAGE_WORD1, w1) {
       w1.mipmaps_present = info->mipmaps_present;
       w1.stride = info->stride - 1U;
-      w1.texaddr = info->texaddr;
+      w1.texaddr_top = (uint32_t)((info->texaddr.addr >> 47) & 1U);
+      w1.texaddr = PVR_DEV_ADDR(info->texaddr.addr & ((UINT64_C(1) << 45) - 1U));
    }
 
    pvr_csb_pack (&words_out[2], TEXSTATE_IMAGE_WORD2, w2) {
       w2.num_mip_levels = info->num_mip_levels;
+      w2.fmt_flags = info->fmt_flags;
+      w2.smpcnt = info->smpcnt;
       w2.twocomp_gamma = VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF;
       w2.baselevel = info->baselevel;
    }
+}
+
+uint64_t pvr_volcanic_pack_tex_image_word3(uint32_t fbc_mode,
+                                           bool astc_flag,
+                                           uint32_t yuv_chroma_flags,
+                                           pvr_dev_addr_t plane3_addr)
+{
+   uint64_t word = 0U;
+
+   pvr_csb_pack (&word, TEXSTATE_IMAGE_WORD3, w3) {
+      w3.fbc_mode = fbc_mode;
+      w3.astc_flag = astc_flag;
+      w3.yuv_chroma_flags = yuv_chroma_flags;
+      w3.plane3_addr_top = (uint32_t)((plane3_addr.addr >> 47) & 1U);
+      w3.plane3_addr_low =
+         PVR_DEV_ADDR(plane3_addr.addr & ((UINT64_C(1) << 45) - 1U));
+   }
+
+   return word;
 }
 
 uint64_t pvr_volcanic_pack_tex_sampler_point_clamp(bool non_normalized_coords)
@@ -163,15 +197,101 @@ uint64_t pvr_volcanic_pack_tex_sampler_point_clamp(bool non_normalized_coords)
    return word;
 }
 
+uint64_t pvr_volcanic_pack_tex_sampler_word1(uint32_t bordercolor_index)
+{
+   uint64_t word = 0U;
+
+   pvr_csb_pack (&word, TEXSTATE_SAMPLER_WORD1, s1) {
+      s1.bordercolor_index = bordercolor_index;
+   }
+
+   return word;
+}
+
 uint32_t pvr_volcanic_pack_pbe_state_word0(pvr_dev_addr_t surface_addr)
 {
    uint32_t word = 0U;
 
    pvr_csb_pack (&word, PBESTATE_STATE_WORD0, state) {
-      state.address_low = surface_addr;
+      state.address_low = PVR_DEV_ADDR(surface_addr.addr & UINT64_C(0xffffffff));
    }
 
    return word;
+}
+
+void pvr_volcanic_pack_pbe_state_words(const struct pvr_volcanic_pbe_info *info,
+                                       uint32_t state_words_out[static 3])
+{
+   if (info->emptytile) {
+      state_words_out[0] = 0U;
+      pvr_csb_pack (&state_words_out[1], PBESTATE_STATE_WORD1, w1) {
+         w1.emptytile = true;
+      }
+      state_words_out[2] = 0U;
+      return;
+   }
+
+   pvr_csb_pack (&state_words_out[0], PBESTATE_STATE_WORD0, w0) {
+      w0.address_low =
+         PVR_DEV_ADDR(info->surface_addr.addr & UINT64_C(0xffffffff));
+   }
+
+   pvr_csb_pack (&state_words_out[1], PBESTATE_STATE_WORD1, w1) {
+      w1.yuv_pack_flags = info->yuv_pack_flags;
+      w1.gamma = info->gamma;
+      w1.mrt_index = info->mrt_index;
+      w1.norm = info->norm;
+      w1.packmode = info->packmode;
+      w1.emptytile = false;
+      w1.address_top = (uint32_t)((info->surface_addr.addr >> 47) & 1U);
+      w1.address_high =
+         PVR_DEV_ADDR(info->surface_addr.addr & UINT64_C(0x1fff00000000));
+   }
+
+   pvr_csb_pack (&state_words_out[2], PBESTATE_STATE_WORD2, w2) {
+      w2.source_pos = info->source_pos;
+      w2.source_format = info->source_format;
+   }
+}
+
+void pvr_volcanic_pack_pbe_reg_words(const struct pvr_volcanic_pbe_info *info,
+                                     uint64_t reg_words_out[static 3])
+{
+   if (info->emptytile) {
+      reg_words_out[0] = 0U;
+      reg_words_out[1] = 0U;
+      reg_words_out[2] = 0U;
+      return;
+   }
+
+   pvr_csb_pack (&reg_words_out[0], PBESTATE_REG_WORD0, r0) {
+      r0.linestride = info->linestride;
+      r0.size_z = info->size_z_log2;
+      r0.size_y = info->size_y_log2;
+      r0.size_x = info->size_x_log2;
+      r0.memlayout = info->memlayout;
+      r0.swiz_chan3 = VOLCANIC_PBESTATE_SWIZ_SOURCE_CHAN3;
+      r0.swiz_chan2 = VOLCANIC_PBESTATE_SWIZ_SOURCE_CHAN2;
+      r0.swiz_chan1 = VOLCANIC_PBESTATE_SWIZ_SOURCE_CHAN1;
+      r0.swiz_chan0 = VOLCANIC_PBESTATE_SWIZ_SOURCE_CHAN0;
+      r0.dither = info->dither;
+      r0.tirt_enable = info->tirt_enable;
+      r0.downscale = info->downscale;
+      r0.fbc_mode = info->fbc_mode;
+      r0.rotation = info->rotation;
+      r0.y_flip = info->y_flip;
+   }
+
+   pvr_csb_pack (&reg_words_out[1], PBESTATE_REG_WORD1, r1) {
+      r1.minclip_x = info->minclip_x;
+      r1.maxclip_x = info->maxclip_x;
+      r1.minclip_y = info->minclip_y;
+      r1.maxclip_y = info->maxclip_y;
+   }
+
+   pvr_csb_pack (&reg_words_out[2], PBESTATE_REG_WORD2, r2) {
+      r2.zslice = info->zslice;
+   }
 }
 
 uint32_t pvr_volcanic_pack_ipf_stream_link(pvr_dev_addr_t next_ctrl_addr)
@@ -184,6 +304,402 @@ uint32_t pvr_volcanic_pack_ipf_stream_link(pvr_dev_addr_t next_ctrl_addr)
    }
 
    return word;
+}
+
+uint64_t pvr_volcanic_pack_dce_handle_entry(pvr_dev_addr_t stream_addr,
+                                            uint32_t qword_count)
+{
+   uint64_t word = 0U;
+
+   pvr_csb_pack (&word, DCE_HANDLE_ENTRY, entry) {
+      entry.qword_count = qword_count;
+      entry.stream_addr = stream_addr;
+   }
+
+   return word;
+}
+
+void pvr_volcanic_pack_dce_resident_desc(pvr_dev_addr_t handle_buf_addr,
+                                         pvr_dev_addr_t desc_addr,
+                                         uint64_t desc_out[static 2])
+{
+   pvr_csb_pack (&desc_out[0], DCE_RESIDENT_DESC0, d0) {
+      d0.resident_enable = true;
+      d0.handle_buf_addr = handle_buf_addr;
+   }
+
+   pvr_csb_pack (&desc_out[1], DCE_RESIDENT_DESC1, d1) {
+      d1.desc_valid = true;
+      d1.desc_addr = desc_addr;
+   }
+}
+
+uint64_t pvr_volcanic_pack_dce_ppp_state_update(pvr_dev_addr_t ppp_addr,
+                                                uint32_t word_count)
+{
+   uint64_t word = 0U;
+
+   pvr_csb_pack (&word, DCE_PPP_STATE_UPDATE, ppp) {
+      ppp.word_count = word_count;
+      ppp.addr = ppp_addr;
+   }
+
+   return word;
+}
+
+void pvr_volcanic_pack_dce_shader_state(
+   const struct pvr_volcanic_dce_shader_info *info,
+   uint64_t qwords_out[static 3])
+{
+   pvr_csb_pack (&qwords_out[0], DCE_SHADER_STATE0, s0) {
+      s0.stage = info->stage;
+      s0.sync_or_pred_flags = info->sync_or_pred_flags;
+      s0.stage_aux_flag = info->stage_aux_flag;
+      s0.present = info->present;
+      s0.max_instances_m1 =
+         info->max_instances > 0U ? info->max_instances - 1U : 0U;
+      s0.prim_id_enable = info->prim_id_enable;
+      s0.flatshade_ctrl = info->flatshade_ctrl;
+      s0.vertex_output_stride = info->vertex_output_stride;
+      s0.output_size = info->output_size;
+      s0.input_size_m1 = info->input_size > 0U ? info->input_size - 1U : 0U;
+      s0.cam_vertex_count = info->cam_vertex_count;
+      s0.cam_size = info->cam_size;
+   }
+
+   pvr_csb_pack (&qwords_out[1], DCE_SHADER_STATE1, s1) {
+      s1.usc_unified_size = info->usc_unified_size;
+      s1.usc_common_size = info->usc_common_size;
+      s1.local_mem_alloc = info->local_mem_alloc;
+      s1.pds_data_size = info->pds_data_size;
+      s1.pds_temp_size = info->pds_temp_size;
+      s1.pds_code_addr = info->pds_code_addr;
+   }
+
+   pvr_csb_pack (&qwords_out[2], DCE_SHADER_STATE2, s2) {
+      s2.pds_data_addr = info->pds_data_addr;
+   }
+}
+
+uint32_t pvr_volcanic_pack_dce_draw(
+   const struct pvr_volcanic_dce_draw_info *info,
+   uint64_t qwords_out[static 5])
+{
+   uint32_t count = 3U;
+
+   pvr_csb_pack (&qwords_out[0], DCE_DRAW0, d0) {
+      d0.cut_index = info->cut_index;
+      d0.cut_index_enable = info->cut_index_enable;
+      d0.primitive_topology = info->primitive_topology;
+      d0.patch_count_m1 = info->patch_count_m1;
+      d0.tess_enable = info->tess_enable;
+      d0.gs_enable = info->gs_enable;
+      d0.aux_geom_flag = info->aux_geom_flag;
+      d0.degen_cull_enable = info->degen_cull_enable;
+      d0.indirect_count_present = info->indirect_count_present;
+      d0.multi_draw_present = info->multi_draw_present;
+   }
+
+   pvr_csb_pack (&qwords_out[1], DCE_DRAW1, d1) {
+      d1.arg_desc_count = info->arg_desc_count;
+      d1.arg_desc_addr = info->arg_desc_addr;
+   }
+
+   pvr_csb_pack (&qwords_out[2], DCE_DRAW2, d2) {
+      d2.split_count = info->split_count;
+      d2.draw_data_addr = info->draw_data_addr;
+   }
+
+   if (info->indirect_count_present) {
+      pvr_csb_pack (&qwords_out[count++], DCE_DRAW3, d3) {
+         d3.indirect_count_addr = info->indirect_count_addr;
+      }
+   }
+
+   if (info->multi_draw_present) {
+      pvr_csb_pack (&qwords_out[count++], DCE_DRAW4, d4) {
+         d4.draw_stride_dwords = info->draw_stride_bytes >> 2;
+         d4.max_draw_count = info->max_draw_count;
+      }
+   }
+
+   return count;
+}
+
+uint64_t pvr_volcanic_dce_non_indexed_arg_desc(void)
+{
+   return UINT64_C(0x1000000000000000);
+}
+
+void pvr_volcanic_dce_indexed_arg_desc(uint64_t desc_out[static 2])
+{
+   desc_out[0] = UINT64_C(0x0000000000000000);
+   desc_out[1] = UINT64_C(0x2000000000000004);
+}
+
+void pvr_volcanic_pack_dce_depth_bias(float constant_factor,
+                                      float slope_factor,
+                                      float clamp,
+                                      uint64_t qwords_out[static 2])
+{
+   pvr_csb_pack (&qwords_out[0], DCE_DEPTH_BIAS0, db0) {
+      db0.constant_factor = constant_factor;
+   }
+
+   pvr_csb_pack (&qwords_out[1], DCE_DEPTH_BIAS1, db1) {
+      db1.clamp = clamp;
+      db1.slope_factor = slope_factor;
+   }
+}
+
+uint64_t pvr_volcanic_pack_dce_sample_mask(uint32_t sample_mask)
+{
+   uint64_t word = 0U;
+
+   pvr_csb_pack (&word, DCE_SAMPLE_MASK, sm) {
+      sm.sample_mask = sample_mask;
+   }
+
+   return word;
+}
+
+uint64_t pvr_volcanic_pack_dce_scissor_hdr(uint32_t count,
+                                           uint32_t table_select)
+{
+   uint64_t word = 0U;
+   assert(count > 0U);
+
+   pvr_csb_pack (&word, DCE_SCISSOR_HDR, hdr) {
+      hdr.count_m1 = count - 1U;
+      hdr.table_select = table_select;
+   }
+
+   return word;
+}
+
+uint64_t pvr_volcanic_pack_dce_scissor_rect(uint16_t min_x,
+                                            uint16_t max_x,
+                                            uint16_t min_y,
+                                            uint16_t max_y)
+{
+   uint64_t word = 0U;
+
+   pvr_csb_pack (&word, DCE_SCISSOR_RECT, rect) {
+      rect.max_y = max_y;
+      rect.min_y = min_y;
+      rect.max_x = max_x;
+      rect.min_x = min_x;
+   }
+
+   return word;
+}
+
+uint64_t pvr_volcanic_pack_dce_scissor_dbias_emit(uint32_t viewport_count,
+                                                  bool dbias_mask_emit,
+                                                  bool scissor_emit)
+{
+   uint64_t word = 0U;
+   assert(viewport_count > 0U);
+
+   pvr_csb_pack (&word, DCE_SCISSOR_DBIAS_EMIT, emit) {
+      emit.viewport_count_m1 = viewport_count - 1U;
+      emit.dbias_mask_emit = dbias_mask_emit;
+      emit.scissor_emit = scissor_emit;
+   }
+
+   return word;
+}
+
+uint64_t pvr_volcanic_pack_dce_barrier(void)
+{
+   uint64_t word = 0U;
+
+   pvr_csb_pack (&word, DCE_BARRIER, barrier) {
+      barrier.opcode = VOLCANIC_DCE_OPCODE_BARRIER;
+   }
+
+   return word;
+}
+
+uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
+   const struct pvr_volcanic_ppp_single_vp_info *info,
+   uint32_t *dwords_out,
+   uint32_t dword_capacity)
+{
+   uint32_t idx = 0U;
+   assert(dword_capacity >= 23U);
+
+   /* Exact Volcanic single-viewport PPP header: 0x00ff0d87 (23 dwords). */
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_HEADER, hdr) {
+      hdr.pres_ispctl = true;
+      hdr.pres_ispctl_fa = true;
+      hdr.pres_ispctl_fb = true;
+      hdr.pres_pds_data_addr = true;
+      hdr.pres_pds_shader_table_fsr = true;
+      hdr.pres_region_clip = true;
+      hdr.pres_viewport = true;
+      hdr.view_port_count = 0U;
+      hdr.pres_wclamp = true;
+      hdr.pres_outselects = true;
+      hdr.pres_varying_word0 = true;
+      hdr.pres_varying_word1 = true;
+      hdr.pres_varying_word2 = true;
+      hdr.pres_ppp_ctrl = true;
+      hdr.pres_stream_out_size = true;
+      hdr.pres_stream_out_program = true;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_ISPCTL, ispctl) {
+      ispctl.dce_scissor_active = info->dce_scissor_active;
+      ispctl.upass = info->upass;
+      ispctl.two_sided = info->two_sided;
+      ispctl.bpres = false;
+      ispctl.dbenable = info->db_enable;
+      ispctl.scenable = info->sc_enable;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_ISPA, ispa) {
+      ispa.objtype = info->objtype;
+      ispa.passtype = info->passtype;
+      ispa.tagwritedisable = info->tag_write_disable;
+      ispa.dwritedisable = info->depth_write_disable;
+      ispa.dcmpmode = info->depth_cmp_mode;
+      ispa.pointlinewidth = info->point_line_width;
+      ispa.sref = info->stencil_ref;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_ISPB, ispb) {
+      ispb.scmpmode = VOLCANIC_TA_CMPMODE_ALWAYS;
+      ispb.sop1 = VOLCANIC_TA_ISPB_STENCILOP_KEEP;
+      ispb.sop2 = VOLCANIC_TA_ISPB_STENCILOP_KEEP;
+      ispb.sop3 = VOLCANIC_TA_ISPB_STENCILOP_KEEP;
+      ispb.scmpmask = 0xffU;
+      ispb.swmask = 0xffU;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_PDS_DATA_ADDR, pds_data) {
+      pds_data.pds_data_addr = info->pds_data_addr;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_PDS_SHADER_TABLE_FSR, ps_fsr) {
+      ps_fsr.fsr_width_log2 = info->fsr_width_log2;
+      ps_fsr.fsr_height_log2 = info->fsr_height_log2;
+      ps_fsr.fsr_combiner0 = VOLCANIC_TA_FSR_COMBINER_KEEP;
+      ps_fsr.fsr_combiner1 = VOLCANIC_TA_FSR_COMBINER_KEEP;
+      ps_fsr.shader_table_index = info->shader_table_index;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_REGION_CLIP0, rc0) {
+      rc0.mode = VOLCANIC_TA_REGION_CLIP_MODE_OUTSIDE;
+      rc0.left = info->region_clip_left;
+      rc0.right = info->region_clip_right;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_REGION_CLIP1, rc1) {
+      rc1.top = info->region_clip_top;
+      rc1.bottom = info->region_clip_bottom;
+   }
+
+   struct VOLCANIC_TA_STATE_VIEWPORT vp = {
+      .a0 = info->viewport_a[0],
+      .a1 = info->viewport_a[1],
+      .a2 = info->viewport_a[2],
+      .a3 = info->viewport_a[3],
+      .a4 = info->viewport_a[4],
+      .a5 = info->viewport_a[5],
+   };
+   VOLCANIC_TA_STATE_VIEWPORT_pack(&dwords_out[idx], &vp);
+   idx += VOLCANIC_TA_STATE_VIEWPORT_length;
+
+   pvr_csb_pack (&dwords_out[idx++], TA_WCLAMP, wclamp) {
+      wclamp.val = info->wclamp ? info->wclamp : 0x29e12e13U;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_OUTPUT_SEL, outsel) {
+      outsel.vtxsize = info->vtxsize;
+      outsel.rhw_pres = info->rhw_pres;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_VARYING0, v0) {
+      v0.f32_linear = info->f32_linear;
+      v0.f32_flat = info->f32_flat;
+      v0.f32_npc = info->f32_npc;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_VARYING1, v1) {
+      v1.f16_linear = 0U;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_VARYING2, v2) {
+      v2.output_clip_planes = 0U;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_PPP_CTRL, ctrl) {
+      ctrl.winding_ccw = info->winding_ccw;
+      ctrl.pres_prim_id_mode = info->pres_prim_id_mode;
+      ctrl.clip_mode = info->clip_mode;
+      ctrl.drawclippededges = true;
+      ctrl.wclampen = true;
+      ctrl.cullmode = info->cullmode;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_STREAM_OUT0, so0) {
+      so0.stream0_ta_output = true;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_STREAM_OUT1, so1) {
+      so1.sync = false;
+   }
+
+   pvr_csb_pack (&dwords_out[idx++], TA_STATE_STREAM_OUT2, so2) {
+      so2.pds_data_addr = PVR_DEV_ADDR(0U);
+   }
+
+   assert(idx == 23U);
+   return idx;
+}
+
+void pvr_volcanic_pack_ppp_terminate(uint32_t width_px,
+                                     uint32_t height_px,
+                                     uint32_t dwords_out[static 3])
+{
+   const uint32_t tiles_x = width_px > 0U ? ((width_px + 31U) >> 5) : 1U;
+   const uint32_t tiles_y = height_px > 0U ? ((height_px + 31U) >> 5) : 1U;
+
+   pvr_csb_pack (&dwords_out[0], TA_STATE_HEADER, hdr) {
+      hdr.pres_terminate = true;
+   }
+
+   pvr_csb_pack (&dwords_out[1], TA_STATE_TERMINATE0, term0) {
+      term0.clip_right = tiles_x - 1U;
+      term0.clip_bottom = tiles_y - 1U;
+   }
+
+   pvr_csb_pack (&dwords_out[2], TA_STATE_TERMINATE1, term1) {
+      term1.clip_left = 0U;
+      term1.render_target = 0U;
+   }
+}
+
+void pvr_volcanic_pack_pixel_shader_table_entry(
+   pvr_dev_addr_t pds_shader_base,
+   pvr_dev_addr_t pds_tex_unicode_base,
+   uint32_t pds_data_dwords,
+   uint32_t pds_temp_dwords,
+   uint32_t usc_unified_bytes,
+   uint64_t entry_out[static 2])
+{
+   pvr_csb_pack (&entry_out[0], TA_PIXEL_SHADER_TABLE_ENTRY0, e0) {
+      e0.pds_tex_unicode_base = pds_tex_unicode_base;
+      e0.pds_shader_base = pds_shader_base;
+   }
+
+   pvr_csb_pack (&entry_out[1], TA_PIXEL_SHADER_TABLE_ENTRY1, e1) {
+      e1.pds_data_size = (pds_data_dwords + 3U) >> 2;
+      e1.pds_temp_size = (pds_temp_dwords + 1U) >> 1;
+      e1.entry_valid_flag = true;
+      e1.usc_unified_size = (usc_unified_bytes + 63U) >> 6;
+   }
 }
 
 uint32_t pvr_volcanic_pack_kmd_compute_stream(
@@ -262,6 +778,17 @@ uint64_t pvr_volcanic_pack_cr_core_id(uint16_t b,
    return word;
 }
 
+uint64_t pvr_volcanic_pack_cr_soft_reset(bool garten_en)
+{
+   uint64_t word = 0U;
+
+   pvr_csb_pack (&word, CR_SOFT_RESET, sr) {
+      sr.garten_en = garten_en;
+   }
+
+   return word;
+}
+
 uint32_t pvr_volcanic_pack_cr_mmu_cbase_mapping(pvr_dev_addr_t pc_phys_addr)
 {
    uint32_t word = 0U;
@@ -310,4 +837,74 @@ uint32_t pvr_volcanic_pack_cr_isp_mtile_size(uint32_t mtile_x,
    }
 
    return word;
+}
+
+uint32_t pvr_volcanic_pack_cr_isp_ctl(uint16_t tiles_in_flight_pipe_ctl,
+                                      uint16_t upass_and_mode_ctl)
+{
+   uint32_t word = 0U;
+
+   pvr_csb_pack (&word, CR_ISP_CTL, ctl) {
+      ctl.tiles_in_flight_pipe_ctl = tiles_in_flight_pipe_ctl;
+      ctl.upass_and_mode_ctl = upass_and_mode_ctl;
+   }
+
+   return word;
+}
+
+uint32_t pvr_volcanic_pack_cr_isp_xtp_pipe_enable(uint32_t pipe_width_mode)
+{
+   uint32_t word = 0U;
+
+   pvr_csb_pack (&word, CR_ISP_XTP_PIPE_ENABLE, reg) {
+      reg.pipe_width_mode = pipe_width_mode;
+   }
+
+   return word;
+}
+
+uint32_t pvr_volcanic_pack_cr_isp_aa(uint32_t mode)
+{
+   uint32_t word = 0U;
+
+   pvr_csb_pack (&word, CR_ISP_AA, reg) {
+      reg.mode = mode;
+   }
+
+   return word;
+}
+
+void pvr_volcanic_pack_cr_zls_v2(const struct pvr_volcanic_zls_v2_info *info,
+                                 uint32_t *zlsctl_out,
+                                 uint64_t zls_words_out[static 3])
+{
+   pvr_csb_pack (zlsctl_out, CR_ISP_ZLSCTL, ctl) {
+      ctl.s_resolve_mode = info->s_resolve_mode;
+      ctl.s_fbc_or_flush = info->s_fbc_or_flush;
+      ctl.z_fbc_or_flush = info->z_fbc_or_flush;
+      ctl.z_resolve_mode = info->z_resolve_mode;
+      ctl.zformat = info->zformat;
+      ctl.sstoreen = info->sstoreen;
+      ctl.sloaden = info->sloaden;
+      ctl.zstoreen = info->zstoreen;
+      ctl.zloaden = info->zloaden;
+   }
+
+   pvr_csb_pack (&zls_words_out[0], CR_ZLS_WORD0, w0) {
+      w0.size_y_log2 = info->size_y_log2;
+      w0.size_x_log2 = info->size_x_log2;
+      w0.twiddled = info->twiddled;
+      w0.fbcdc_enable = info->fbcdc_enable;
+   }
+
+   pvr_csb_pack (&zls_words_out[1], CR_ZLS_WORD1, w1) {
+      w1.min_x = info->min_x;
+      w1.max_x_m1 = info->max_x > 0U ? info->max_x - 1U : 0U;
+      w1.min_y = info->min_y;
+      w1.max_y_m1 = info->max_y > 0U ? info->max_y - 1U : 0U;
+   }
+
+   pvr_csb_pack (&zls_words_out[2], CR_ZLS_WORD2, w2) {
+      w2.stride_m1 = info->stride_pixels > 0U ? info->stride_pixels - 1U : 0U;
+   }
 }

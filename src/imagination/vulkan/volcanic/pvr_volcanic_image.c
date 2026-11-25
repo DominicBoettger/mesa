@@ -55,6 +55,21 @@ static uint32_t pvr_volcanic_sampler_addr_mode(VkSamplerAddressMode mode)
    }
 }
 
+static uint32_t pvr_volcanic_smpcnt_from_samples(VkSampleCountFlagBits samples)
+{
+   switch (samples) {
+   case VK_SAMPLE_COUNT_2_BIT:
+      return VOLCANIC_TEXSTATE_SMPCNT_2X;
+   case VK_SAMPLE_COUNT_4_BIT:
+      return VOLCANIC_TEXSTATE_SMPCNT_4X;
+   case VK_SAMPLE_COUNT_8_BIT:
+      return VOLCANIC_TEXSTATE_SMPCNT_8X;
+   case VK_SAMPLE_COUNT_1_BIT:
+   default:
+      return VOLCANIC_TEXSTATE_SMPCNT_1X;
+   }
+}
+
 static uint32_t pvr_volcanic_textype_from_view(VkImageViewType view_type,
                                                enum pvr_memlayout memlayout)
 {
@@ -112,7 +127,9 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       .textype = textype,
       .num_mip_levels = MIN2(iview->vk.level_count, 15U),
       .baselevel = MIN2(iview->vk.base_mip_level, 15U),
+      .smpcnt = pvr_volcanic_smpcnt_from_samples(image->vk.samples),
       .mipmaps_present = image->vk.mip_levels > 1U,
+      .srgb_or_aux_flag = vk_format_is_srgb(pCreateInfo->format),
       .texaddr = PVR_DEV_ADDR_OFFSET(image->dev_addr,
                                      iview->vk.base_array_layer *
                                         plane->layer_size),
@@ -247,9 +264,9 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          (pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
    }
 
-   sampler->descriptor.words[1] = 0U;
+   sampler->descriptor.words[1] = pvr_volcanic_pack_tex_sampler_word1(0U);
    sampler->descriptor.gather_words[0] = sampler->descriptor.words[0];
-   sampler->descriptor.gather_words[1] = 0U;
+   sampler->descriptor.gather_words[1] = sampler->descriptor.words[1];
 
    *pSampler = pvr_sampler_to_handle(sampler);
    return VK_SUCCESS;

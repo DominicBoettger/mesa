@@ -12,9 +12,11 @@
 #include <vulkan/vulkan.h>
 
 #include "pco/pco.h"
+#include "pco/pco_data.h"
 #include "pvr_bo.h"
 #include "pvr_common.h"
 #include "pvr_csb.h"
+#include "pvr_descriptor_set.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
 #include "pvr_macros.h"
@@ -60,6 +62,24 @@ struct pvr_volcanic_pipeline {
          uint32_t max_instances;
          uint32_t shared_size;
          uint32_t nir_instr_count;
+
+         struct pvr_suballoc_bo *shader_bo;
+         struct pvr_pds_upload pds_primary;
+         uint32_t pds_primary_data_size_dw;
+         uint32_t pds_primary_temps;
+
+         uint32_t usc_temps;
+         uint32_t usc_vtxins;
+         uint32_t usc_coeffs;
+         uint32_t usc_shareds;
+         uint32_t entry_offset;
+
+         uint32_t desc_set_used_mask;
+         pco_range desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
+
+         uint8_t *binary_copy;
+         uint32_t binary_size;
+         char *nir_str;
       } compute;
       struct {
          uint32_t stage_mask;
@@ -67,6 +87,26 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_nir_instr_count;
          uint32_t color_attachment_count;
          VkFormat color_formats[8];
+
+         VkPrimitiveTopology topology;
+         VkCullModeFlags cull_mode;
+         VkFrontFace front_face;
+         bool depth_bias_enable;
+         bool depth_write_enable;
+         VkCompareOp depth_compare_op;
+         bool has_static_viewport;
+         VkViewport static_viewport;
+         bool has_static_scissor;
+         VkRect2D static_scissor;
+
+         struct pvr_suballoc_bo *vs_shader_bo;
+         struct pvr_suballoc_bo *fs_shader_bo;
+         uint8_t *vs_binary_copy;
+         uint32_t vs_binary_size;
+         uint8_t *fs_binary_copy;
+         uint32_t fs_binary_size;
+         char *vs_nir_str;
+         char *fs_nir_str;
       } graphics;
    };
 };
@@ -110,6 +150,17 @@ struct pvr_volcanic_sub_cmd {
    uint32_t draw_count;
    uint32_t num_shared_regs;
    bool uses_barrier;
+
+   /* Volcanic graphics DCE / PPP / PBE / ISP state tracking */
+   struct pvr_bo *dce_handle_bo;
+   uint32_t dce_qword_count;
+   uint32_t ppp_state_count;
+   uint32_t fb_width;
+   uint32_t fb_height;
+   uint32_t isp_ctl;
+   uint32_t isp_xtp_pipe_enable;
+   uint32_t pbe_state_words[3];
+   uint64_t pbe_reg_words[3];
 };
 
 struct pvr_volcanic_cmd_buffer {
@@ -121,6 +172,7 @@ struct pvr_volcanic_cmd_buffer {
 
    struct list_head sub_cmds;
    struct list_head bo_list;
+   struct list_head suballoc_bo_list;
 
    struct pvr_volcanic_sub_cmd *current_sub_cmd;
    const struct pvr_volcanic_pipeline *compute_pipeline;
@@ -128,6 +180,18 @@ struct pvr_volcanic_cmd_buffer {
    const struct pvr_volcanic_render_pass *render_pass;
    const struct pvr_volcanic_framebuffer *framebuffer;
    bool in_render_pass;
+
+   const struct pvr_descriptor_set *compute_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
+   const struct pvr_descriptor_set *gfx_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
+
+   VkViewport viewport;
+   bool viewport_set;
+   VkRect2D scissor;
+   bool scissor_set;
+
+   pvr_dev_addr_t index_buffer_va;
+   uint32_t index_buffer_size;
+   uint32_t index_type;
 
    uint8_t push_constants[PVR_MAX_PUSH_CONSTANTS_SIZE];
    uint32_t push_constants_size;
