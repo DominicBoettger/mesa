@@ -611,18 +611,15 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    const struct pvr_volcanic_pipeline *pipeline)
 {
    struct pvr_device *device = cmd_buffer->device;
-   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-   struct pvr_pds_vertex_shader_sa_program sa_prog = { 0 };
-   uint32_t code_buf[64] = { 0 };
-   uint32_t data_buf[64] = { 0 };
+   uint32_t code_buf[PVR_MAX_DESCRIPTOR_SETS] = { 0 };
+   uint32_t data_buf[PVR_MAX_DESCRIPTOR_SETS * 3U] = { 0 };
    struct pvr_pds_upload pds_upload = { 0 };
-   uint32_t dma_count = 0U;
    VkResult result;
 
    if (pipeline->compute.desc_set_used_mask == 0U)
       return VK_SUCCESS;
 
-   /* Count active bound descriptor sets first to mark last DMA cleanly. */
+   /* Count active bound descriptor sets first to lay out 64b SRC0s + 32b SRC1s. */
    uint32_t total_sets = 0U;
    for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       if (!(pipeline->compute.desc_set_used_mask & BITFIELD_BIT(s)))
@@ -634,7 +631,12 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    if (total_sets == 0U)
       return VK_SUCCESS;
 
-   uint32_t emitted = 0U;
+   /* Emit pure Volcanic PDS DOUTD data & code segments (volcanic/pds.xml):
+    *   data[0 .. 2*N-1]: 64-bit DOUTD SRC0 (doffset[60:48] | sbase[47:0])
+    *   data[2*N .. 3*N-1]: 32-bit DOUTD SRC1 (last[31] | dest=COMMON[30:28] | bsize[11:0])
+    *   code[0 .. N-1]: Volcanic DOUTD instructions (0xf0000000, end=1 on last)
+    */
+   uint32_t kick = 0U;
    for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       if (!(pipeline->compute.desc_set_used_mask & BITFIELD_BIT(s)))
          continue;
@@ -643,35 +645,35 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
          continue;
 
       const pco_range range = pipeline->compute.desc_set_ranges[s];
-      emitted++;
-      const bool is_last = (emitted == total_sets);
+      const bool is_last = (kick + 1U == total_sets);
+      uint64_t doutd_src0 = 0U;
+      uint32_t doutd_src1 = 0U;
 
-      dma_count += pvr_pds_encode_dma_burst(
-         &sa_prog.dma_control[dma_count],
-         &sa_prog.dma_address[dma_count],
-         range.start,
-         range.count,
-         set->dev_addr.addr,
-         is_last,
-         dev_info);
+      pvr_volcanic_pack_pds_doutd_dma(range.start,
+                                      range.count,
+                                      set->dev_addr,
+                                      VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+                                      is_last,
+                                      &doutd_src0,
+                                      &doutd_src1);
+
+      data_buf[kick * 2U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffU);
+      data_buf[kick * 2U + 1U] = (uint32_t)(doutd_src0 >> 32);
+      data_buf[total_sets * 2U + kick] = doutd_src1;
+      code_buf[kick] = pvr_volcanic_pack_pds_inst_doutd(
+         false, is_last, kick, total_sets * 2U + kick);
+      kick++;
    }
 
-   sa_prog.num_dma_kicks = dma_count;
-   sa_prog.kick_usc = false;
-
-   pvr_pds_set_sizes_vertex_shader_sa(&sa_prog, dev_info);
-   assert(sa_prog.code_size <= ARRAY_SIZE(code_buf));
-   assert(sa_prog.data_size <= ARRAY_SIZE(data_buf));
-
-   pvr_pds_generate_vertex_shader_sa_code_segment(&sa_prog, code_buf, dev_info);
-   pvr_pds_generate_vertex_shader_sa_data_segment(&sa_prog, data_buf, dev_info);
+   const uint32_t data_size_dw = total_sets * 3U;
+   const uint32_t code_size_dw = total_sets;
 
    result = pvr_gpu_upload_pds(device,
                                data_buf,
-                               sa_prog.data_size,
+                               data_size_dw,
                                16U,
                                code_buf,
-                               sa_prog.code_size,
+                               code_size_dw,
                                16U,
                                16U,
                                &pds_upload);
@@ -685,7 +687,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       .indirect_present = false,
       .usc_unified_size = 0U,
       .pds_temp_size = 0U,
-      .pds_data_size = DIV_ROUND_UP(sa_prog.data_size, 4U),
+      .pds_data_size = DIV_ROUND_UP(data_size_dw, 4U),
       .pds_data_addr = PVR_DEV_ADDR(pds_upload.data_offset),
       .pds_code_addr = PVR_DEV_ADDR(pds_upload.code_offset),
       .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_PDS,

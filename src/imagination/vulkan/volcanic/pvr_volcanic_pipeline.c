@@ -23,6 +23,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_private.h"
 #include "util/bitset.h"
 #include "util/ralloc.h"
@@ -251,15 +252,13 @@ static VkResult pvr_volcanic_upload_compute_pds(
       pds_prog.num_work_groups_regs[2] = base + 2U;
    }
 
-   const pvr_dev_addr_t exec_addr =
-      PVR_DEV_ADDR_OFFSET(pipeline->compute.shader_bo->dev_addr,
-                          pipeline->compute.entry_offset);
+   const pvr_dev_addr_t usc_exec_offset = PVR_DEV_ADDR(
+      (pipeline->compute.shader_bo->dev_addr.addr -
+       device->heaps.usc_heap->base_addr.addr) +
+      pipeline->compute.entry_offset);
 
-   pvr_pds_setup_doutu(&pds_prog.usc_task_control,
-                       exec_addr.addr,
-                       pipeline->compute.usc_temps,
-                       VOLCANIC_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE,
-                       false);
+   pds_prog.usc_task_control.src0 = pvr_volcanic_pack_pds_doutu_src0(
+      usc_exec_offset, pipeline->compute.usc_temps, false, false, false);
 
    pvr_pds_compute_shader(&pds_prog, NULL, PDS_GENERATE_SIZES, dev_info);
 
@@ -507,7 +506,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          vk_pipeline_layout_ref(pipeline->layout);
 
       pco_get_target_info(dev_info, &pipeline->target_info);
-      pipeline->binary_encoded = pco_arch_supports_binary_encoding(dev_info);
+      pipeline->binary_encoded = false;
 
       pipeline->graphics.topology = info->pInputAssemblyState
                                        ? info->pInputAssemblyState->topology

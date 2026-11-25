@@ -28,15 +28,30 @@ SPDX-License-Identifier: MIT
     <value name="FULL"      value="2"/>
   </enum>
 
-  <struct name="DOUT_FIELDS_DOUTD_SRC0" length="1">
+  <enum name="DOUTD_DEST">
+    <value name="UNIFIED_STORE" value="0"/>
+    <value name="COMMON_STORE"  value="1"/>
+  </enum>
+
+  <struct name="DOUT_FIELDS_DOUTD_SRC0" length="2">
     <field name="doffset" start="48" end="60" type="uint"/>
     <field name="sbase" start="0" end="47" shift="0" type="address"/>
   </struct>
 
   <struct name="DOUT_FIELDS_DOUTD_SRC1" length="1">
     <field name="last" start="31" end="31" type="bool"/>
-    <field name="dest" start="28" end="30" type="uint"/>
+    <field name="dest" start="28" end="30" type="DOUTD_DEST"/>
     <field name="bsize" start="0" end="11" type="uint"/>
+  </struct>
+
+  <struct name="DOUT_FIELDS_DOUTU_SRC0" length="2">
+    <field name="temps" start="33" end="39" type="uint">
+      <define name="UNIT_SIZE" value="2"/>
+    </field>
+    <field name="instance_rate" start="32" end="32" type="bool"/>
+    <field name="sample_rate" start="31" end="31" type="bool"/>
+    <field name="mode" start="30" end="30" type="bool"/>
+    <field name="exe_addr" start="0" end="29" shift="2" type="address"/>
   </struct>
 
   <struct name="DOUT_FIELDS_DOUTI_SRC" length="1">

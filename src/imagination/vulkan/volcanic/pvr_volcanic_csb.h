@@ -215,6 +215,26 @@ void pvr_volcanic_pack_cdm_stream_link(pvr_dev_addr_t target_addr,
 
 uint32_t pvr_volcanic_pack_cdm_terminate(void);
 
+/* PDS (Volcanic DOUTU & DOUTD) */
+uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
+                                          uint32_t usc_temps,
+                                          bool mode,
+                                          bool sample_rate,
+                                          bool instance_rate);
+
+void pvr_volcanic_pack_pds_doutd_dma(uint32_t dest_offset_dwords,
+                                     uint32_t bsize_dwords,
+                                     pvr_dev_addr_t src_addr,
+                                     uint32_t dest_store,
+                                     bool last,
+                                     uint64_t *src0_out,
+                                     uint32_t *src1_out);
+
+uint32_t pvr_volcanic_pack_pds_inst_doutd(bool cc,
+                                          bool end,
+                                          uint32_t src0_const64_idx,
+                                          uint32_t src1_const32_idx);
+
 /* TEXSTATE */
 void pvr_volcanic_pack_tex_image_words(
    const struct pvr_volcanic_tex_image_info *info,

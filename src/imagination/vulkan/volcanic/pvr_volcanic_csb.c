@@ -92,6 +92,71 @@ uint32_t pvr_volcanic_pack_cdm_terminate(void)
    return word;
 }
 
+uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
+                                          uint32_t usc_temps,
+                                          bool mode,
+                                          bool sample_rate,
+                                          bool instance_rate)
+{
+   const uint32_t temps_2reg = (usc_temps + 1U) >> 1;
+   uint64_t word = 0U;
+
+   assert((usc_exec_offset.addr & 3U) == 0U);
+   assert(temps_2reg <= 0x7fU);
+
+   pvr_csb_pack (&word, PDSINST_DOUT_FIELDS_DOUTU_SRC0, doutu) {
+      doutu.temps = temps_2reg;
+      doutu.instance_rate = instance_rate;
+      doutu.sample_rate = sample_rate;
+      doutu.mode = mode;
+      doutu.exe_addr = PVR_DEV_ADDR(usc_exec_offset.addr & UINT64_C(0xffffffff));
+   }
+
+   return word;
+}
+
+void pvr_volcanic_pack_pds_doutd_dma(uint32_t dest_offset_dwords,
+                                     uint32_t bsize_dwords,
+                                     pvr_dev_addr_t src_addr,
+                                     uint32_t dest_store,
+                                     bool last,
+                                     uint64_t *src0_out,
+                                     uint32_t *src1_out)
+{
+   assert(dest_offset_dwords <= 0x1fffU);
+   assert(bsize_dwords <= 0xfffU);
+
+   pvr_csb_pack (src0_out, PDSINST_DOUT_FIELDS_DOUTD_SRC0, src0) {
+      src0.doffset = dest_offset_dwords;
+      src0.sbase = PVR_DEV_ADDR(src_addr.addr & ((UINT64_C(1) << 48) - 1U));
+   }
+
+   pvr_csb_pack (src1_out, PDSINST_DOUT_FIELDS_DOUTD_SRC1, src1) {
+      src1.last = last;
+      src1.dest = dest_store;
+      src1.bsize = bsize_dwords;
+   }
+}
+
+uint32_t pvr_volcanic_pack_pds_inst_doutd(bool cc,
+                                          bool end,
+                                          uint32_t src0_const64_idx,
+                                          uint32_t src1_const32_idx)
+{
+   /* Verified Volcanic DOUTD opcode = 0xf0000000:
+    *   [27]    = cc
+    *   [26]    = end
+    *   [19:11] = src0 (9-bit 64-bit const index)
+    *   [10:3]  = src1 (8-bit 32-bit const index)
+    */
+   assert(src0_const64_idx <= 0x1ffU);
+   assert(src1_const32_idx <= 0xffU);
+
+   return 0xf0000000U | ((uint32_t)cc << 27) | ((uint32_t)end << 26) |
+          ((src0_const64_idx & 0x1ffU) << 11) |
+          ((src1_const32_idx & 0xffU) << 3);
+}
+
 void pvr_volcanic_pack_tex_image_words(
    const struct pvr_volcanic_tex_image_info *info,
    uint64_t words_out[static 3])

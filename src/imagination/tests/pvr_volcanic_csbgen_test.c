@@ -89,6 +89,42 @@ int main(void)
       pvr_csb_unpack(&term_word, CDMCTRL_STREAM_TERMINATE);
    assert(term.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_TERMINATE);
 
+   /* 2b. Volcanic PDS DOUTU & DOUTD exact bit-layout round-trip (volcanic/pds.xml). */
+   uint64_t doutu = pvr_volcanic_pack_pds_doutu_src0(
+      PVR_DEV_ADDR(UINT64_C(0x12340)), 7U, true, false, true);
+   /* exe_addr >> 2 at [29:0] (NOT Rogue [31:2]!), mode[30]=1, sample_rate[31]=0,
+    * instance_rate[32]=1, temps = DIV_ROUND_UP(7, 2) = 4 at [39:33].
+    */
+   assert((doutu & 0x3fffffffULL) == (UINT64_C(0x12340) >> 2));
+   assert(((doutu >> 30) & 1ULL) == 1ULL);
+   assert(((doutu >> 31) & 1ULL) == 0ULL);
+   assert(((doutu >> 32) & 1ULL) == 1ULL);
+   assert(((doutu >> 33) & 0x7fULL) == 4ULL);
+   struct VOLCANIC_PDSINST_DOUT_FIELDS_DOUTU_SRC0 doutu_u =
+      pvr_csb_unpack(&doutu, PDSINST_DOUT_FIELDS_DOUTU_SRC0);
+   assert(doutu_u.exe_addr.addr == UINT64_C(0x12340));
+   assert(doutu_u.mode && !doutu_u.sample_rate && doutu_u.instance_rate);
+   assert(doutu_u.temps == 4U);
+
+   uint64_t doutd_src0 = 0U;
+   uint32_t doutd_src1 = 0U;
+   pvr_volcanic_pack_pds_doutd_dma(
+      12U,
+      4U,
+      PVR_DEV_ADDR(UINT64_C(0x8000123456)),
+      VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+      true,
+      &doutd_src0,
+      &doutd_src1);
+   /* SRC0: doffset[60:48] = 12, raw 48-bit sbase[47:0], bit 62 (Rogue SLCMODE) = 0! */
+   assert((doutd_src0 & ((UINT64_C(1) << 48) - 1U)) == UINT64_C(0x8000123456));
+   assert(((doutd_src0 >> 48) & 0x1fffULL) == 12ULL);
+   assert(((doutd_src0 >> 62) & 1ULL) == 0ULL);
+   /* SRC1: last[31]=1, dest[30:28]=1 (COMMON_STORE), bsize[11:0]=4, [27:12]=0! */
+   assert(doutd_src1 == (0x80000000U | (1U << 28) | 4U));
+   uint32_t doutd_inst = pvr_volcanic_pack_pds_inst_doutd(false, true, 0U, 2U);
+   assert(doutd_inst == (0xf0000000U | (1U << 26) | (0U << 11) | (2U << 3)));
+
    /* 3. Volcanic TEXSTATE 32K (15b w/h), raw byte VA, smpcnt[7:6], WORD3, SAMPLER_WORD1. */
    const struct pvr_volcanic_tex_image_info tinfo = {
       .width = 32768U, /* proves 15-bit width [41:27] */
