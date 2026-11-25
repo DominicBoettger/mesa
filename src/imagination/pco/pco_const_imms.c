@@ -163,6 +163,18 @@ inline static const struct const_reg_def *constreg_lookup(uint32_t imm)
                   constreg_cmp);
 }
 
+bool pco_rogue_const_reg_val(unsigned idx, uint32_t *val_out)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(const_reg_defs); ++i) {
+      if (const_reg_defs[i].idx == idx) {
+         *val_out = const_reg_defs[i].val;
+         return true;
+      }
+   }
+
+   return false;
+}
+
 /**
  * \brief Converts immediates into constant register lookups where possible.
  *

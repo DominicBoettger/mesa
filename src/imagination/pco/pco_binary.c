@@ -111,21 +111,29 @@ static unsigned pco_encode_igrp(struct util_dynarray *buf, pco_igrp *igrp)
  */
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader)
 {
-   assert(shader->is_grouped);
-
    util_dynarray_init(&shader->binary, shader);
 
    if (!pco_arch_supports_binary_encoding(ctx->dev_info)) {
-      /* [GAP-ISA-1..4]: Volcanic USC binary ISA encoding (instruction-group
-       * headers, ALU/bitwise/control/backend opcodes, register-bank/mux
-       * encodings, and special register indices) has no public Imagination
-       * specification or upstream Mesa definition. Fail closed with 0 bytes
-       * rather than emitting Rogue opcodes for Volcanic silicon.
-       */
       shader->encode_status = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
-      mesa_loge("PCO binary encoding is not yet implemented for Volcanic ISA");
+      mesa_loge("PCO binary encoding is not supported for target architecture");
       return;
    }
+
+   if (ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      if (pco_encode_volcanic_shader(ctx, shader)) {
+         shader->encode_status = PCO_ENCODE_STATUS_OK;
+         if (pco_should_print_binary(shader))
+            pco_print_binary(shader, stdout, "after encoding");
+         if (pco_should_print_stats(shader))
+            pco_print_shader_stats(shader, stdout);
+      } else {
+         util_dynarray_clear(&shader->binary);
+         shader->encode_status = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
+      }
+      return;
+   }
+
+   assert(shader->is_grouped);
 
    unsigned bytes_encoded = 0;
    pco_foreach_func_in_shader (func, shader) {

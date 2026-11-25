@@ -1804,6 +1804,8 @@ static_assert(sizeof(pco_smp_flags) == sizeof(uint16_t),
 
 /* PCO IR passes. */
 bool pco_const_imms(pco_shader *shader);
+bool pco_rogue_const_reg_val(unsigned idx, uint32_t *val_out);
+bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader);
 bool pco_bool(pco_shader *shader);
 bool pco_cf(pco_shader *shader);
 bool pco_dce(pco_shader *shader);

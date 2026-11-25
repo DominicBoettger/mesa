@@ -106,8 +106,8 @@ void pco_get_target_info(const struct pvr_device_info *dev_info,
             ? PVR_GET_FEATURE_VALUE(dev_info, fbcdc_architecture, 0U)
             : 0U,
       .uses_volcanic_usc_isa = is_volcanic,
-      .binary_encoding_supported = !is_volcanic,
-      .supports_bda_40bit_global = false,
+      .binary_encoding_supported = true,
+      .supports_bda_40bit_global = is_volcanic,
       .has_brn65104 = PVR_HAS_QUIRK(dev_info, 65104),
       .has_brn69700 = PVR_HAS_QUIRK(dev_info, 69700),
       .has_brn74812 = PVR_HAS_QUIRK(dev_info, 74812),
@@ -123,7 +123,9 @@ void pco_get_target_info(const struct pvr_device_info *dev_info,
 
 bool pco_arch_supports_binary_encoding(const struct pvr_device_info *dev_info)
 {
-   return dev_info && dev_info->ident.arch == PVR_DEVICE_ARCH_ROGUE;
+   return dev_info &&
+          (dev_info->ident.arch == PVR_DEVICE_ARCH_ROGUE ||
+           dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC);
 }
 
 const struct spirv_to_nir_options *pco_ctx_spirv_options(const pco_ctx *ctx)
@@ -415,10 +417,13 @@ pco_precomp_data pco_get_precomp_data(pco_shader *shader)
  */
 struct pvr_stats pco_get_pvr_stats(pco_shader *shader)
 {
-   assert(shader->is_grouped);
+   const bool is_volcanic =
+      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   if (!is_volcanic)
+      assert(shader->is_grouped);
 
    unsigned shader_size = pco_shader_binary_size(shader);
-   if (pco_arch_supports_binary_encoding(shader->ctx->dev_info))
+   if (shader->encode_status == PCO_ENCODE_STATUS_OK)
       assert(shader_size > 0);
 
    unsigned loop_count = 0;
@@ -432,23 +437,64 @@ struct pvr_stats pco_get_pvr_stats(pco_shader *shader)
       pco_foreach_loop_in_func (loop, func) {
          loop_count++;
       }
-      pco_foreach_igrp_in_func (igrp, func) {
-         igrp_count++;
-         switch (igrp->hdr.alutype) {
-         case PCO_ALUTYPE_MAIN:
-            main_count++;
-            break;
+      if (shader->is_grouped) {
+         pco_foreach_igrp_in_func (igrp, func) {
+            igrp_count++;
+            switch (igrp->hdr.alutype) {
+            case PCO_ALUTYPE_MAIN:
+               main_count++;
+               break;
 
-         case PCO_ALUTYPE_BITWISE:
-            bitwise_count++;
-            break;
+            case PCO_ALUTYPE_BITWISE:
+               bitwise_count++;
+               break;
 
-         case PCO_ALUTYPE_CONTROL:
-            control_count++;
-            break;
+            case PCO_ALUTYPE_CONTROL:
+               control_count++;
+               break;
 
-         default:
-            UNREACHABLE("Invalid pco_alutype");
+            default:
+               UNREACHABLE("Invalid pco_alutype");
+            }
+         }
+      } else {
+         pco_foreach_instr_in_func (instr, func) {
+            igrp_count++;
+            switch (instr->op) {
+            case PCO_OP_LOGICAL:
+            case PCO_OP_SHIFT:
+            case PCO_OP_UBFE:
+            case PCO_OP_IBFE:
+            case PCO_OP_BFI:
+            case PCO_OP_COPYSIGN:
+            case PCO_OP_CBS:
+            case PCO_OP_FTB:
+            case PCO_OP_REV:
+            case PCO_OP_SHUFFLE:
+            case PCO_OP_MOVI32:
+               bitwise_count++;
+               break;
+
+            case PCO_OP_BR:
+            case PCO_OP_BR_NEXT:
+            case PCO_OP_BR_SKIP_NEXT:
+            case PCO_OP_CNDST:
+            case PCO_OP_CNDEF:
+            case PCO_OP_CNDSM:
+            case PCO_OP_CNDLT:
+            case PCO_OP_CNDEND:
+            case PCO_OP_MUTEX:
+            case PCO_OP_NOP:
+            case PCO_OP_WDF:
+            case PCO_OP_WOP:
+            case PCO_OP_SAVL:
+               control_count++;
+               break;
+
+            default:
+               main_count++;
+               break;
+            }
          }
       }
    }

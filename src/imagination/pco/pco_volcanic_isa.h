@@ -1,0 +1,628 @@
+/*
+ * Copyright © 2026 Omamobile Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef PCO_VOLCANIC_ISA_H
+#define PCO_VOLCANIC_ISA_H
+
+/**
+ * \file pco_volcanic_isa.h
+ *
+ * \brief Clean-room PowerVR Volcanic USC ISA definitions, encoders, and
+ *        decoders for DXT-48-1536 and CXTP-48-1536 targets.
+ *
+ * Volcanic USC uses 1..4 little-endian 32-bit dwords per single-family
+ * instruction with bit 31 as End-Of-Instruction (EOI), trailing default-word
+ * elision, 16 canonical register banks, inline scoreboard fences
+ * (fence_wait / fence_set / SF), and 128-wide hardware SLOT registers.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define PCO_VOLCANIC_EOI_BIT (0x80000000U)
+#define PCO_VOLCANIC_PAYLOAD_MASK (0x7fffffffU)
+#define PCO_VOLCANIC_MAX_WORDS (4U)
+#define PCO_VOLCANIC_SC_COUNT (128U)
+
+/** Volcanic USC instruction family (W0[6:0] prefix tree). */
+enum pco_volcanic_family {
+   PCO_VOLCANIC_FAM_FOP = 0,
+   PCO_VOLCANIC_FAM_DOT8 = 1,
+   PCO_VOLCANIC_FAM_INT = 2,
+   PCO_VOLCANIC_FAM_BIT_LUT32 = 3, /* Prefix W0[3:0]=0x6 (NO_DST1_TST_OP1) */
+   PCO_VOLCANIC_FAM_BIT_LUT16 = 4, /* Prefix W0[5:0]=0x38 (NO_P0_LUT) */
+   PCO_VOLCANIC_FAM_MOV = 5,
+   PCO_VOLCANIC_FAM_ITR = 6,
+   PCO_VOLCANIC_FAM_DMA = 7,
+   PCO_VOLCANIC_FAM_EMI = 8,
+   PCO_VOLCANIC_FAM_RSTORE = 9,
+   PCO_VOLCANIC_FAM_PSB_WR = 10,
+   PCO_VOLCANIC_FAM_PSB_RD = 11,
+   PCO_VOLCANIC_FAM_RLOAD = 12,
+   PCO_VOLCANIC_FAM_SMP = 13,
+   PCO_VOLCANIC_FAM_AF32 = 14,
+   PCO_VOLCANIC_FAM_CTRL_BP = 15, /* Prefix W0[5:0]=0x08 */
+   PCO_VOLCANIC_FAM_CTRL = 16,    /* Prefix W0[5:0]=0x1c */
+   PCO_VOLCANIC_FAM_COND = 17,
+   PCO_VOLCANIC_FAM_TAP = 18,
+   PCO_VOLCANIC_FAM_INVALID = 19,
+};
+
+/** Canonical Volcanic USC register banks (0..15). */
+enum pco_volcanic_bank {
+   PCO_VOLCANIC_BANK_NONE = 0,
+   PCO_VOLCANIC_BANK_INTERNAL = 1,     /* i0..i7 */
+   PCO_VOLCANIC_BANK_SLOT = 2,         /* sl0..sl15 (cross-lane uniform) */
+   PCO_VOLCANIC_BANK_POUT = 3,         /* pout0..pout31 */
+   PCO_VOLCANIC_BANK_TEMP = 4,         /* r0..r255 */
+   PCO_VOLCANIC_BANK_VI = 5,           /* vi0..vi127 */
+   PCO_VOLCANIC_BANK_CF = 6,           /* cf0..cf131 (/3 in ITR/MOV) */
+   PCO_VOLCANIC_BANK_SH = 7,           /* sh0..sh511 */
+   PCO_VOLCANIC_BANK_SC = 8,           /* sc0..sc127 */
+   PCO_VOLCANIC_BANK_CS = 9,           /* cs0..cs1023 (common store/local) */
+   PCO_VOLCANIC_BANK_SR = 10,          /* sr0..sr60 (61 = UNDEF) */
+   PCO_VOLCANIC_BANK_EMC = 11,         /* execution mask counter */
+   PCO_VOLCANIC_BANK_IMM = 12,         /* inline immediate */
+   PCO_VOLCANIC_BANK_BIT_PRED_DST = 13,/* p0 predicate destination */
+   PCO_VOLCANIC_BANK_DMA_GLOBAL = 14,  /* zero/unbased DMA sentinel */
+   PCO_VOLCANIC_BANK_INDEXED = 15,
+};
+
+/** Volcanic register or inline immediate operand. */
+struct pco_volcanic_reg {
+   enum pco_volcanic_bank bank;
+   uint16_t index;
+};
+
+static inline struct pco_volcanic_reg
+pco_vreg(enum pco_volcanic_bank bank, uint16_t index)
+{
+   return (struct pco_volcanic_reg){ .bank = bank, .index = index };
+}
+
+static inline struct pco_volcanic_reg pco_vreg_none(void)
+{
+   return pco_vreg(PCO_VOLCANIC_BANK_NONE, 0);
+}
+
+/** Universal 2-bit execution condition code (CC). */
+enum pco_volcanic_cc {
+   PCO_VOLCANIC_CC_ALWAYS = 0,
+   PCO_VOLCANIC_CC_EXEC_MASK = 1,
+   PCO_VOLCANIC_CC_NOT_P0 = 2,
+   PCO_VOLCANIC_CC_P0 = 3,
+};
+
+/** Universal sub-fence flag (SF, lossless 2-bit bijection). */
+enum pco_volcanic_sf {
+   PCO_VOLCANIC_SF_0 = 0,
+   PCO_VOLCANIC_SF_1 = 1,
+   PCO_VOLCANIC_SF_NONE = 2,
+   PCO_VOLCANIC_SF_ALT = 3,
+};
+
+/** Verified Volcanic special register indices (SR bank 10). */
+enum pco_volcanic_sr {
+   PCO_VOLCANIC_SR_WG_ID_X = 0,
+   PCO_VOLCANIC_SR_WG_ID_Y = 1,
+   PCO_VOLCANIC_SR_WG_ID_Z = 2,
+   PCO_VOLCANIC_SR_WG_ID_W = 3,
+   PCO_VOLCANIC_SR_GEOM_HEAP = 5,
+   PCO_VOLCANIC_SR_VS_FIXED = 7,
+   PCO_VOLCANIC_SR_FACE_ORIENT = 8,
+   PCO_VOLCANIC_SR_LOCAL_MEM_BASE = 9,
+   PCO_VOLCANIC_SR_SLOT_NUM = 11,
+   PCO_VOLCANIC_SR_INST_NUM = 14, /* 0..127 on 128-wide Volcanic */
+   PCO_VOLCANIC_SR_TASK_OFFSET = 16,
+   PCO_VOLCANIC_SR_TILE_LD0 = 17,
+   PCO_VOLCANIC_SR_TILE_ST0 = 21,
+   PCO_VOLCANIC_SR_PIX_X = 33,
+   PCO_VOLCANIC_SR_CENTROID_X = 34,
+   PCO_VOLCANIC_SR_PIX_Y = 35,
+   PCO_VOLCANIC_SR_CENTROID_Y = 36,
+   PCO_VOLCANIC_SR_TILE_LD4 = 38,
+   PCO_VOLCANIC_SR_TILE_ST4 = 42,
+   PCO_VOLCANIC_SR_TIMER_LO = 46,
+   PCO_VOLCANIC_SR_TIMER_HI = 47,
+   PCO_VOLCANIC_SR_COV_MASK0 = 54,
+   PCO_VOLCANIC_SR_COV_MASK1 = 55,
+   PCO_VOLCANIC_SR_LOCAL_ADDR_INST_NUM = 56,
+   PCO_VOLCANIC_SR_CLUSTER_NUM = 58,
+   PCO_VOLCANIC_SR_UNDEF = 61,
+};
+
+/* ---- ISA_CTRL (0x1c) ---- */
+
+enum pco_volcanic_ctrl_op {
+   PCO_VOLCANIC_CTRL_BR = 0,
+   PCO_VOLCANIC_CTRL_BA = 1,
+   PCO_VOLCANIC_CTRL_BRLT = 2,
+   PCO_VOLCANIC_CTRL_LAPC = 3,
+   PCO_VOLCANIC_CTRL_SAVL = 4,
+   PCO_VOLCANIC_CTRL_BREAKPOINT = 5,
+   PCO_VOLCANIC_CTRL_LIMM = 6,
+   PCO_VOLCANIC_CTRL_OLCHK = 7,
+   PCO_VOLCANIC_CTRL_MUTEX = 9,
+   PCO_VOLCANIC_CTRL_NOP = 10,
+   PCO_VOLCANIC_CTRL_PHAS = 11,
+   PCO_VOLCANIC_CTRL_END = 12,
+   PCO_VOLCANIC_CTRL_WGBARRIER = 13,
+};
+
+struct pco_volcanic_ctrl {
+   enum pco_volcanic_ctrl_op op;
+   uint8_t fence_wait; /* 0..3 */
+   uint8_t fence_set;  /* 0..7 */
+   uint8_t bcc;        /* 0..6 (4 = LIMM sentinel) */
+   uint8_t dst;        /* SLOT sl0..sl15 */
+   bool link;
+   bool phas_end;
+   bool flag_b;
+   uint8_t mutex_id;   /* 0..15 */
+   bool flag_a;        /* mutex lock/release */
+   bool trigger;
+   bool phase_rate;
+   uint32_t imm;       /* 32-bit LIMM or signed/unsigned 30-bit dword offset */
+   uint8_t min_words;  /* 1..4 (0 = auto-elide) */
+};
+
+/* ---- ISA_COND (0x1e) ---- */
+
+enum pco_volcanic_cond_op {
+   PCO_VOLCANIC_COND_CNDST = 0,
+   PCO_VOLCANIC_COND_CNDEF = 1,
+   PCO_VOLCANIC_COND_CNDSM = 2,
+   PCO_VOLCANIC_COND_CNDLT = 3,
+   PCO_VOLCANIC_COND_CNDEND = 4,
+   PCO_VOLCANIC_COND_CNDLTB = 5,
+};
+
+struct pco_volcanic_cond {
+   enum pco_volcanic_cond_op op;
+   enum pco_volcanic_cc cc;
+   uint8_t cc2;        /* 0..3 */
+   uint8_t sf;         /* 0..5 (4 = default) */
+   uint8_t fence_wait; /* 0..3 */
+   uint8_t fence_set;  /* 0..7 */
+   uint8_t p0;         /* 0..6 */
+   uint8_t p1;         /* 0..6 */
+   bool neg0;
+   bool neg1;
+   uint16_t adj;       /* 0..2047 */
+   uint8_t min_words;  /* 0..4 */
+};
+
+/* ---- ISA_FOP (odd W0) ---- */
+
+enum pco_volcanic_fop_op {
+   PCO_VOLCANIC_FOP_FMAD = 0,
+   PCO_VOLCANIC_FOP_FMUL = 1,
+   PCO_VOLCANIC_FOP_FADD = 2,
+   PCO_VOLCANIC_FOP_FMOVC_PRED = 7,
+   PCO_VOLCANIC_FOP_FMOV = 8,
+   PCO_VOLCANIC_FOP_FCOMP = 9,
+   PCO_VOLCANIC_FOP_FMOVC = 10,
+   PCO_VOLCANIC_FOP_FFRC = 11,
+};
+
+enum pco_volcanic_fop_fmt {
+   PCO_VOLCANIC_FOP_FMT_F16_LO = 0,
+   PCO_VOLCANIC_FOP_FMT_F16_HI = 1,
+   PCO_VOLCANIC_FOP_FMT_F32 = 2,
+   PCO_VOLCANIC_FOP_FMT_F16X2 = 3,
+};
+
+struct pco_volcanic_fop {
+   enum pco_volcanic_fop_op op;
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   uint8_t tst_type; /* 0..7 */
+   uint8_t cmp_mode; /* 0..3 */
+   struct pco_volcanic_reg dst0;
+   struct pco_volcanic_reg dst1; /* INTERNAL 0..7 or NONE */
+   struct pco_volcanic_reg src0;
+   struct pco_volcanic_reg src1;
+   struct pco_volcanic_reg src2;
+   enum pco_volcanic_fop_fmt dst0_fmt;
+   enum pco_volcanic_fop_fmt src0_fmt;
+   enum pco_volcanic_fop_fmt src1_fmt;
+   enum pco_volcanic_fop_fmt src2_fmt;
+   uint8_t dst1_fmt;
+   bool sat;
+   bool rtz;
+   bool src0_neg, src0_abs, src0_flr;
+   uint8_t src1_mod;
+   bool src2_neg, src2_abs, src2_flr;
+};
+
+/* ---- ISA_AF32 (0x1a) ---- */
+
+enum pco_volcanic_af32_op {
+   PCO_VOLCANIC_AF32_FRCP = 0,
+   PCO_VOLCANIC_AF32_FRSQ = 1,
+   PCO_VOLCANIC_AF32_FLOG = 3,
+   PCO_VOLCANIC_AF32_FEXP = 5,
+   PCO_VOLCANIC_AF32_FSIN = 8,
+   PCO_VOLCANIC_AF32_FSIN_HP = 9,
+   PCO_VOLCANIC_AF32_FCOS = 10,
+   PCO_VOLCANIC_AF32_FCOS_HP = 11,
+   PCO_VOLCANIC_AF32_FATAN = 12,
+};
+
+struct pco_volcanic_af32 {
+   enum pco_volcanic_af32_op op;
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   struct pco_volcanic_reg dst;
+   struct pco_volcanic_reg src;
+   enum pco_volcanic_fop_fmt dst_fmt;
+   bool src_f16;
+   bool src_elem_hi;
+   bool src_abs;
+   bool src_neg;
+};
+
+/* ---- ISA_INT (W0[3:0]=0x0) ---- */
+
+enum pco_volcanic_int_op {
+   PCO_VOLCANIC_INT_IMOV = 0,
+   PCO_VOLCANIC_INT_IADD = 1,
+   PCO_VOLCANIC_INT_IMUL = 2,
+   PCO_VOLCANIC_INT_IMAD_OR_LT = 3,
+   PCO_VOLCANIC_INT_EQ_OR_MAX = 4,
+   PCO_VOLCANIC_INT_IMAD_ALT_OR_NEQ = 5,
+   PCO_VOLCANIC_INT_GTE = 6,
+   PCO_VOLCANIC_INT_IMAD64_OR_GT_OR_MIN = 7,
+   PCO_VOLCANIC_INT_LTE = 8,
+   PCO_VOLCANIC_INT_MOV_OR_TIMER = 11,
+};
+
+enum pco_volcanic_int_alu_mode {
+   PCO_VOLCANIC_INT_MODE_ALU = 0,
+   PCO_VOLCANIC_INT_MODE_CMP = 1,
+   PCO_VOLCANIC_INT_MODE_MINMAX = 2,
+   PCO_VOLCANIC_INT_MODE_SPECIAL = 3,
+};
+
+enum pco_volcanic_int_fmt {
+   PCO_VOLCANIC_INT_FMT_U8 = 0,
+   PCO_VOLCANIC_INT_FMT_S8 = 1,
+   PCO_VOLCANIC_INT_FMT_U16 = 2,
+   PCO_VOLCANIC_INT_FMT_S16 = 3,
+   PCO_VOLCANIC_INT_FMT_U32 = 4,
+   PCO_VOLCANIC_INT_FMT_S32 = 5,
+   PCO_VOLCANIC_INT_FMT_U64 = 6,
+   PCO_VOLCANIC_INT_FMT_S64 = 7,
+};
+
+enum pco_volcanic_int_res_fmt {
+   PCO_VOLCANIC_INT_RES_8 = 0,
+   PCO_VOLCANIC_INT_RES_16 = 1,
+   PCO_VOLCANIC_INT_RES_32 = 2,
+   PCO_VOLCANIC_INT_RES_64 = 3,
+   PCO_VOLCANIC_INT_RES_F16_TO_U8 = 4,
+   PCO_VOLCANIC_INT_RES_UNORM8_TO_F16 = 5,
+};
+
+struct pco_volcanic_int {
+   enum pco_volcanic_int_op op;
+   enum pco_volcanic_int_alu_mode alu_mode;
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   uint8_t movc;
+   enum pco_volcanic_int_res_fmt res_fmt;
+   bool sat;
+   bool carry_sel;
+   uint8_t sub_mode;
+   struct pco_volcanic_reg dst0;
+   struct pco_volcanic_reg dst1;
+   struct pco_volcanic_reg src0;
+   struct pco_volcanic_reg src1;
+   struct pco_volcanic_reg src2;
+   struct pco_volcanic_reg src3;
+   enum pco_volcanic_int_fmt src0_fmt, src1_fmt, src2_fmt, src3_fmt;
+   uint8_t src0_elem, src1_elem, src2_elem;
+   bool src0_neg, src0_abs;
+   bool src1_neg, src1_abs;
+   bool src2_neg, src2_abs;
+};
+
+/* ---- ISA_BIT (0x06 full 32-bit LUT & 0x38 16-bit LUT) ---- */
+
+struct pco_volcanic_bit {
+   bool use_lut32; /* true = 0x06 (BIT_NO_DST1_TST_OP1), false = 0x38 */
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   uint8_t sft1_mode; /* +0x48 (0..15) */
+   uint8_t mask_mode; /* +0x4c (0..15) */
+   bool mask_en;      /* +0x50 */
+   uint8_t sft2_mode; /* +0x54 (0..15) */
+   uint8_t tst_op0;   /* +0x58 (0..7) */
+   uint8_t src_sel;   /* +0x5c (0..3) */
+   bool flag60;
+   uint32_t lut;      /* 32-bit LUT for 0x06 (duplicate 16b LUT for p0-indep) */
+   bool cnt_en;
+   uint8_t cnt_op;
+   uint8_t sh_c;      /* 0..7 (2=UBFE, 5=IBFE, 6=ROL) */
+   bool flag78;
+   bool flag7c;
+   uint8_t tst_op1;
+   struct pco_volcanic_reg dst0;
+   struct pco_volcanic_reg dst1; /* NONE for 0x06 */
+   struct pco_volcanic_reg src0;
+   struct pco_volcanic_reg src1;
+   struct pco_volcanic_reg src2;
+   struct pco_volcanic_reg src3;
+};
+
+/* ---- ISA_MOV (0x0a) ---- */
+
+enum pco_volcanic_mov_mode {
+   PCO_VOLCANIC_MOV_NORMAL = 0,
+   PCO_VOLCANIC_MOV_LDMOV = 1,
+   PCO_VOLCANIC_MOV_STMOV = 2,
+};
+
+struct pco_volcanic_mov {
+   enum pco_volcanic_mov_mode mov_mode;
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   uint8_t elem_size; /* 0..2 */
+   bool pck_dir;
+   uint8_t tst_op;    /* 0..11 */
+   struct pco_volcanic_reg src;      /* 12-bit slot (CS/TEMP/VI/SH/EMC/CF) */
+   struct pco_volcanic_reg dst;      /* 11-bit slot (CS/TEMP/VI/EMC/CF/SLOT/NONE) */
+   struct pco_volcanic_reg idx_addr; /* 15-bit slot (IMM/TEMP/NONE) */
+   struct pco_volcanic_reg conv_fmt; /* 11-bit slot (IMM 0..95 / reg) */
+   struct pco_volcanic_reg idx_mod;  /* 10-bit slot */
+   struct pco_volcanic_reg bst_len;  /* 10-bit slot */
+};
+
+/* ---- ISA_DMA (0x0e) ---- */
+
+enum pco_volcanic_dma_op {
+   PCO_VOLCANIC_DMA_MEMBARRIER0 = 0,
+   PCO_VOLCANIC_DMA_MEMBARRIER1 = 1,
+   PCO_VOLCANIC_DMA_MEMBARRIER2 = 2,
+   PCO_VOLCANIC_DMA_MEMBARRIER3 = 3,
+   PCO_VOLCANIC_DMA_ST = 4,
+   PCO_VOLCANIC_DMA_LD = 5,
+   PCO_VOLCANIC_DMA_ATOM32 = 6,
+   PCO_VOLCANIC_DMA_ATOM64 = 7,
+   PCO_VOLCANIC_DMA_IDF = 8,
+};
+
+enum pco_volcanic_dma_atomop {
+   PCO_VOLCANIC_ATOM_ADD = 0,
+   PCO_VOLCANIC_ATOM_SUB = 1,
+   PCO_VOLCANIC_ATOM_XCHG = 2,
+   PCO_VOLCANIC_ATOM_CMPXCHG = 3,
+   PCO_VOLCANIC_ATOM_UMIN = 4,
+   PCO_VOLCANIC_ATOM_IMIN = 5,
+   PCO_VOLCANIC_ATOM_UMAX = 6,
+   PCO_VOLCANIC_ATOM_IMAX = 7,
+   PCO_VOLCANIC_ATOM_AND = 8,
+   PCO_VOLCANIC_ATOM_OR = 9,
+   PCO_VOLCANIC_ATOM_XOR = 10,
+};
+
+struct pco_volcanic_dma {
+   enum pco_volcanic_dma_op op;
+   enum pco_volcanic_dma_atomop atomop;
+   enum pco_volcanic_cc cc;
+   uint8_t sf; /* 3-bit W0[10:8]: 0 = SF_NONE, 1..5 = sub-fence */
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   bool op_flag;
+   bool flag64;
+   bool flag65;
+   bool flag70;
+   bool cache_bypass;
+   bool cache_coherent;
+   uint8_t persist; /* 0..3 */
+   struct pco_volcanic_reg data;       /* 11b: store/atomic data */
+   struct pco_volcanic_reg index;      /* 5b: SLOT or NONE */
+   struct pco_volcanic_reg addr_base;  /* 10b: 64-bit BDA base pair (SH even) */
+   struct pco_volcanic_reg addr_off;   /* 9b: dynamic byte offset or NONE */
+   struct pco_volcanic_reg dst;        /* 11b: load/atomic result or NONE */
+   struct pco_volcanic_reg stride_src; /* 12b: IMM 1 for 1D */
+   struct pco_volcanic_reg burst_bytes;/* 12b: op54 (IMM 4/8/16, 0=2048) */
+   struct pco_volcanic_reg elem_count; /* 12b: op5c (IMM 1 for 1D) */
+   struct pco_volcanic_reg aux_state;  /* 10b: op68 (NONE) */
+};
+
+/* ---- ISA_EMI (0x3a) ---- */
+
+enum pco_volcanic_emi_op {
+   PCO_VOLCANIC_EMI_ISP_READ_DEPTH = 12,
+   PCO_VOLCANIC_EMI_ISP_READ_STENCIL = 13,
+   PCO_VOLCANIC_EMI_UVSW_WRITE = 14,
+   PCO_VOLCANIC_EMI_UVSW_EMIT = 15,
+   PCO_VOLCANIC_EMI_UVSW_ENDTASK = 16,
+   PCO_VOLCANIC_EMI_UVSW_EMIT_ENDTASK = 17,
+   PCO_VOLCANIC_EMI_UVSW_CUT = 18,
+   PCO_VOLCANIC_EMI_UVSW_EMIT_CUT = 19,
+   PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK = 20,
+};
+
+struct pco_volcanic_emi {
+   enum pco_volcanic_emi_op op;
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   uint8_t stream_id;
+   struct pco_volcanic_reg src0; /* UVSW output slot (IMM 0..255) */
+   struct pco_volcanic_reg src1; /* value */
+   struct pco_volcanic_reg dst;  /* ISPREAD dest or NONE */
+};
+
+/* ---- ISA_ITR (0x0c) ---- */
+
+struct pco_volcanic_itr {
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   uint8_t persp_mode; /* 0 = linear, 1..3 = perspective */
+   bool sat;
+   uint8_t itr_mode;   /* 0=PIXEL, 1=SAMPLE, 2=CENTROID */
+   bool flag4c;
+   uint8_t count;      /* 1..16 (16 encodes as 0) */
+   struct pco_volcanic_reg coeff_src;   /* CF (divided by 3) */
+   struct pco_volcanic_reg coeff_idx;   /* SLOT or NONE */
+   struct pco_volcanic_reg w_coeff;     /* CF (divided by 3) or NONE */
+   struct pco_volcanic_reg w_idx;       /* SLOT or NONE */
+   struct pco_volcanic_reg dst;         /* TEMP/VI/NONE */
+   struct pco_volcanic_reg sample_mask; /* SH or NONE */
+   struct pco_volcanic_reg fsc;         /* SH or NONE */
+};
+
+/* ---- ISA_PSB_WR (0x2a) & ISA_PSB_RD (0x2c) ---- */
+
+struct pco_volcanic_psb_wr {
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   uint8_t wr_mode;    /* 0 = blended, 1 = direct POUTWRITE */
+   bool is_64bit;
+   bool end_flag;
+   uint8_t fmt_src0;
+   uint8_t fmt_src1;
+   uint8_t write_mask;
+   struct pco_volcanic_reg src0;
+   struct pco_volcanic_reg src1;
+   uint8_t pout;       /* 0..31 */
+};
+
+struct pco_volcanic_psb_rd {
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   bool is_64bit;
+   struct pco_volcanic_reg dst;
+   uint8_t pout;       /* 0..31 */
+};
+
+/* ---- Core Tables & Framing API ---- */
+
+extern const uint32_t pco_volcanic_sc_table[PCO_VOLCANIC_SC_COUNT];
+
+int pco_volcanic_sc_lookup(uint32_t val);
+enum pco_volcanic_family pco_volcanic_classify_w0(uint32_t w0);
+unsigned pco_volcanic_family_max_words(enum pco_volcanic_family fam);
+void pco_volcanic_family_defaults(enum pco_volcanic_family fam, uint32_t def[4]);
+
+unsigned pco_volcanic_packet_len(const uint32_t *words, unsigned max_avail);
+unsigned pco_volcanic_pack_elide(enum pco_volcanic_family fam,
+                                 const uint32_t w[4],
+                                 unsigned min_words,
+                                 uint32_t out[4]);
+bool pco_volcanic_unpack_words(const uint32_t *words,
+                               unsigned max_avail,
+                               enum pco_volcanic_family *fam_out,
+                               uint32_t w_out[4],
+                               unsigned *len_out);
+
+/* ---- Family Encoders & Decoders ---- */
+
+unsigned pco_volcanic_encode_ctrl(const struct pco_volcanic_ctrl *in,
+                                  uint32_t out[4]);
+bool pco_volcanic_decode_ctrl(const uint32_t *words,
+                              unsigned max_avail,
+                              struct pco_volcanic_ctrl *out,
+                              unsigned *len_out);
+
+unsigned pco_volcanic_encode_cond(const struct pco_volcanic_cond *in,
+                                  uint32_t out[4]);
+bool pco_volcanic_decode_cond(const uint32_t *words,
+                              unsigned max_avail,
+                              struct pco_volcanic_cond *out,
+                              unsigned *len_out);
+
+unsigned pco_volcanic_encode_fop(const struct pco_volcanic_fop *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_fop(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_fop *out,
+                             unsigned *len_out);
+
+unsigned pco_volcanic_encode_af32(const struct pco_volcanic_af32 *in,
+                                  uint32_t out[4]);
+bool pco_volcanic_decode_af32(const uint32_t *words,
+                              unsigned max_avail,
+                              struct pco_volcanic_af32 *out,
+                              unsigned *len_out);
+
+unsigned pco_volcanic_encode_int(const struct pco_volcanic_int *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_int(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_int *out,
+                             unsigned *len_out);
+
+unsigned pco_volcanic_encode_bit(const struct pco_volcanic_bit *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_bit(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_bit *out,
+                             unsigned *len_out);
+
+unsigned pco_volcanic_encode_mov(const struct pco_volcanic_mov *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_mov(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_mov *out,
+                             unsigned *len_out);
+
+unsigned pco_volcanic_encode_dma(const struct pco_volcanic_dma *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_dma(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_dma *out,
+                             unsigned *len_out);
+
+unsigned pco_volcanic_encode_emi(const struct pco_volcanic_emi *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_emi(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_emi *out,
+                             unsigned *len_out);
+
+unsigned pco_volcanic_encode_itr(const struct pco_volcanic_itr *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_itr(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_itr *out,
+                             unsigned *len_out);
+
+unsigned pco_volcanic_encode_psb_wr(const struct pco_volcanic_psb_wr *in,
+                                    uint32_t out[4]);
+bool pco_volcanic_decode_psb_wr(const uint32_t *words,
+                                unsigned max_avail,
+                                struct pco_volcanic_psb_wr *out,
+                                unsigned *len_out);
+
+unsigned pco_volcanic_encode_psb_rd(const struct pco_volcanic_psb_rd *in,
+                                    uint32_t out[4]);
+bool pco_volcanic_decode_psb_rd(const uint32_t *words,
+                                unsigned max_avail,
+                                struct pco_volcanic_psb_rd *out,
+                                unsigned *len_out);
+
+#endif /* PCO_VOLCANIC_ISA_H */
