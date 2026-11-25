@@ -3177,7 +3177,7 @@ VkResult anv_device_unmap_bo(struct anv_device *device,
                              void *map, size_t map_size,
                              bool replace);
 VkResult anv_device_import_bo_from_host_ptr(struct anv_device *device,
-                                            void *host_ptr, uint64_t size,
+                                            void *host_ptr, uint32_t size,
                                             enum anv_bo_alloc_flags alloc_flags,
                                             uint64_t client_address,
                                             struct anv_bo **bo_out);
@@ -7003,7 +7003,6 @@ struct anv_vid_mem {
 #define ANV_VIDEO_H264_MAX_DPB_SLOTS 17
 #define ANV_VIDEO_AV1_MAX_DPB_SLOTS 9 /* STD_VIDEO_AV1_NUM_REF_FRAMES + 1 */
 #define ANV_VIDEO_H264_MAX_NUM_REF_FRAME 16
-#define ANV_VIDEO_H264_MAX_NUM_SLICES 256
 #define ANV_VIDEO_H265_MAX_NUM_REF_FRAME 16
 #define ANV_VIDEO_H265_HCP_NUM_REF_FRAME 8
 /* The most slice segments the HuC HEVC BRC kernels handle. */

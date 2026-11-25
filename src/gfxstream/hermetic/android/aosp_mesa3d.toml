@@ -4,10 +4,7 @@
 project_name = 'aosp_mesa3d'
 project_path = 'external/mesa3d'
 build_system = 'soong'
-patch_files = [
-    'gfxstream_workaround.patch',
-    'rust-util-workaround.patch',
-]
+handwritten_modules = 'gfxstream_workaround.txt'
 
 [copyright]
 license_name = "external_mesa3d_license"

@@ -180,7 +180,9 @@ class Csbgen(Node):
             super().add(element)
 
     def _gen_guard(self) -> str:
-        return os.path.basename(self.filename).replace(".xml", "_h").upper()
+        return (
+            self.name + "_" + os.path.basename(self.filename).replace(".xml", "_h")
+        ).upper()
 
     def emit(self) -> None:
         print(PACK_FILE_HEADER % {

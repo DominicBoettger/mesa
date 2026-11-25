@@ -845,9 +845,6 @@ private:
                      (src1_reg_nr <= src0_reg_nr &&
                       src0_reg_nr < src1_reg_nr + ex_mlen),
                      "Split-send payloads must not overlap.");
-
-            ERROR_IF(src0_len == 0, "Non-null sends must send something");
-            ERROR_IF(src1_len == 0, "Non-null sends must send something");
          }
       } else if (gen_inst_is_send(inst)) {
          ERROR_IF(inst->src[0].indirect,
@@ -2216,8 +2213,8 @@ private:
 
             } else if (src_idx == 0 && src_size == 1 && dst_size == 2) {
                if ((src_stride < 4) ||
-                   (src_stride == 4 && src_uniform_stride && (2 * (dst_subnr % 16) == src_subnr / 2)) ||
-                   (src_stride == 8 && src_uniform_stride && (2 * (dst_subnr % 8) == src_subnr / 4)))
+                   (src_stride == 4 && src_uniform_stride && ((2 * dst_subnr) % 16 == src_subnr / 2)) ||
+                   (src_stride == 8 && src_uniform_stride && ((2 * dst_subnr) % 8 == src_subnr / 4)))
                   allowed = true;
 
             } else if (src_idx == 0 && src_size == 1 && dst_size == 1 && dst_stride == 2) {

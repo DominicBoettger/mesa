@@ -1036,14 +1036,6 @@ emit_reset_query_pool(struct tu_cmd_buffer *cmdbuf, struct tu_query_pool *pool, 
 {
    struct tu_cs *cs = &cmdbuf->cs;
 
-   /* The result and availability of a previous occlusion query are written
-    * asynchronously by ZPASS_DONE and RB_DONE_TS, make sure they have landed.
-    */
-   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION &&
-       cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
-      tu7_wait_for_rb_done(cs, CP_SET_THREAD_BR, true);
-   }
-
    reset_query_pool<CHIP>(pool, firstQuery, queryCount, [cs](uint64_t result_iova) {
       tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
       tu_cs_emit_qw(cs, result_iova);
@@ -1598,23 +1590,9 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
        */
       cs = &cmdbuf->draw_epilogue_cs;
 
-   if (cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
-      /* ZPASS_DONE with write_accum_sample_count_diff accumulates the result asynchronously,
-       * and WFI/WFM/WAIT_FOR_MEM_WRITES don't waits for that write to land.
-       * Thus write availability through RB_DONE_TS which is guaranteed to be correctly ordered.
-       */
-      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
-      tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = RB_DONE_TS,
-                                       .write_src = EV_WRITE_USER_32B,
-                                       .write_dst = EV_DST_RAM,
-                                       .write_enabled = true).value);
-      tu_cs_emit_qw(cs, available_iova);
-      tu_cs_emit(cs, 0x1);
-   } else {
-      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
-      tu_cs_emit_qw(cs, available_iova);
-      tu_cs_emit_qw(cs, 0x1);
-   }
+   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+   tu_cs_emit_qw(cs, available_iova);
+   tu_cs_emit_qw(cs, 0x1);
 
    cmdbuf->state.occlusion_query_may_be_running = false;
    cmdbuf->state.dirty |= TU_CMD_DIRTY_DISABLE_FS | TU_CMD_DIRTY_LRZ;

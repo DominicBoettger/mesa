@@ -1342,14 +1342,13 @@ jay_src_as_strided(jay_builder *b,
       }
 
       uint32_t indices[JAY_MAX_DEF_LENGTH] = { 0 };
-      unsigned stride =
-         jay_grf_size_B(b->shader) / (jay_size_to_bits(x.size) / 8);
-      unsigned nr = jay_num_values(x) * stride;
+      unsigned nr = jay_num_values(x) * jay_ugpr_per_grf(b->shader);
       assert(nr < ARRAY_SIZE(indices));
 
       for (unsigned i = 0; i < jay_num_values(x) / element_sz; ++i) {
          for (unsigned j = 0; j < element_sz; ++j) {
-            indices[(i * stride) + j] = jay_channel(x, (i * element_sz) + j);
+            indices[(i * jay_ugpr_per_grf(b->shader)) + j] =
+               jay_channel(x, (i * element_sz) + j);
          }
       }
 
@@ -2138,8 +2137,7 @@ jay_emit_btd_ops(struct nir_to_jay_state *nj, nir_intrinsic_instr *instr)
       /* Gfx35 changes the message return format from u32 to u16 to allow SIMD32 */
       enum jay_type dst_type = s->devinfo->ver < 35 ? JAY_TYPE_U32 : JAY_TYPE_U16;
       jay_SEND(&nj->bld, .sfid = GEN_SFID_RAY_TRACE_ACCELERATOR,
-               .msg_desc = desc, .type = dst_type,
-               .src_type = { JAY_TYPE_U32, JAY_TYPE_U32 }, .srcs = srcs,
+               .msg_desc = desc, .type = dst_type, .srcs = srcs,
                .nr_srcs = nr_srcs, .dst = notif, .simd_width = width);
       break;
    }
@@ -2168,10 +2166,7 @@ jay_emit_btd_ops(struct nir_to_jay_state *nj, nir_intrinsic_instr *instr)
    if (synchronous) {
       assert(instr->intrinsic == nir_intrinsic_trace_ray_intel);
       jay_SCHEDULE_BARRIER(&nj->bld);
-      unsigned bits = instr->def.bit_size;
-      jay_def src = jay_extract_range(notif, 0, s->dispatch_width * bits / 32);
-      jay_MOV(&nj->bld, nj_def(&nj->bld, &instr->def), src)->type =
-         jay_type(JAY_TYPE_U, bits);
+      jay_MOV(&nj->bld, nj_def(&nj->bld, &instr->def), notif);
    }
 }
 
@@ -2728,24 +2723,37 @@ jay_emit_intrinsic(struct nir_to_jay_state *nj, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_urb_input_handle_indexed_intel: {
       assert(tcs || gs);
       unsigned shift = util_logbase2(4 * jay_ugpr_per_gpr(b->shader));
-      jay_def icp_handles = tcs ? tcs->icp_handles : gs->icp_handles;
-      nir_src vertex_id = intr->src[0];
 
-      if (nir_src_is_const(vertex_id)) {
-         jay_copy(b, dst, jay_extract(icp_handles, nir_src_as_uint(vertex_id)));
-      } else {
-         jay_def addr = nj_src(b, vertex_id);
-
-         if (tcs) {
-            addr = jay_SHL_u32(b, addr, shift);
-         } else if (gs && s->info.gs.invocations == 1) {
-            addr =
-               jay_MAD_u32(b, jay_SHL_u32(b, lane_id(b), 2), addr, 1u << shift);
+      if (tcs) {
+         if (nir_src_is_const(intr->src[0])) {
+            jay_copy(b, dst,
+                     jay_extract(tcs->icp_handles,
+                                 nir_src_as_uint(intr->src[0])));
          } else {
-            addr = jay_SHL_u32(b, addr, 2u);
+            jay_SHUFFLE(b, JAY_TYPE_U32, dst, tcs->icp_handles,
+                        jay_SHL_u32(b, nj_src(b, intr->src[0]), shift));
          }
+      } else if (gs) {
+         if (s->info.gs.invocations == 1) {
+            if (nir_src_is_const(intr->src[0])) {
+               jay_copy(b, dst,
+                        jay_extract(gs->icp_handles,
+                                    nir_src_as_uint(intr->src[0])));
+            } else {
+               jay_def addr = jay_SHL_u32(b, nj_src(b, intr->src[0]), shift);
 
-         jay_SHUFFLE(b, JAY_TYPE_U32, dst, icp_handles, addr);
+               if (nj_src(b, intr->src[0]).file == GPR) {
+                  addr = jay_ADD_u32(b, addr, jay_SHL_u32(b, lane_id(b), 2u));
+               }
+
+               jay_SHUFFLE(b, JAY_TYPE_U32, dst, gs->icp_handles, addr);
+            }
+
+         } else {
+            assert(s->info.gs.invocations > 1);
+            jay_SHUFFLE(b, JAY_TYPE_U32, dst, gs->icp_handles,
+                        jay_SHL_u32(b, nj_src(b, intr->src[0]), 2u));
+         }
       }
       break;
    }
@@ -4069,7 +4077,6 @@ jay_emit_eot(struct nir_to_jay_state *nj)
       bool needs_halt = nj->needs_final_halt && !nj->s->helpers_tracked;
 
       if (needs_eot || needs_halt) {
-         const struct intel_shader_info *info = &b->shader->info;
          unsigned width = MIN2(b->shader->dispatch_width,
                                reg_unit(b->shader->devinfo) * 16);
          unsigned op =
@@ -4078,11 +4085,12 @@ jay_emit_eot(struct nir_to_jay_state *nj)
             width == 16 ?
                BRW_DATAPORT_RENDER_TARGET_WRITE_SIMD16_SINGLE_SOURCE :
                BRW_DATAPORT_RENDER_TARGET_WRITE_SIMD8_SINGLE_SOURCE_SUBSPAN01;
-         uint64_t desc = brw_fb_write_desc(b->shader->devinfo, 0, op, true,
-                                           info->fs.coarse_pixel_dispatch);
+         uint64_t desc = brw_fb_write_desc(b->shader->devinfo, 0, op, true, false);
          uint64_t ex_desc = (1 << 20) /* null rt */;
          unsigned gprs = 4;
          unsigned ugprs = 0;
+
+         const struct intel_shader_info *info = &b->shader->info;
 
          /* We seem to hang unless the payload size matches the state that was
           * programmed in 3DSTATE_PS_EXTRA.
@@ -4131,7 +4139,6 @@ jay_emit_eot(struct nir_to_jay_state *nj)
             jay_UNDEF(b, JAY_TYPE_U32, dummy_pld[i]);
          }
 
-         jay_CHECK_TDR(b);
          jay_inst *send =
             jay_SEND(b, .sfid = GEN_SFID_RENDER_CACHE,
                      .msg_desc = desc | (ex_desc << 32), .nr_srcs = srcs,
@@ -4190,12 +4197,13 @@ jay_emit_eot(struct nir_to_jay_state *nj)
 
          jay_def srcs[2];
          for (unsigned i = 0; i < 2; i++) {
-            srcs[i] = jay_alloc_def(b, GPR, 32, 1);
+            srcs[i] = jay_alloc_def(b, UGPR, 32, 1);
             jay_UNDEF(b, JAY_TYPE_U32, srcs[i]);
          }
 
          I = jay_SEND(b, .sfid = GEN_SFID_URB, .msg_desc = desc, .srcs = srcs,
-                      .nr_srcs = 2, .type = JAY_TYPE_U32, .eot = true);
+                      .nr_srcs = 2, .type = JAY_TYPE_U32, .uniform = true,
+                      .eot = true);
          I = jay_add_predicate(b, I, never, jay_null());
       } else {
          /* As above but for HDC URB platforms */

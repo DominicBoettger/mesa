@@ -802,11 +802,6 @@ a7xx_base = GPUProps(
 
         prefetch_sam_helpers_quirk = True,
 
-        # Measured on a740, a750 and a830.
-        max_desc_prefetches_fs = 16,
-        max_desc_prefetches_non_fs = 16,
-        max_desc_prefetches_binning_vs = 32,
-
         QCTDD10204462 = True,
         QCTDD11147232 = True,
         QCTDD11183148 = True,
@@ -814,10 +809,6 @@ a7xx_base = GPUProps(
 
 a7xx_gen1 = GPUProps(
         supports_uav_ubwc = True,
-        # Measured on a725.
-        max_desc_prefetches_fs = 4,
-        max_desc_prefetches_non_fs = 8,
-        max_desc_prefetches_binning_vs = 16,
         enable_tp_ubwc_flag_hint = True,
         reading_shading_rate_requires_smask_quirk = True,
         QCTDD08049535 = True,
@@ -1518,7 +1509,6 @@ a8xx_vpc_cache_sm = GPUProps(
 
 add_gpus([
        GPUId(chip_id=0xffff44010000, name="Adreno (TM) 810"),
-       GPUId(chip_id=0xffff44010200, name="Adreno (TM) 812"),
     ], A6xxGPUInfo(
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_sm, GPUProps(
