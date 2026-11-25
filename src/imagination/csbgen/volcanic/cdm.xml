@@ -68,7 +68,9 @@ SPDX-License-Identifier: MIT
   </struct>
 
   <struct name="KERNEL8" length="1">
-    <field name="max_instances" start="25" end="31" type="uint"/>
+    <field name="max_instances" start="25" end="31" type="uint">
+      <define name="MAX_SIZE" value="127"/>
+    </field>
   </struct>
 
   <struct name="KERNEL9" length="1">
