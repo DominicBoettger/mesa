@@ -248,6 +248,10 @@ rogue_get_region_header_size(const struct pvr_device_info *dev_info)
 static inline uint32_t
 rogue_get_render_size_max(const struct pvr_device_info *dev_info)
 {
+   if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       PVR_HAS_FEATURE(dev_info, screen_size32K))
+      return 32768U;
+
    if (PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format))
       if (!PVR_HAS_FEATURE(dev_info, screen_size8K))
          return 4096U;
@@ -266,6 +270,7 @@ rogue_get_render_size_max_z(const struct pvr_device_info *dev_info)
 {
    switch (dev_info->ident.arch) {
    case PVR_DEVICE_ARCH_ROGUE:
+   case PVR_DEVICE_ARCH_VOLCANIC:
       return 2048;
    default:
       UNREACHABLE("unexpected arch");
@@ -277,6 +282,7 @@ rogue_get_texture_extent_max(const struct pvr_device_info *dev_info)
 {
    switch (dev_info->ident.arch) {
    case PVR_DEVICE_ARCH_ROGUE:
+   case PVR_DEVICE_ARCH_VOLCANIC:
       return 16384;
    default:
       UNREACHABLE("unexpected arch");

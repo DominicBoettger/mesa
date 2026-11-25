@@ -90,6 +90,45 @@
 
 #define PVR_MAX_USER_PLANES 8U
 
+#define PVR_VOLCANIC_TILE_SIZE_X 32U
+#define PVR_VOLCANIC_TILE_SIZE_Y 32U
+#define PVR_VOLCANIC_MAX_RENDER_SIZE 32768U
+#define PVR_VOLCANIC_MAX_INSTANCES_PER_TASK 128U
+#define PVR_VOLCANIC_MAX_COMPUTE_WORKGROUP_INVOCATIONS 512U
+
+static inline uint32_t
+pvr_get_tile_size_x(const struct pvr_device_info *dev_info)
+{
+   return PVR_GET_FEATURE_VALUE(
+      dev_info,
+      tile_size_x,
+      dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? PVR_VOLCANIC_TILE_SIZE_X
+                                                       : 16U);
+}
+
+static inline uint32_t
+pvr_get_tile_size_y(const struct pvr_device_info *dev_info)
+{
+   return PVR_GET_FEATURE_VALUE(
+      dev_info,
+      tile_size_y,
+      dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? PVR_VOLCANIC_TILE_SIZE_Y
+                                                       : 16U);
+}
+
+static inline uint32_t
+pvr_get_max_instances_per_task(const struct pvr_device_info *dev_info)
+{
+   uint32_t default_instances =
+      dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+         ? PVR_VOLCANIC_MAX_INSTANCES_PER_TASK
+         : 32U;
+
+   return PVR_GET_FEATURE_VALUE(dev_info,
+                                max_instances_per_pds_task,
+                                default_instances);
+}
+
 /* We need one RenderTarget per supported MSAA mode as each render target
  * contains state that is dependent on the sample count of the render that is
  * rendering to it.

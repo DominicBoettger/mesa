@@ -48,6 +48,7 @@
 
 enum pvr_device_arch {
    PVR_DEVICE_ARCH_ROGUE,
+   PVR_DEVICE_ARCH_VOLCANIC,
 };
 
 /**
@@ -255,6 +256,7 @@ struct pvr_device_ident {
 
 struct pvr_device_features {
    bool has_astc : 1;
+   bool has_cdm_control_stream_format : 1;
    bool has_cluster_grouping : 1;
    bool has_common_store_size_in_dwords : 1;
    bool has_compute : 1;
@@ -262,7 +264,11 @@ struct pvr_device_features {
    bool has_compute_overlap : 1;
    bool has_eight_output_registers : 1;
    bool has_fb_cdc_v4 : 1;
+   bool has_fb_cdc_v5 : 1;
+   bool has_fbc_max_default_descriptors : 1;
+   bool has_fbc_max_large_descriptors : 1;
    bool has_fbcdc_algorithm : 1;
+   bool has_fbcdc_architecture : 1;
    bool has_gpu_multicore_support : 1;
    bool has_gs_rta_support : 1;
    bool has_ipf_creq_pf : 1;
@@ -272,25 +278,37 @@ struct pvr_device_features {
    bool has_max_multisample : 1;
    bool has_max_partitions : 1;
    bool has_max_usc_tasks : 1;
+   bool has_mmu_version : 1;
    bool has_num_clusters : 1;
+   bool has_num_isp_ipp_pipes : 1;
    bool has_num_raster_pipes : 1;
+   bool has_num_spus : 1;
    bool has_paired_tiles : 1;
    bool has_pbe2_in_xe : 1;
    bool has_pbe_filterable_f16 : 1;
    bool has_pbe_stride_align_1pixel : 1;
    bool has_pbe_yuv : 1;
    bool has_pds_ddmadt : 1;
+   bool has_ray_tracing_arch : 1;
    bool has_roguexe : 1;
+   bool has_s7_cache_hierarchy : 1;
+   bool has_s7_top_infrastructure : 1;
    bool has_screen_size8K : 1;
+   bool has_screen_size32K : 1;
    bool has_simple_internal_parameter_format : 1;
    bool has_simple_internal_parameter_format_v1 : 1;
    bool has_simple_internal_parameter_format_v2 : 1;
    bool has_simple_parameter_format_version : 1;
+   bool has_slc_banks : 1;
    bool has_slc_cache_line_size_bits : 1;
    bool has_slc_mcu_cache_controls : 1;
+   bool has_slc_size_in_kilobytes : 1;
+   bool has_slc_vivt : 1;
+   bool has_tdm_control_stream_format : 1;
    bool has_tf_bicubic_filter : 1;
    bool has_tile_per_usc : 1;
    bool has_tile_size_16x16 : 1;
+   bool has_tile_size_32x32 : 1;
    bool has_tile_size_x : 1;
    bool has_tile_size_y : 1;
    bool has_tpu_array_textures : 1;
@@ -314,22 +332,34 @@ struct pvr_device_features {
    bool has_uvs_vtx_entries : 1;
    bool has_vdm_cam_size : 1;
    bool has_vdm_degenerate_culling : 1;
+   bool has_vdm_object_level_lls : 1;
    bool has_xpu_max_slaves : 1;
    bool has_xt_top_infrastructure : 1;
    bool has_zls_subtile : 1;
 
+   uint32_t cdm_control_stream_format;
    uint32_t common_store_size_in_dwords;
+   uint32_t fbc_max_default_descriptors;
+   uint32_t fbc_max_large_descriptors;
    uint32_t fbcdc_algorithm;
+   uint32_t fbcdc_architecture;
    uint32_t isp_max_tiles_in_flight;
    uint32_t isp_samples_per_pixel;
    uint32_t max_instances_per_pds_task;
    uint32_t max_multisample;
    uint32_t max_partitions;
    uint32_t max_usc_tasks;
+   uint32_t mmu_version;
    uint32_t num_clusters;
+   uint32_t num_isp_ipp_pipes;
    uint32_t num_raster_pipes;
+   uint32_t num_spus;
+   uint32_t ray_tracing_arch;
    uint32_t simple_parameter_format_version;
+   uint32_t slc_banks;
    uint32_t slc_cache_line_size_bits;
+   uint32_t slc_size_in_kilobytes;
+   uint32_t tdm_control_stream_format;
    uint32_t tile_size_x;
    uint32_t tile_size_y;
    uint32_t tpu_parallel_instances;
@@ -372,11 +402,15 @@ struct pvr_device_quirks {
    bool has_brn52942 : 1;
    bool has_brn58839 : 1;
    bool has_brn62269 : 1;
+   bool has_brn65104 : 1;
    bool has_brn66011 : 1;
+   bool has_brn69700 : 1;
    bool has_brn70165 : 1;
    bool has_brn72168 : 1;
    bool has_brn72463 : 1;
    bool has_brn74056 : 1;
+   bool has_brn74812 : 1;
+   bool has_brn77899 : 1;
 };
 
 #define PVR_FW_VERSION_MAJOR_SHIFT     16

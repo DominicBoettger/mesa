@@ -23,6 +23,9 @@ pvr_get_slc_cache_line_size(const struct pvr_device_info *dev_info)
 static inline uint32_t pvr_get_max_user_vertex_output_components(
    const struct pvr_device_info *dev_info)
 {
+   if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      return 128U;
+
    /* Default value based on the minimum value found in all existing cores. */
    const uint32_t uvs_pba_entries =
       PVR_GET_FEATURE_VALUE(dev_info, uvs_pba_entries, 160U);
@@ -47,10 +50,11 @@ static inline uint32_t pvr_get_max_user_vertex_output_components(
 static inline uint32_t
 pvr_get_texture_extent_max_z(const struct pvr_device_info *dev_info)
 {
-   assert(dev_info->ident.arch <= PVR_DEVICE_ARCH_ROGUE);
+   assert(dev_info->ident.arch <= PVR_DEVICE_ARCH_VOLCANIC);
 
    /* FIXME: This should ideally be making use of
-    * ROGUE_TEXSTATE_IMAGE_WORD1_DEPTH_MAX_SIZE.
+    * ROGUE_TEXSTATE_IMAGE_WORD1_DEPTH_MAX_SIZE /
+    * VOLCANIC_TEXSTATE_IMAGE_WORD1_DEPTH_MAX_SIZE.
     */
    return 2048;
 }
