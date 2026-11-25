@@ -14,21 +14,22 @@
 #include "libcl.h"
 
 /*
- * Emulates atomic operations by serializing execution to each slot via a 
- * mutex, and to each instance via a per-instance loop.
+ * Emulates atomic operations by serializing execution to each slot via a
+ * mutex, and to each instance via a per-instance loop parameterized by the
+ * target's max instances per task (32 on Rogue, 128 on Volcanic).
  */
-#define usclib_foreach_instance_atomic()                                                                                   \
+#define usclib_foreach_instance_atomic(max_instances)                                                                      \
    nir_mutex_pco(PCO_MUTEX_ID_ATOMIC_EMU, PCO_MUTEX_OP_LOCK);                                                              \
    for (bool __done = false; !__done; ({ nir_mutex_pco(PCO_MUTEX_ID_ATOMIC_EMU, PCO_MUTEX_OP_RELEASE); __done = true; }))  \
-      for (uint __u = 0; __u < ROGUE_MAX_INSTANCES_PER_TASK; ++__u)                                                        \
-         if (__u == nir_load_instance_num_pco())                                                                           
+      for (uint __u = 0; __u < (max_instances); ++__u)                                                                     \
+         if (__u == nir_load_instance_num_pco())
 
 uint32_t
-usclib_emu_ssbo_atomic_comp_swap(uint2 ssbo_buffer, uint ssbo_offset, uint compare, uint data)
+usclib_emu_ssbo_atomic_comp_swap(uint2 ssbo_buffer, uint ssbo_offset, uint compare, uint data, uint max_instances)
 {
    uint32_t result;
 
-   usclib_foreach_instance_atomic() {
+   usclib_foreach_instance_atomic(max_instances) {
       uint32_t pre_val = nir_load_ssbo(ssbo_buffer, ssbo_offset, ACCESS_COHERENT, 4, 0, 0);
       result = pre_val;
 
@@ -40,16 +41,16 @@ usclib_emu_ssbo_atomic_comp_swap(uint2 ssbo_buffer, uint ssbo_offset, uint compa
 }
 
 uint32_t
-usclib_emu_global_atomic_comp_swap(uint2 addr, uint compare, uint data)
+usclib_emu_global_atomic_comp_swap(uint2 addr, uint compare, uint data, uint max_instances)
 {
    uint32_t result;
 
-   usclib_foreach_instance_atomic() {
+   usclib_foreach_instance_atomic(max_instances) {
       uint32_t pre_val = nir_dma_ld_pco(1, addr);
       result = pre_val;
 
       uint32_t post_val = (pre_val == compare) ? data : pre_val;
-      nir_dma_st_pco(false, addr, post_val); 
+      nir_dma_st_pco(false, addr, post_val);
    }
 
    return result;

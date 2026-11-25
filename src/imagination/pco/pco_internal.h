@@ -1822,8 +1822,12 @@ bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
 bool pco_nir_lower_alu(nir_shader *shader);
-bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
-bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
+bool pco_nir_lower_atomics(nir_shader *shader,
+                           pco_data *data,
+                           unsigned max_instances);
+bool pco_nir_lower_barriers(nir_shader *shader,
+                            pco_data *data,
+                            unsigned max_instances);
 void pco_nir_lower_clip_cull_vars(nir_shader *shader);
 bool pco_nir_lower_fs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
@@ -1832,8 +1836,10 @@ bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
 bool pco_nir_lower_io(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_preamble_to_scalar(nir_shader *shader);
 bool pco_nir_lower_sample_mask_out(nir_shader *shader);
-bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
-bool pco_nir_lower_subgroups(nir_shader *shader);
+bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
+                                       unsigned usc_slots,
+                                       unsigned max_instances);
+bool pco_nir_lower_subgroups(nir_shader *shader, unsigned subgroup_size);
 bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);

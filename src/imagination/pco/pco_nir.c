@@ -10,6 +10,7 @@
  * \brief NIR-specific functions.
  */
 
+#include "hwdef/volcanic_hw_defs.h"
 #include "nir/nir_builder.h"
 #include "nir/nir_lower_blend.h"
 #include "nir/nir_xfb_info.h"
@@ -659,10 +660,17 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                });
    }
 
+   const unsigned subgroup_size = pco_ctx_subgroup_size(ctx);
+   const unsigned ballot_components = DIV_ROUND_UP(subgroup_size, 32U);
+   assert(util_is_power_of_two_nonzero(subgroup_size) &&
+          subgroup_size >= ROGUE_MAX_INSTANCES_PER_TASK &&
+          subgroup_size <= VOLCANIC_MAX_INSTANCES_PER_TASK);
+   assert(ballot_components >= 1U && ballot_components <= 4U);
+
    NIR_PASS(_, nir, nir_lower_subgroups, &(nir_lower_subgroups_options){
-         .subgroup_size = ROGUE_MAX_INSTANCES_PER_TASK,
+         .subgroup_size = subgroup_size,
          .ballot_bit_size = 32,
-         .ballot_components = 1,
+         .ballot_components = ballot_components,
          .lower_to_scalar = true,
          .lower_vote_feq = true,
          .lower_vote_ieq = true,
@@ -675,11 +683,15 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          .lower_rotate_to_shuffle = true,
          .lower_rotate_clustered_to_shuffle = true,
          .lower_inverse_ballot = true,
-         .lower_boolean_reduce = true,
-         .lower_boolean_shuffle = true,
+         /* nir_lower_subgroups asserts ballot_components == 1 for boolean
+          * reduce/shuffle; on 128-wide Volcanic (uvec4 ballot), pco_nir_lower_subgroups
+          * lowers boolean reduce/scan/shuffle/read_invocation directly.
+          */
+         .lower_boolean_reduce = ballot_components == 1U,
+         .lower_boolean_shuffle = ballot_components == 1U,
       });
 
-   NIR_PASS(_, nir, pco_nir_lower_subgroups);
+   NIR_PASS(_, nir, pco_nir_lower_subgroups, subgroup_size);
 
    NIR_PASS(_,
             nir,
@@ -967,9 +979,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_opt_access,
             &(nir_opt_access_options){ .is_vulkan = true });
 
+   const unsigned max_instances = pco_ctx_subgroup_size(ctx);
+
    NIR_PASS(_, nir, nir_opt_barrier_modes);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
-   NIR_PASS(_, nir, pco_nir_lower_barriers, data);
+   NIR_PASS(_, nir, pco_nir_lower_barriers, data, max_instances);
 
    NIR_PASS(_, nir, nir_lower_memory_model);
 
@@ -1036,7 +1050,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        (PCO_DEBUG(GLOBAL_SHMEM) ||
         should_spill_shmem(ctx, nir->info.shared_size))) {
       unsigned usc_slots = PVR_GET_FEATURE_VALUE(ctx->dev_info, usc_slots, 0U);
-      NIR_PASS(_, nir, pco_nir_lower_shared_io_to_global, usc_slots);
+      NIR_PASS(_,
+               nir,
+               pco_nir_lower_shared_io_to_global,
+               usc_slots,
+               max_instances);
       data->cs.global_shmem = true;
    }
 
@@ -1083,7 +1101,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       pco_nir_lower_clip_cull_vars(nir);
 
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
-   NIR_PASS(_, nir, pco_nir_lower_atomics, data);
+   NIR_PASS(_, nir, pco_nir_lower_atomics, data, max_instances);
    NIR_PASS(_,
             nir,
             nir_lower_tex,

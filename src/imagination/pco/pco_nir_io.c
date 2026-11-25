@@ -102,6 +102,11 @@ bool pco_nir_lower_io(nir_shader *shader, pco_data *data)
    return progress;
 }
 
+struct shared_io_global_ctx {
+   unsigned usc_slots;
+   unsigned max_instances;
+};
+
 static bool lower_shared_io_to_global(nir_builder *b,
                                       nir_intrinsic_instr *intr,
                                       void *cb_data)
@@ -122,8 +127,10 @@ static bool lower_shared_io_to_global(nir_builder *b,
                          info->workgroup_size[1] *
                          info->workgroup_size[2];
 
-   unsigned usc_slots = *((unsigned *)cb_data);
+   const struct shared_io_global_ctx *ctx = cb_data;
+   unsigned usc_slots = ctx->usc_slots;
    assert(usc_slots);
+   assert(ctx->max_instances);
 
    b->cursor = nir_before_instr(&intr->instr);
 
@@ -136,7 +143,7 @@ static bool lower_shared_io_to_global(nir_builder *b,
     * wg_idx = cluster_num
     */
    nir_def *wg_idx = nir_load_cluster_num_pco(b);
-   if (local_size <= ROGUE_MAX_INSTANCES_PER_TASK) {
+   if (local_size <= ctx->max_instances) {
       wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
       wg_idx = nir_iadd(b, wg_idx, nir_load_slot_num_pco(b));
    }
@@ -218,12 +225,19 @@ static bool lower_shared_io_to_global(nir_builder *b,
    return true;
 }
 
-bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots)
+bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
+                                       unsigned usc_slots,
+                                       unsigned max_instances)
 {
+   struct shared_io_global_ctx ctx = {
+      .usc_slots = usc_slots,
+      .max_instances = max_instances,
+   };
+
    return nir_shader_intrinsics_pass(shader,
                                      lower_shared_io_to_global,
                                      nir_metadata_control_flow,
-                                     &usc_slots);
+                                     &ctx);
 }
 
 /**

@@ -11,6 +11,7 @@
  */
 
 #include "hwdef/rogue_hw_defs.h"
+#include "hwdef/volcanic_hw_defs.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_builtin_builder.h"
@@ -28,6 +29,7 @@
 struct pco_barrier_ctx {
    bool *uses_usclib;
    unsigned cnt_seq_offset;
+   unsigned max_instances;
 };
 
 /**
@@ -45,19 +47,19 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       return false;
 
    struct shader_info *info = &b->shader->info;
+   struct pco_barrier_ctx *ctx = cb_data;
 
    mesa_scope exec_scope = nir_intrinsic_execution_scope(intr);
 
    unsigned wg_size = info->workgroup_size[0] * info->workgroup_size[1] *
                       info->workgroup_size[2];
 
-   if (wg_size <= ROGUE_MAX_INSTANCES_PER_TASK || exec_scope == SCOPE_NONE ||
+   if (wg_size <= ctx->max_instances || exec_scope == SCOPE_NONE ||
        exec_scope == SCOPE_SUBGROUP) {
       nir_instr_remove(&intr->instr);
       return true;
    }
 
-   struct pco_barrier_ctx *ctx = cb_data;
    if (ctx->cnt_seq_offset == ~0) {
       ctx->cnt_seq_offset = info->shared_size;
       /* Reserve 2x 32-bit coeffs for the barrier and sequence counters. */
@@ -70,7 +72,7 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    *ctx->uses_usclib = true;
 
-   unsigned num_slots = DIV_ROUND_UP(wg_size, ROGUE_MAX_INSTANCES_PER_TASK);
+   unsigned num_slots = DIV_ROUND_UP(wg_size, ctx->max_instances);
 
    b->cursor = nir_before_instr(&intr->instr);
    usclib_barrier(b,
@@ -85,13 +87,20 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
  * \brief Barrier lowering pass.
  *
  * \param[in,out] shader NIR shader.
+ * \param[in,out] data Shader data.
+ * \param[in] max_instances Max instances per hardware task/slot.
  * \return True if the pass made progress.
  */
-bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data)
+bool pco_nir_lower_barriers(nir_shader *shader,
+                            pco_data *data,
+                            unsigned max_instances)
 {
+   assert(util_is_power_of_two_nonzero(max_instances));
+
    struct pco_barrier_ctx ctx = {
       .uses_usclib = &data->common.uses.usclib,
       .cnt_seq_offset = ~0,
+      .max_instances = max_instances,
    };
 
    bool progress = nir_shader_intrinsics_pass(shader,
@@ -104,6 +113,11 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data)
    return progress;
 }
 
+struct pco_atomic_ctx {
+   bool *uses_usclib;
+   unsigned max_instances;
+};
+
 static bool
 lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -111,7 +125,7 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        intr->intrinsic != nir_intrinsic_global_atomic_swap_pco)
       return false;
 
-   bool *uses_usclib = cb_data;
+   struct pco_atomic_ctx *ctx = cb_data;
 
    b->cursor = nir_before_instr(&intr->instr);
 
@@ -127,9 +141,14 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       assert(access & ACCESS_COHERENT);
       assert(num_components == 1 && bit_size == 32);
 
-      *uses_usclib = true;
+      *ctx->uses_usclib = true;
       nir_def *emulated =
-         usclib_emu_ssbo_atomic_comp_swap(b, buffer, offset, value, value_swap);
+         usclib_emu_ssbo_atomic_comp_swap(b,
+                                          buffer,
+                                          offset,
+                                          value,
+                                          value_swap,
+                                          nir_imm_int(b, ctx->max_instances));
       nir_def_rewrite_uses(&intr->def, emulated);
       nir_instr_remove(&intr->instr);
       return true;
@@ -144,10 +163,14 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    ASSERTED unsigned bit_size = intr->def.bit_size;
    assert(num_components == 1 && bit_size == 32);
 
-   *uses_usclib = true;
+   *ctx->uses_usclib = true;
 
    nir_def *emulated =
-      usclib_emu_global_atomic_comp_swap(b, addr, value, value_swap);
+      usclib_emu_global_atomic_comp_swap(b,
+                                         addr,
+                                         value,
+                                         value_swap,
+                                         nir_imm_int(b, ctx->max_instances));
    nir_def_rewrite_uses(&intr->def, emulated);
    nir_instr_remove(&intr->instr);
    return true;
@@ -206,10 +229,21 @@ static bool lower_global_atomic_intrinsic(nir_builder *b,
  * \brief Atomics lowering pass.
  *
  * \param[in,out] shader NIR shader.
+ * \param[in,out] data Shader data.
+ * \param[in] max_instances Max instances per hardware task/slot.
  * \return True if the pass made progress.
  */
-bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data)
+bool pco_nir_lower_atomics(nir_shader *shader,
+                           pco_data *data,
+                           unsigned max_instances)
 {
+   assert(util_is_power_of_two_nonzero(max_instances));
+
+   struct pco_atomic_ctx ctx = {
+      .uses_usclib = &data->common.uses.usclib,
+      .max_instances = max_instances,
+   };
+
    bool progress = false;
 
    progress |= nir_shader_intrinsics_pass(shader,
@@ -219,28 +253,37 @@ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data)
    progress |= nir_shader_intrinsics_pass(shader,
                                           lower_usclib_atomic,
                                           nir_metadata_none,
-                                          &data->common.uses.usclib);
+                                          &ctx);
 
    return progress;
 }
 
 struct subgroup_state {
+   unsigned subgroup_size;
+   unsigned ballot_components;
    nir_variable *per_subgroup_var;
+   nir_variable *per_subgroup_ballot_var;
    nir_variable *per_invoc_var;
 };
 
-static nir_variable *
-subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
+static unsigned
+subgroup_num_invocations(const nir_shader *shader,
+                         const struct subgroup_state *state)
 {
-   struct shader_info *info = &shader->info;
-
+   const struct shader_info *info = &shader->info;
    unsigned num_invocations =
       info->workgroup_size[0] *
       info->workgroup_size[1] *
       info->workgroup_size[2];
 
-   unsigned num_subgroups =
-      DIV_ROUND_UP(num_invocations, ROGUE_MAX_INSTANCES_PER_TASK);
+   return num_invocations ? num_invocations : state->subgroup_size;
+}
+
+static nir_variable *
+subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
+{
+   unsigned num_invocations = subgroup_num_invocations(shader, state);
+   unsigned num_subgroups = DIV_ROUND_UP(num_invocations, state->subgroup_size);
 
    if (!per_invoc) {
       /* Allocate a 32-bit var for each subgroup. */
@@ -262,7 +305,7 @@ subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
     */
    if (!state->per_invoc_var) {
       unsigned num_invocations_aligned =
-         ALIGN_POT(num_invocations, ROGUE_MAX_INSTANCES_PER_TASK);
+         ALIGN_POT(num_invocations, state->subgroup_size);
 
       const glsl_type *var_type =
          glsl_array_type(glsl_uint_type(), num_invocations_aligned, 0);
@@ -276,6 +319,63 @@ subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
    return state->per_invoc_var;
 }
 
+static nir_variable *
+subgroup_ballot_var(nir_shader *shader, struct subgroup_state *state)
+{
+   if (state->ballot_components == 1U)
+      return subgroup_var(shader, state, false);
+
+   if (!state->per_subgroup_ballot_var) {
+      unsigned num_invocations = subgroup_num_invocations(shader, state);
+      unsigned num_subgroups =
+         DIV_ROUND_UP(num_invocations, state->subgroup_size);
+      const glsl_type *var_type =
+         glsl_array_type(glsl_uint_type(),
+                         num_subgroups * state->ballot_components,
+                         0);
+
+      state->per_subgroup_ballot_var =
+         nir_variable_create(shader,
+                             nir_var_mem_shared,
+                             var_type,
+                             "per_subgroup_ballot_var");
+   }
+
+   return state->per_subgroup_ballot_var;
+}
+
+static inline nir_def *
+subgroup_val_to_u32(nir_builder *b, nir_def *value)
+{
+   switch (value->bit_size) {
+   case 32:
+      return value;
+   case 1:
+      return nir_b2i32(b, value);
+   case 8:
+   case 16:
+      return nir_u2u32(b, value);
+   default:
+      UNREACHABLE("Unsupported subgroup scalar bit size.");
+   }
+}
+
+static inline nir_def *
+subgroup_u32_to_val(nir_builder *b, nir_def *value, unsigned bit_size)
+{
+   switch (bit_size) {
+   case 32:
+      return value;
+   case 1:
+      return nir_i2b(b, value);
+   case 8:
+   case 16:
+      return nir_u2uN(b, value, bit_size);
+   default:
+      UNREACHABLE("Unsupported subgroup scalar bit size.");
+   }
+}
+
 static nir_def *
 lower_read_invocation(nir_builder *b,
                       nir_intrinsic_instr *intr,
@@ -284,25 +384,27 @@ lower_read_invocation(nir_builder *b,
    nir_def *subgroup_id =
       nir_udiv_imm(b,
                    nir_load_local_invocation_index(b),
-                   ROGUE_MAX_INSTANCES_PER_TASK);
+                   state->subgroup_size);
 
    nir_def *value = intr->src[0].ssa;
    nir_def *invoc = intr->src[1].ssa;
+   unsigned bit_size = value->bit_size;
 
    nir_variable *var = subgroup_var(b->shader, state, false);
    nir_deref_instr *deref = nir_build_deref_var(b, var);
    deref = nir_build_deref_array(b, deref, subgroup_id);
 
    nir_def *invocation_id = nir_load_instance_num_pco(b);
+   nir_def *stored_val = subgroup_val_to_u32(b, value);
 
    nir_if *nif = nir_push_if(b, nir_ieq(b, invoc, invocation_id));
    {
-      nir_store_deref(b, deref, value, 1);
+      nir_store_deref(b, deref, stored_val, 1);
    }
    nir_pop_if(b, nif);
 
    /* Retrieve the value. */
-   return nir_load_deref(b, deref);
+   return subgroup_u32_to_val(b, nir_load_deref(b, deref), bit_size);
 }
 
 static inline nir_def *elect(nir_builder *b)
@@ -315,35 +417,87 @@ lower_ballot(nir_builder *b,
              nir_intrinsic_instr *intr,
              struct subgroup_state *state)
 {
+   assert(intr->def.bit_size == 32);
+   assert(intr->def.num_components == state->ballot_components);
+
    nir_def *subgroup_id =
       nir_udiv_imm(b,
                    nir_load_local_invocation_index(b),
-                   ROGUE_MAX_INSTANCES_PER_TASK);
+                   state->subgroup_size);
 
-   nir_variable *var = subgroup_var(b->shader, state, false);
-   nir_deref_instr *deref = nir_build_deref_var(b, var);
-   deref = nir_build_deref_array(b, deref, subgroup_id);
+   nir_variable *var = subgroup_ballot_var(b->shader, state);
+   nir_deref_instr *base_deref = nir_build_deref_var(b, var);
 
-   /* Initialize the ballot shared var to zero. */
+   if (state->ballot_components == 1U) {
+      nir_deref_instr *deref = nir_build_deref_array(b, base_deref, subgroup_id);
+
+      /* Initialize the ballot shared var to zero. */
+      nir_if *nif = nir_push_if(b, elect(b));
+      {
+         nir_store_deref(b, deref, nir_imm_int(b, 0), 1);
+      }
+      nir_pop_if(b, nif);
+
+      /* Each mask = value << invocation_num */
+      nir_def *ballot_mask =
+         nir_ishl(b,
+                  nir_b2i32(b, intr->src[0].ssa),
+                  nir_load_instance_num_pco(b));
+
+      /* OR all the masks together. */
+      nir_deref_atomic(b,
+                       32,
+                       &deref->def,
+                       ballot_mask,
+                       .atomic_op = nir_atomic_op_ior);
+
+      /* Retrieve the value. */
+      return nir_load_deref(b, deref);
+   }
+
+   /* Wide ballot (e.g. Volcanic 128-wide uvec4): each subgroup owns
+    * ballot_components consecutive 32-bit shared words.
+    */
+   nir_def *ballot_base =
+      nir_imul_imm(b, subgroup_id, state->ballot_components);
+
+   /* Initialize all ballot words for this subgroup to zero. */
    nir_if *nif = nir_push_if(b, elect(b));
    {
-      nir_store_deref(b, deref, nir_imm_int(b, 0), 1);
+      for (unsigned c = 0; c < state->ballot_components; ++c) {
+         nir_def *idx = c ? nir_iadd_imm(b, ballot_base, c) : ballot_base;
+         nir_deref_instr *elem = nir_build_deref_array(b, base_deref, idx);
+         nir_store_deref(b, elem, nir_imm_int(b, 0), 1);
+      }
    }
    nir_pop_if(b, nif);
 
-   /* Each mask = value << invocation_num */
+   /* Each active lane sets bit (invoc & 31) in word (invoc >> 5). */
+   nir_def *invoc = nir_load_instance_num_pco(b);
+   nir_def *word_idx = nir_ushr_imm(b, invoc, 5);
+   nir_def *bit_idx = nir_iand_imm(b, invoc, 31);
    nir_def *ballot_mask =
-      nir_ishl(b, nir_b2i32(b, intr->src[0].ssa), nir_load_instance_num_pco(b));
+      nir_ishl(b, nir_b2i32(b, intr->src[0].ssa), bit_idx);
 
-   /* OR all the masks together. */
+   nir_deref_instr *lane_deref =
+      nir_build_deref_array(b, base_deref, nir_iadd(b, ballot_base, word_idx));
+
    nir_deref_atomic(b,
-                    intr->def.bit_size,
-                    &deref->def,
+                    32,
+                    &lane_deref->def,
                     ballot_mask,
                     .atomic_op = nir_atomic_op_ior);
 
-   /* Retrieve the value. */
-   return nir_load_deref(b, deref);
+   /* Retrieve all words and assemble the uvecN ballot vector. */
+   nir_def *words[4];
+   assert(state->ballot_components <= ARRAY_SIZE(words));
+   for (unsigned c = 0; c < state->ballot_components; ++c) {
+      nir_def *idx = c ? nir_iadd_imm(b, ballot_base, c) : ballot_base;
+      nir_deref_instr *elem = nir_build_deref_array(b, base_deref, idx);
+      words[c] = nir_load_deref(b, elem);
+   }
+
+   return nir_vec(b, words, state->ballot_components);
 }
 
 static inline nir_def *
@@ -450,14 +604,15 @@ lower_reduction(nir_builder *b,
    nir_def *value = intr->src[0].ssa;
 
    unsigned bit_size = value->bit_size;
-   assert(bit_size == 32);
+   bool is_bool = bit_size == 1;
+   assert(bit_size == 32 || is_bool);
 
    nir_op reduction_op = nir_intrinsic_reduction_op(intr);
 
    nir_def *subgroup_id =
       nir_udiv_imm(b,
                    nir_load_local_invocation_index(b),
-                   ROGUE_MAX_INSTANCES_PER_TASK);
+                   state->subgroup_size);
 
    nir_def *invocation_id = nir_load_instance_num_pco(b);
 
@@ -465,10 +620,10 @@ lower_reduction(nir_builder *b,
       nir_intrinsic_cluster_size(intr) :
       0;
 
-   if (!cluster_size)
-      cluster_size = ROGUE_MAX_INSTANCES_PER_TASK;
+   if (!cluster_size || cluster_size > state->subgroup_size)
+      cluster_size = state->subgroup_size;
 
-   assert(cluster_size <= ROGUE_MAX_INSTANCES_PER_TASK);
+   assert(cluster_size <= state->subgroup_size);
 
    nir_def *cluster_num = nir_udiv_imm(b, invocation_id, cluster_size);
    nir_def *cluster_id = nir_umod_imm(b, invocation_id, cluster_size);
@@ -477,9 +632,21 @@ lower_reduction(nir_builder *b,
    nir_deref_instr *deref = nir_build_deref_var(b, var);
 
    nir_def *reduction_base =
-      nir_imul_imm(b, subgroup_id, ROGUE_MAX_INSTANCES_PER_TASK);
+      nir_imul_imm(b, subgroup_id, state->subgroup_size);
 
-   nir_def *init_val = reduction_op_init_val(reduction_op, b, bit_size);
+   nir_def *init_val;
+   nir_def *stored_val;
+   if (is_bool) {
+      assert(reduction_op == nir_op_iand ||
+             reduction_op == nir_op_ior ||
+             reduction_op == nir_op_ixor);
+      stored_val = nir_b2i32(b, value);
+      init_val = (reduction_op == nir_op_iand) ? nir_imm_int(b, 1)
+                                               : nir_imm_int(b, 0);
+   } else {
+      stored_val = value;
+      init_val = reduction_op_init_val(reduction_op, b, bit_size);
+   }
 
    nir_variable *i_var =
       nir_local_variable_create(b->impl, glsl_uint_type(), "reduction_iter");
@@ -492,7 +659,7 @@ lower_reduction(nir_builder *b,
       nir_loop *loop = nir_push_loop(b);
       {
          nir_def *i = nir_load_var(b, i_var);
-         nir_break_if(b, nir_uge_imm(b, i, ROGUE_MAX_INSTANCES_PER_TASK));
+         nir_break_if(b, nir_uge_imm(b, i, state->subgroup_size));
 
          nir_def *invoc_index = nir_iadd(b, reduction_base, i);
 
@@ -513,7 +680,7 @@ lower_reduction(nir_builder *b,
                             deref,
                             nir_iadd(b, reduction_base, invocation_id));
 
-   nir_store_deref(b, deref_invoc, value, 1);
+   nir_store_deref(b, deref_invoc, stored_val, 1);
 
    nir_def *cluster_base = nir_iadd(b,
                                     reduction_base,
@@ -570,7 +737,8 @@ lower_reduction(nir_builder *b,
    }
    nir_pop_loop(b, loop);
 
-   return nir_load_var(b, accum_var);
+   nir_def *result = nir_load_var(b, accum_var);
+   return is_bool ? nir_i2b(b, result) : result;
 }
 
 static nir_def *
@@ -582,12 +750,11 @@ lower_shuffle(nir_builder *b,
    nir_def *index = intr->src[1].ssa;
 
    unsigned bit_size = value->bit_size;
-   assert(bit_size == 32);
 
    nir_def *subgroup_id =
       nir_udiv_imm(b,
                    nir_load_local_invocation_index(b),
-                   ROGUE_MAX_INSTANCES_PER_TASK);
+                   state->subgroup_size);
 
    nir_def *invocation_id = nir_load_instance_num_pco(b);
 
@@ -595,7 +762,7 @@ lower_shuffle(nir_builder *b,
    nir_deref_instr *deref = nir_build_deref_var(b, var);
 
    nir_def *subgroup_base =
-      nir_imul_imm(b, subgroup_id, ROGUE_MAX_INSTANCES_PER_TASK);
+      nir_imul_imm(b, subgroup_id, state->subgroup_size);
 
    /* Have each running invocation store its value. */
    nir_deref_instr *deref_invoc =
@@ -603,7 +770,7 @@ lower_shuffle(nir_builder *b,
                             deref,
                             nir_iadd(b, subgroup_base, invocation_id));
 
-   nir_store_deref(b, deref_invoc, value, 1);
+   nir_store_deref(b, deref_invoc, subgroup_val_to_u32(b, value), 1);
 
    /* Load the value from the specified invocation. */
    nir_def *invoc_index = nir_iadd(b, subgroup_base, index);
@@ -612,7 +779,7 @@ lower_shuffle(nir_builder *b,
 
    nir_def *iter_value = nir_load_deref(b, deref_invoc);
 
-   return iter_value;
+   return subgroup_u32_to_val(b, iter_value, bit_size);
 }
 
 static bool lower_subgroup_intrinsic(nir_builder *b,
@@ -627,15 +794,16 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_subgroup_size:
-      new_def = nir_imm_int(b, info->api_subgroup_size);
+      new_def = nir_imm_int(b,
+                            info->api_subgroup_size ? info->api_subgroup_size
+                                                    : state->subgroup_size);
       break;
 
    case nir_intrinsic_load_num_subgroups:
       new_def = nir_imm_int(b,
-                            DIV_ROUND_UP(info->workgroup_size[0] *
-                                            info->workgroup_size[1] *
-                                            info->workgroup_size[2],
-                                         ROGUE_MAX_INSTANCES_PER_TASK));
+                            DIV_ROUND_UP(subgroup_num_invocations(b->shader,
+                                                                  state),
+                                         state->subgroup_size));
       break;
 
    case nir_intrinsic_load_subgroup_invocation:
@@ -645,7 +813,7 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
    case nir_intrinsic_load_subgroup_id:
       new_def = nir_udiv_imm(b,
                              nir_load_local_invocation_index(b),
-                             ROGUE_MAX_INSTANCES_PER_TASK);
+                             state->subgroup_size);
       break;
 
    case nir_intrinsic_read_invocation:
@@ -673,19 +841,28 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
 
    nir_def_rewrite_uses(&intr->def, new_def);
    nir_instr_remove(&intr->instr);
-   assert(intr->def.num_components == 1);
+   assert(intr->def.num_components == 1 ||
+          ((intr->intrinsic == nir_intrinsic_ballot ||
+            intr->intrinsic == nir_intrinsic_ballot_relaxed) &&
+           intr->def.num_components == state->ballot_components));
    return true;
 }
 
-bool pco_nir_lower_subgroups(nir_shader *shader)
+bool pco_nir_lower_subgroups(nir_shader *shader, unsigned subgroup_size)
 {
    if (shader->info.internal)
       return false;
 
+   assert(util_is_power_of_two_nonzero(subgroup_size) &&
+          subgroup_size >= ROGUE_MAX_INSTANCES_PER_TASK &&
+          subgroup_size <= VOLCANIC_MAX_INSTANCES_PER_TASK);
    assert(!shader->info.api_subgroup_size ||
-          shader->info.api_subgroup_size == ROGUE_MAX_INSTANCES_PER_TASK);
+          shader->info.api_subgroup_size == subgroup_size);
 
-   struct subgroup_state state = { 0 };
+   struct subgroup_state state = {
+      .subgroup_size = subgroup_size,
+      .ballot_components = DIV_ROUND_UP(subgroup_size, 32U),
+   };
    return nir_shader_intrinsics_pass(shader,
                                      lower_subgroup_intrinsic,
                                      nir_metadata_none,
