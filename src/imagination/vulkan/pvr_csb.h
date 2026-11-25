@@ -69,7 +69,9 @@
 #   include "csbgen/volcanic/lls.h"
 #   include "csbgen/volcanic/pbestate.h"
 #   include "csbgen/volcanic/pds.h"
+#   include "csbgen/volcanic/ppp.h"
 #   include "csbgen/volcanic/texstate.h"
+#   include "csbgen/volcanic/vdm.h"
 #endif
 
 /**

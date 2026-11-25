@@ -9,20 +9,14 @@ SPDX-License-Identifier: MIT
 -->
 
 <!--
-Clean-room Volcanic Control Register (CR) definitions restricted strictly to
-registers and bitfields with verified provenance:
-  1. Volcanic hardware CR offsets and bitfields verified in Linux Stage G1
+Clean-room Volcanic Control Register (CR) definitions with verified provenance:
+  1. Volcanic hardware CR offsets and bitfields verified in Linux Stage G1/G2
      drivers/gpu/drm/imagination/pvr_volcanic_defs.h (DXT-48-1536, S7_TOP, MMUv4).
-  2. Shared drm/imagination KMD-stream client CRs verified in Linux
+  2. Clean-room Volcanic FreeCS specification: SOFT_RESET / SOFT_RESET2 / SPU
+     reset banks, S7_TOP ISP_CTL / ISP_XTP_PIPE_ENABLE / ISP_AA, and ZLS v2
+     (ISP_ZLSCTL + ZLS_WORD0..2).
+  3. Shared drm/imagination KMD-stream client CRs verified in Linux
      drivers/gpu/drm/imagination/pvr_rogue_cr_defs_client.h and pvr_rogue_cr_defs.h.
-
-Explicit [GAP] items intentionally NOT fabricated here (pending live silicon
-or clean-room spec verification):
-  - [GAP-CR-SOFT-RESET] Volcanic SOFT_RESET domain bit layout (DPP/AXI/TPU2/GEO_VDM/RAC).
-  - [GAP-CR-ISP-S7] Volcanic S7_TOP ISP_XTP_PIPE_ENABLE, ISP_CTL, ISP_AA, and
-    ISP_ZLSCTL Volcanic-specific bitfield deltas vs Rogue.
-  - [GAP-CR-PBE-WORDS] Volcanic PBE_WORD register-word bitfields beyond
-    PBESTATE_STATE_WORD0 already provided by upstream volcanic/pbestate.xml.
 -->
 <csbgen name="VOLCANIC" prefix="CR">
 
@@ -31,17 +25,29 @@ or clean-room spec verification):
   <define name="CORE_ID_OFFSET" value="0x0020"/>
   <define name="SPU_ENABLE_OFFSET" value="0x0050"/>
   <define name="SOFT_RESET_OFFSET" value="0x0100"/>
+  <define name="SOFT_RESET2_OFFSET" value="0x0108"/>
   <define name="EVENT_STATUS_OFFSET" value="0x0130"/>
+  <define name="SOFT_RESET_SPU_BANK0_OFFSET" value="0x0630"/>
+  <define name="SOFT_RESET_SPU_BANK1_OFFSET" value="0x0640"/>
+  <define name="SOFT_RESET_SPU_BANK2_OFFSET" value="0x0650"/>
   <define name="MTS_SCHEDULE_OFFSET" value="0x0B00"/>
   <define name="MTS_GARTEN_WRAPPER_CONFIG_OFFSET" value="0x0B50"/>
   <define name="MTS_INTCTX_OFFSET" value="0x0B98"/>
   <define name="IRQ_OS0_EVENT_STATUS_OFFSET" value="0x0BD0"/>
-  <define name="IRQ_OS0_EVENT_CLEAR_OFFSET" value="0x0BD8"/>
+  <define name="IRQ_OS0_EVENT_CLEAR_OFFSET" value="0x0BE0"/>
   <define name="FWCORE_ADDR_REMAP_CONFIG0_OFFSET" value="0x7020"/>
   <define name="FWCORE_BOOT_OFFSET" value="0x70C0"/>
   <define name="JONES_IDLE_OFFSET" value="0x8328"/>
   <define name="MMU_CBASE_MAPPING_CONTEXT_OFFSET" value="0xE140"/>
   <define name="MMU_CBASE_MAPPING_OFFSET" value="0xE148"/>
+
+  <!-- Verified Volcanic SOFT_RESET (0x0100) masks (32-bit halves) -->
+  <define name="SOFT_RESET_MASKFULL_LO" value="0x007bdeff"/>
+  <define name="SOFT_RESET_MASKFULL_HI" value="0x7fffffe0"/>
+  <define name="SOFT_RESET_INTERCONNECT_LO" value="0x00000800"/>
+  <define name="SOFT_RESET_INTERCONNECT_HI" value="0x00003840"/>
+  <define name="SOFT_RESET_JONES_CORE_LO" value="0x000080f2"/>
+  <define name="SOFT_RESET2_MASKFULL" value="0xffffffff"/>
 
   <!-- Verified Linux drm/imagination client CR byte offsets -->
   <define name="TE_AA_OFFSET" value="0x0C00"/>
@@ -57,6 +63,33 @@ or clean-room spec verification):
     <value name="3D_MORTON"    value="2"/>
   </enum>
 
+  <enum name="ISP_AA_MODE">
+    <value name="1X" value="0"/>
+    <value name="2X" value="1"/>
+    <value name="4X" value="2"/>
+    <value name="8X" value="3"/>
+  </enum>
+
+  <enum name="ISP_XTP_PIPE_WIDTH">
+    <value name="UP_TO_2DW" value="0"/>
+    <value name="4DW"       value="1"/>
+    <value name="8DW"       value="2"/>
+  </enum>
+
+  <enum name="ZLS_FORMAT">
+    <value name="F32Z"  value="0"/>
+    <value name="D24S8" value="1"/>
+    <value name="U16"   value="2"/>
+    <value name="EXT"   value="3"/>
+  </enum>
+
+  <enum name="ZLS_RESOLVE_MODE">
+    <value name="NONE"       value="0"/>
+    <value name="MIN_SAMPLE0" value="1"/>
+    <value name="MAX"        value="2"/>
+    <value name="AVG"        value="3"/>
+  </enum>
+
   <!-- Volcanic PBVNC CORE_ID register (0x0020) -->
   <struct name="CORE_ID" length="2">
     <field name="branch_id" start="48" end="63" type="uint"/>
@@ -70,7 +103,16 @@ or clean-room spec verification):
     <field name="mask" start="0" end="1" type="uint"/>
   </struct>
 
-  <!-- Volcanic OS0 IRQ status / clear (0x0BD0 / 0x0BD8) -->
+  <!-- Volcanic 64-bit SOFT_RESET (0x0100) & SOFT_RESET2 (0x0108) -->
+  <struct name="SOFT_RESET" length="2">
+    <field name="garten_en" start="37" end="37" type="bool"/>
+  </struct>
+
+  <struct name="SOFT_RESET2" length="1">
+    <field name="mask" start="0" end="31" type="uint"/>
+  </struct>
+
+  <!-- Volcanic OS0 IRQ status / clear (0x0BD0 / 0x0BE0) -->
   <struct name="IRQ_OS0_EVENT_STATUS" length="1">
     <field name="source_en" start="0" end="0" type="bool"/>
   </struct>
@@ -206,6 +248,54 @@ or clean-room spec verification):
   <struct name="ISP_MTILE_SIZE" length="1">
     <field name="x" start="16" end="25" type="uint"/>
     <field name="y" start="0" end="9" type="uint"/>
+  </struct>
+
+  <!-- Volcanic S7_TOP ISP & multi-word ZLS v2 registers -->
+  <struct name="ISP_CTL" length="1">
+    <field name="tiles_in_flight_pipe_ctl" start="16" end="31" type="uint"/>
+    <field name="upass_and_mode_ctl" start="0" end="15" type="uint"/>
+  </struct>
+
+  <struct name="ISP_XTP_PIPE_ENABLE" length="1">
+    <field name="pipe_width_mode" start="0" end="1" type="ISP_XTP_PIPE_WIDTH"/>
+  </struct>
+
+  <struct name="ISP_XTP_PIPE_AUX" length="1">
+    <field name="xtp_base_cfg" start="0" end="22" type="uint"/>
+  </struct>
+
+  <struct name="ISP_AA" length="1">
+    <field name="mode" start="0" end="1" type="ISP_AA_MODE"/>
+  </struct>
+
+  <struct name="ISP_ZLSCTL" length="1">
+    <field name="s_resolve_mode" start="24" end="25" type="ZLS_RESOLVE_MODE"/>
+    <field name="s_fbc_or_flush" start="23" end="23" type="bool"/>
+    <field name="z_fbc_or_flush" start="22" end="22" type="bool"/>
+    <field name="z_resolve_mode" start="19" end="20" type="ZLS_RESOLVE_MODE"/>
+    <field name="zformat" start="17" end="18" type="ZLS_FORMAT"/>
+    <field name="sstoreen" start="13" end="13" type="bool"/>
+    <field name="sloaden" start="12" end="12" type="bool"/>
+    <field name="zstoreen" start="9" end="9" type="bool"/>
+    <field name="zloaden" start="8" end="8" type="bool"/>
+  </struct>
+
+  <struct name="ZLS_WORD0" length="2">
+    <field name="size_y_log2" start="29" end="33" type="uint"/>
+    <field name="size_x_log2" start="24" end="28" type="uint"/>
+    <field name="twiddled" start="22" end="22" type="bool"/>
+    <field name="fbcdc_enable" start="3" end="3" type="bool"/>
+  </struct>
+
+  <struct name="ZLS_WORD1" length="2">
+    <field name="min_x" start="48" end="63" type="uint"/>
+    <field name="max_x_m1" start="32" end="47" type="uint"/>
+    <field name="min_y" start="16" end="31" type="uint"/>
+    <field name="max_y_m1" start="0" end="15" type="uint"/>
+  </struct>
+
+  <struct name="ZLS_WORD2" length="2">
+    <field name="stride_m1" start="32" end="47" type="uint"/>
   </struct>
 
 </csbgen>
