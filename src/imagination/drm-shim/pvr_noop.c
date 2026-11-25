@@ -34,7 +34,10 @@ pvr_ioctl_noop(UNUSED int fd, UNUSED unsigned long request, UNUSED void *arg)
 static inline uint32_t
 rogue_num_phantoms(const struct pvr_device_info *dev_info)
 {
-   return DIV_ROUND_UP(PVR_GET_FEATURE_VALUE(&device_info, num_clusters, 1U),
+   if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      return PVR_GET_FEATURE_VALUE(dev_info, num_spus, 1U);
+
+   return DIV_ROUND_UP(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 1U),
                        4U);
 }
 
@@ -178,10 +181,14 @@ pvr_dev_query_runtime_info_get(struct drm_pvr_ioctl_dev_query_args *args)
    runtime_info->common_store_partition_space_size =
       rogue_common_store_partition_space_size(&device_info);
 
-   runtime_info->max_coeffs = rogue_max_coeffs(&device_info);
-
-   runtime_info->cdm_max_local_mem_size_regs =
-      rogue_cdm_max_local_mem_size_regs(&device_info);
+   if (device_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      runtime_info->max_coeffs = 8192U;
+      runtime_info->cdm_max_local_mem_size_regs = 4096U;
+   } else {
+      runtime_info->max_coeffs = rogue_max_coeffs(&device_info);
+      runtime_info->cdm_max_local_mem_size_regs =
+         rogue_cdm_max_local_mem_size_regs(&device_info);
+   }
 
 dev_query_runtime_info_set_size:
    args->size = sizeof(*runtime_info);
@@ -373,6 +380,24 @@ dev_query_static_data_areas_set_size:
 }
 
 static int
+pvr_dev_query_fw_info_get(struct drm_pvr_ioctl_dev_query_args *args)
+{
+   struct drm_pvr_dev_query_fw_info *fw_info =
+      (struct drm_pvr_dev_query_fw_info *)args->pointer;
+
+   if (!fw_info)
+      goto dev_query_fw_info_set_size;
+
+   fw_info->major_version = 1;
+   fw_info->minor_version = 1;
+   fw_info->_padding_4 = 0;
+
+dev_query_fw_info_set_size:
+   args->size = sizeof(*fw_info);
+   return 0;
+}
+
+static int
 pvr_ioctl_dev_query(UNUSED int fd, UNUSED unsigned long request, void *arg)
 {
    struct drm_pvr_ioctl_dev_query_args *args = arg;
@@ -395,6 +420,9 @@ pvr_ioctl_dev_query(UNUSED int fd, UNUSED unsigned long request, void *arg)
 
    case DRM_PVR_DEV_QUERY_STATIC_DATA_AREAS_GET:
       return pvr_dev_query_static_data_areas_get(args);
+
+   case DRM_PVR_DEV_QUERY_FW_INFO_GET:
+      return pvr_dev_query_fw_info_get(args);
 
    default:
       break;
@@ -549,10 +577,14 @@ void drm_shim_driver_init(void)
    shim_device.driver_ioctl_count = ARRAY_SIZE(driver_ioctls);
 
    shim_device.version_major = 1;
-   shim_device.version_minor = 0;
+   shim_device.version_minor =
+      device_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 1 : 0;
    shim_device.version_patchlevel = 0;
 
-   drm_shim_platform_device_setup("powervr", "/soc/pvr", "img,img-rogue");
+   const char *compat =
+      device_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? "google,lga-gpu"
+                                                         : "img,img-rogue";
+   drm_shim_platform_device_setup("powervr", "/soc/pvr", compat);
 
    atexit(drm_shim_driver_fini);
 }

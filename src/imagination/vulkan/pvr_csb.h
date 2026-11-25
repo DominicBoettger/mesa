@@ -61,6 +61,13 @@
 #   include "csbgen/rogue/ppp.h"
 #   include "csbgen/rogue/texstate.h"
 #   include "csbgen/rogue/vdm.h"
+#elif defined(PVR_BUILD_ARCH_VOLCANIC)
+#   include "csbgen/volcanic/cdm.h"
+#   include "csbgen/volcanic/ipf.h"
+#   include "csbgen/volcanic/lls.h"
+#   include "csbgen/volcanic/pbestate.h"
+#   include "csbgen/volcanic/pds.h"
+#   include "csbgen/volcanic/texstate.h"
 #endif
 
 /**
@@ -284,11 +291,21 @@ void pvr_csb_dump(const struct pvr_csb *csb,
                   uint32_t job_num);
 #endif
 
-#define pvr_cmd_length(x) ROGUE_##x##_length
-#define pvr_cmd_header(x) ROGUE_##x##_header
-#define pvr_cmd_pack(x) ROGUE_##x##_pack
-#define pvr_cmd_unpack(x) ROGUE_##x##_unpack
-#define pvr_cmd_enum_to_str(x) ROGUE_##x##_to_str
+#if defined(PVR_BUILD_ARCH_VOLCANIC)
+#   define pvr_cmd_length(x) VOLCANIC_##x##_length
+#   define pvr_cmd_header(x) VOLCANIC_##x##_header
+#   define pvr_cmd_pack(x) VOLCANIC_##x##_pack
+#   define pvr_cmd_unpack(x) VOLCANIC_##x##_unpack
+#   define pvr_cmd_enum_to_str(x) VOLCANIC_##x##_to_str
+#   define pvr_cmd_struct(x) struct VOLCANIC_##x
+#else
+#   define pvr_cmd_length(x) ROGUE_##x##_length
+#   define pvr_cmd_header(x) ROGUE_##x##_header
+#   define pvr_cmd_pack(x) ROGUE_##x##_pack
+#   define pvr_cmd_unpack(x) ROGUE_##x##_unpack
+#   define pvr_cmd_enum_to_str(x) ROGUE_##x##_to_str
+#   define pvr_cmd_struct(x) struct ROGUE_##x
+#endif
 
 /**
  * \brief Packs a command/state into one or more dwords and stores them into
@@ -302,7 +319,7 @@ void pvr_csb_dump(const struct pvr_csb *csb,
  *                     information before it's packed.
  */
 #define pvr_csb_emit(csb, cmd, name)                                    \
-   for (struct ROGUE_##cmd                                              \
+   for (pvr_cmd_struct(cmd)                                             \
            name = { pvr_cmd_header(cmd) },                              \
            *_dst = pvr_arch_csb_alloc_dwords(csb, pvr_cmd_length(cmd)); \
         __builtin_expect(_dst != NULL, 1);                              \
@@ -333,8 +350,8 @@ void pvr_csb_dump(const struct pvr_csb *csb,
  *                     state information before it's packed.
  */
 #define pvr_csb_pack(_dst, cmd, name)                           \
-   for (struct ROGUE_##cmd name = { pvr_cmd_header(cmd) },      \
-                           *_loop_terminate = &name;            \
+   for (pvr_cmd_struct(cmd) name = { pvr_cmd_header(cmd) },     \
+                            *_loop_terminate = &name;           \
         __builtin_expect(_loop_terminate != NULL, 1);           \
         ({                                                      \
            STATIC_ASSERT(sizeof(*(_dst)) ==                     \
@@ -354,7 +371,7 @@ void pvr_csb_dump(const struct pvr_csb *csb,
  */
 #define pvr_csb_unpack(_src, cmd)                                             \
    ({                                                                         \
-      struct ROGUE_##cmd _name;                                               \
+      pvr_cmd_struct(cmd) _name;                                              \
       STATIC_ASSERT(sizeof(*(_src)) == PVR_DW_TO_BYTES(pvr_cmd_length(cmd))); \
       pvr_cmd_unpack(cmd)((_src), &_name);                                    \
       _name;                                                                  \

@@ -142,13 +142,19 @@ rogue_files = files(
   'rogue/pvr_dump_csb.c',
 )
 
+volcanic_files = files(
+  'volcanic/pvr_volcanic_csb.c',
+  'volcanic/pvr_volcanic_device.c',
+  'volcanic/pvr_volcanic_formats.c',
+)
+
 powervr_per_arch_libs = []
 
-foreach arch : ['rogue']
-  per_arch_files = common_per_arch_files
-
+foreach arch : ['rogue', 'volcanic']
   if arch == 'rogue'
-    per_arch_files += rogue_files
+    per_arch_files = common_per_arch_files + rogue_files
+  elif arch == 'volcanic'
+    per_arch_files = [pvr_entrypoints[0], pvr_drirc[1], sha1_h] + volcanic_files
   endif
 
   powervr_per_arch_libs += static_library(
@@ -161,6 +167,7 @@ foreach arch : ['rogue']
       inc_src,
     ],
     dependencies : [
+      dep_csbgen,
       dep_valgrind,
       idep_nir_headers,
       idep_pco_uscgen_programs_headers,

@@ -204,7 +204,11 @@ static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
    x(48545) \
    x(49927) \
    x(51764) \
-   x(62269)
+   x(62269) \
+   x(65104) \
+   x(69700) \
+   x(74812) \
+   x(77899)
    /* clang-format on */
 
 #define PVR_QUIRK_EXPAND_COMMA(number) number,

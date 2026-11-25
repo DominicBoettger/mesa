@@ -25,6 +25,7 @@
 
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/rogue_hw_utils.h"
+#include "hwdef/volcanic_hw_defs.h"
 
 #include "pco/pco.h"
 #include "pco_uscgen_programs.h"
@@ -657,7 +658,17 @@ static bool pvr_physical_device_get_properties(
 
    /* Default value based on the minimum value found in all existing cores. */
    const uint32_t max_instances_per_pds_task =
-      PVR_GET_FEATURE_VALUE(dev_info, max_instances_per_pds_task, 32U);
+      pvr_get_max_instances_per_task(dev_info);
+
+   const uint32_t subgroup_size =
+      dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+         ? max_instances_per_pds_task
+         : ROGUE_MAX_INSTANCES_PER_TASK;
+
+   const uint32_t max_compute_wg_invocations =
+      dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+         ? PVR_VOLCANIC_MAX_COMPUTE_WORKGROUP_INVOCATIONS
+         : 128U;
 
    UNUSED const uint32_t max_compute_work_group_invocations =
       (usc_slots * max_instances_per_pds_task >= 512U) ? 512U : 384U;
@@ -748,11 +759,11 @@ static bool pvr_physical_device_get_properties(
          [1] = (64U * 1024U) - 1,
          [2] = (64U * 1024U) - 1,
       },
-      .maxComputeWorkGroupInvocations = 128U,
+      .maxComputeWorkGroupInvocations = max_compute_wg_invocations,
       .maxComputeWorkGroupSize = {
-        [0] = 128U,
-        [1] = 128U,
-        [2] = 64U,
+         [0] = max_compute_wg_invocations,
+         [1] = max_compute_wg_invocations,
+         [2] = 64U,
       },
 
       /* Rasterization Limits */
@@ -829,7 +840,7 @@ static bool pvr_physical_device_get_properties(
       .nonCoherentAtomSize = 1U,
 
       /* Vulkan 1.1 */
-      .subgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
+      .subgroupSize = subgroup_size,
       .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
       .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT |
                                      VK_SUBGROUP_FEATURE_VOTE_BIT |
@@ -968,9 +979,9 @@ static bool pvr_physical_device_get_properties(
       .integerDotProductAccumulatingSaturating64BitMixedSignednessAccelerated = false,
 
       /* Vulkan 1.3 / VK_EXT_subgroup_size_control */
-      .minSubgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
-      .maxSubgroupSize = ROGUE_MAX_INSTANCES_PER_TASK,
-      .maxComputeWorkgroupSubgroups = 128U / ROGUE_MAX_INSTANCES_PER_TASK,
+      .minSubgroupSize = subgroup_size,
+      .maxSubgroupSize = subgroup_size,
+      .maxComputeWorkgroupSubgroups = max_compute_wg_invocations / subgroup_size,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* Vulkan 1.2 / VK_KHR_timeline_semaphore */
@@ -1435,6 +1446,7 @@ void pvr_GetPhysicalDeviceMemoryProperties2(
    struct pvr_format_table pvr_##arch##_get_format_table(void)
 
 PER_ARCH_FUNCS(rogue);
+PER_ARCH_FUNCS(volcanic);
 
 VkResult pvr_CreateDevice(VkPhysicalDevice physicalDevice,
                           const VkDeviceCreateInfo *pCreateInfo,
@@ -1479,6 +1491,13 @@ pvr_physical_device_setup_formats(struct pvr_physical_device *const pdevice)
 static unsigned
 get_custom_border_color_samplers(const struct pvr_device_info *dev_info)
 {
-   assert(dev_info->ident.arch == PVR_DEVICE_ARCH_ROGUE);
-   return PVR_BORDER_COLOR_TABLE_NR_CUSTOM_ENTRIES;
+   switch (dev_info->ident.arch) {
+   case PVR_DEVICE_ARCH_ROGUE:
+      return PVR_BORDER_COLOR_TABLE_NR_CUSTOM_ENTRIES;
+   case PVR_DEVICE_ARCH_VOLCANIC:
+      return VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES -
+             PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES;
+   default:
+      UNREACHABLE("Unsupported architecture");
+   }
 }

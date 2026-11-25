@@ -382,6 +382,7 @@ VkResult pvr_ResetDescriptorPool(VkDevice _device,
       struct pvr_descriptor_set *set)
 
 PER_ARCH_FUNCS(rogue);
+PER_ARCH_FUNCS(volcanic);
 
 static VkResult
 pvr_descriptor_set_create(struct pvr_device *device,
