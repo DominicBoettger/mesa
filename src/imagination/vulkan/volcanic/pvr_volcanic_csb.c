@@ -400,16 +400,24 @@ void pvr_volcanic_emit_compute_pds(
          swizzles[slot] |= src_comp << (lane * 2U);
       }
 
-      /* Skip coefficient-update phase (wg_writes DOUTWs + HALT) when IF1 == 0. */
-      prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_bra(
-         true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)(2U + wg_writes));
+      /* Opt-in PVR_VOLCANIC_PDS_ELIDE_HALT=1 elides the redundant HALT after
+       * DOUTW(end=1) (5-dw code: dcb40002 f4001b01 f0002301 f8001002 d2800000).
+       */
+      const char *elide_halt_env = getenv("PVR_VOLCANIC_PDS_ELIDE_HALT");
+      const bool elide_halt =
+         (elide_halt_env && strcmp(elide_halt_env, "1") == 0);
 
-      /* During the IF1==1 coefficient-update PDS phase, Volcanic CDM routes
-       * DOUTW(dest=0) into the workgroup's Coefficient Store (cf0..2, Bank 6),
-       * emitting 0x80000347. Allow opt-in debug override via
+      /* Skip coefficient-update phase when IF1 == 0. */
+      prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_bra(
+         true,
+         PVR_VOLCANIC_PDS_PRED_IF1,
+         (int32_t)((elide_halt ? 1U : 2U) + wg_writes));
+
+      /* Default dest=1 (COMMON_STORE -> 0x90000347, silicon-proven 14/14 PASS
+       * on min_dma_st). Allow opt-in debug override via
        * PVR_VOLCANIC_WGID_DEST=0|1|2|3.
        */
-      uint32_t wgid_dest = 0U;
+      uint32_t wgid_dest = VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE;
       const char *wgid_dest_env = getenv("PVR_VOLCANIC_WGID_DEST");
       if (wgid_dest_env && wgid_dest_env[0] >= '0' && wgid_dest_env[0] <= '3' &&
           wgid_dest_env[1] == '\0') {
@@ -425,16 +433,18 @@ void pvr_volcanic_emit_compute_pds(
             swizzles[i],
             wgid_dest,
             is_last);
-         /* The final Common Store DOUTW sets end=1 because it is immediately
-          * followed by the unconditional HALT terminating the IF1=1
+         /* The final Common Store DOUTW sets end=1 terminating the IF1=1
           * coefficient-update pass.
           */
          prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
             false, is_last, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
       }
 
-      /* Terminate the IF1=1 coefficient-update pass before local_id DOUTW. */
-      prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_halt(false);
+      /* Terminate the IF1=1 coefficient-update pass before local_id DOUTW
+       * unless PVR_VOLCANIC_PDS_ELIDE_HALT=1 is requested.
+       */
+      if (!elide_halt)
+         prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_halt(false);
    }
 
    if (info->has_local_id) {

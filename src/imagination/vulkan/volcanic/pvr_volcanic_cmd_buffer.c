@@ -878,10 +878,13 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    if (bisect == PVR_VOLCANIC_CDM_BISECT_SHLOAD_ONLY)
       return;
 
-   const uint32_t unified_dwords =
+   const uint32_t min_vtxins = pvr_volcanic_get_min_vtxins();
+   uint32_t unified_dwords =
       (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
          ? 0U
          : (pipeline ? MAX2(pipeline->compute.usc_vtxins, 1U) : 1U);
+   if (bisect != PVR_VOLCANIC_CDM_BISECT_NOP_PDS && min_vtxins > unified_dwords)
+      unified_dwords = min_vtxins;
    const uint32_t common_dwords =
       pipeline ? pipeline->compute.usc_coeffs : 0U;
    const uint32_t wg_x = pipeline ? pipeline->compute.workgroup_size[0] : 1U;

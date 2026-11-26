@@ -752,6 +752,10 @@ int main(int argc, char **argv)
          for (uint32_t i = 0; i < 8U && i < elem_count; i++)
             printf(" 0x%08x", u_buf[i]);
          printf("\n");
+         printf("Output SSBO[8..15] (uint):");
+         for (uint32_t i = 8U; i < 16U && i < buf_elems; i++)
+            printf(" 0x%08x", u_buf[i]);
+         printf("\n");
 
          if (verify_output) {
             uint32_t mismatches = 0U;

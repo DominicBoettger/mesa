@@ -1317,6 +1317,27 @@ static void test_volcanic_isa_roundtrip_vectors(void)
              dec.dst.bank == PCO_VOLCANIC_BANK_TEMP && dec.dst.index == 0U &&
              dec.src.bank == PCO_VOLCANIC_BANK_CF && dec.src.index == 0U);
 
+      /* Pre-verified reg_dump / reg_dump_cs W0 MOV vectors (r1 = cf0..2 / cs0..2). */
+      const struct {
+         enum pco_volcanic_bank bank;
+         uint16_t idx;
+         uint32_t expected_w0;
+      } mov_probe_vecs[] = {
+         { PCO_VOLCANIC_BANK_CF, 0U, 0xc00ba2caU },
+         { PCO_VOLCANIC_BANK_CF, 1U, 0xc00fa2caU },
+         { PCO_VOLCANIC_BANK_CF, 2U, 0xc04ba2caU },
+         { PCO_VOLCANIC_BANK_CS, 0U, 0xc00b824aU },
+         { PCO_VOLCANIC_BANK_CS, 1U, 0xc00f824aU },
+         { PCO_VOLCANIC_BANK_CS, 2U, 0xc04b824aU },
+      };
+      for (unsigned k = 0U; k < ARRAY_SIZE(mov_probe_vecs); ++k) {
+         struct pco_volcanic_mov mp = m_cs;
+         mp.dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1);
+         mp.src = pco_vreg(mov_probe_vecs[k].bank, mov_probe_vecs[k].idx);
+         assert(pco_volcanic_encode_mov(&mp, re) == 1U &&
+                re[0] == mov_probe_vecs[k].expected_w0);
+      }
+
       /* Consumer of Wait-Fence W0 MOV r0=cs0: INT.IMUL r0 = r0 * sl12 with fw=1
        * -> exact 3-dw 30102020 03980005 840c0e98.
        */
