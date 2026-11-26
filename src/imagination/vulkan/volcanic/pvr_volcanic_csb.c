@@ -90,11 +90,54 @@ uint32_t pvr_volcanic_pack_cdm_terminate(void)
 {
    uint32_t word = 0U;
 
+   /* Note: On Volcanic DXT-48-1536, block_type=2 (0x80000000) is STREAM_RETURN
+    * (pops from CDM Stack State CR 0x0598) for sub-streams invoked via
+    * STREAM_LINK with return. Primary CDM streams terminate via
+    * pvr_volcanic_pack_cdm_terminate_kernel() (block_type=3 + BIT(28)).
+    */
    pvr_csb_pack (&word, CDMCTRL_STREAM_TERMINATE, term) {
       term.block_type = VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_TERMINATE;
    }
 
    return word;
+}
+
+void pvr_volcanic_pack_cdm_terminate_kernel(pvr_dev_addr_t pds_data_offset,
+                                            pvr_dev_addr_t pds_code_offset,
+                                            uint32_t pds_data_size_chunks,
+                                            uint32_t dwords_out[static 8])
+{
+   /* Volcanic primary CDM stream dealloc-fence-and-terminate block:
+    * block_type=3 (COMPUTE_KERNEL_EXT) + event_object_present (BIT(28),
+    * terminate) + pds_seq_dep (BIT(27)), sd_type=PDS, usc_common_shared=1,
+    * usc_target=ALL, 1x1x1 workgroup, max_instances=1.
+    */
+   const struct pvr_volcanic_cdm_kernel_info info = {
+      .use_ext_block_type = true,
+      .indirect_present = false,
+      .event_object_present = true,
+      .pds_seq_dep = true,
+      .wg_mode = 0U,
+      .usc_unified_size = 0U,
+      .pds_temp_size = 0U,
+      .pds_data_size = pds_data_size_chunks,
+      .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL,
+      .pds_data_addr = pds_data_offset,
+      .pds_code_addr = pds_code_offset,
+      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_PDS,
+      .usc_common_shared = true,
+      .workgroup_x = 0U,
+      .workgroup_y = 0U,
+      .workgroup_z = 0U,
+      .max_instances = 1U,
+      .event_type = 0U,
+      .usc_common_size = 0U,
+      .workgroup_size_x = 1U,
+      .workgroup_size_y = 1U,
+      .workgroup_size_z = 1U,
+   };
+
+   pvr_volcanic_pack_cdm_kernel(&info, dwords_out);
 }
 
 uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
@@ -178,7 +221,7 @@ static inline uint32_t pvr_volcanic_pack_pds_inst_dout(uint32_t subop,
     *   [26]    = end
     *   [19:11] = src1 (9-bit 32-bit register/constant index)
     *   [10:3]  = src0 (8-bit 64-bit register/constant index; 0x60+ = temp64)
-    *   [2:0]   = sub-opcode (0=DOUTD, 1=DOUTW, 2=DOUTU, 4=DOUTI)
+    *   [2:0]   = sub-opcode (0=DOUTD, 1=DOUTW, 2=DOUTU, 3=DOUTC, 4=DOUTI)
     */
    assert(src0_reg64_idx <= 0xffU);
    assert(src1_reg32_idx <= 0x1ffU);
@@ -224,6 +267,18 @@ uint32_t pvr_volcanic_pack_pds_inst_doutu(bool cc,
                                           src1_reg32_idx);
 }
 
+uint32_t pvr_volcanic_pack_pds_inst_doutc(bool cc,
+                                          bool end,
+                                          uint32_t src0_reg64_idx,
+                                          uint32_t src1_reg32_idx)
+{
+   return pvr_volcanic_pack_pds_inst_dout(3U,
+                                          cc,
+                                          end,
+                                          src0_reg64_idx,
+                                          src1_reg32_idx);
+}
+
 uint32_t pvr_volcanic_pack_pds_inst_bra(bool neg,
                                         uint32_t pred,
                                         int32_t rel_offset)
@@ -238,6 +293,23 @@ uint32_t pvr_volcanic_pack_pds_inst_bra(bool neg,
 uint32_t pvr_volcanic_pack_pds_inst_halt(bool cc)
 {
    return 0xd2800000U | ((uint32_t)cc << 27);
+}
+
+void pvr_volcanic_emit_compute_fence_pds(uint32_t code_out[static 2],
+                                         uint32_t data_out[static 4])
+{
+   /* Pure Volcanic CDM dealloc-fence/terminate PDS program:
+    *   code[0]: DOUTC end=1, src1=const32[2], src0=const64[0] (0xf4001003)
+    *   code[1]: HALT (0xd2800000)
+    *   data[0..3]: const64[0]=1, const32[2]=0, pad=0 (1x 16-byte chunk)
+    */
+   code_out[0] = pvr_volcanic_pack_pds_inst_doutc(false, true, 0U, 2U);
+   code_out[1] = pvr_volcanic_pack_pds_inst_halt(false);
+
+   data_out[0] = 1U;
+   data_out[1] = 0U;
+   data_out[2] = 0U;
+   data_out[3] = 0U;
 }
 
 void pvr_volcanic_emit_compute_pds(

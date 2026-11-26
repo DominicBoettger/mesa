@@ -237,7 +237,12 @@ void pvr_volcanic_pack_cdm_stream_link(pvr_dev_addr_t target_addr,
 
 uint32_t pvr_volcanic_pack_cdm_terminate(void);
 
-/* PDS (Volcanic DOUTU, DOUTD, DOUTW, BRA, HALT & compute primary emitter) */
+void pvr_volcanic_pack_cdm_terminate_kernel(pvr_dev_addr_t pds_data_offset,
+                                            pvr_dev_addr_t pds_code_offset,
+                                            uint32_t pds_data_size_chunks,
+                                            uint32_t dwords_out[static 8]);
+
+/* PDS (Volcanic DOUTU, DOUTD, DOUTW, DOUTC, BRA, HALT & compute emitters) */
 uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
                                           uint32_t usc_temps,
                                           bool mode,
@@ -273,11 +278,19 @@ uint32_t pvr_volcanic_pack_pds_inst_doutu(bool cc,
                                           uint32_t src0_reg64_idx,
                                           uint32_t src1_reg32_idx);
 
+uint32_t pvr_volcanic_pack_pds_inst_doutc(bool cc,
+                                          bool end,
+                                          uint32_t src0_reg64_idx,
+                                          uint32_t src1_reg32_idx);
+
 uint32_t pvr_volcanic_pack_pds_inst_bra(bool neg,
                                         uint32_t pred,
                                         int32_t rel_offset);
 
 uint32_t pvr_volcanic_pack_pds_inst_halt(bool cc);
+
+void pvr_volcanic_emit_compute_fence_pds(uint32_t code_out[static 2],
+                                         uint32_t data_out[static 4]);
 
 void pvr_volcanic_emit_compute_pds(
    const struct pvr_volcanic_compute_pds_info *info,

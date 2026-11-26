@@ -177,9 +177,24 @@ VkResult PVR_PER_ARCH(csb_emit_return)(struct pvr_csb *csb)
 VkResult PVR_PER_ARCH(csb_emit_terminate)(struct pvr_csb *csb)
 {
    if (csb->stream_type == PVR_CMD_STREAM_TYPE_COMPUTE) {
+      const struct pvr_pds_upload *fence =
+         &csb->device->pds_compute_fence_program;
+
+      /* On Volcanic DXT-48-1536, block_type=2 (0x80000000) is STREAM_RETURN
+       * (pops from CDM Stack State CR 0x0598), NOT STREAM_TERMINATE. Primary
+       * CDM streams terminate via an 8-dword COMPUTE_KERNEL_EXT (block_type=3)
+       * + BIT(28) dealloc-fence-and-terminate block.
+       */
+      assert(fence->pvr_bo != NULL);
+
       pvr_csb_set_relocation_mark(csb);
-      pvr_csb_emit (csb, CDMCTRL_STREAM_TERMINATE, term) {
-         term.block_type = VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_TERMINATE;
+      uint32_t *dwords = pvr_arch_csb_alloc_dwords(csb, 8U);
+      if (dwords) {
+         pvr_volcanic_pack_cdm_terminate_kernel(
+            PVR_DEV_ADDR(fence->data_offset),
+            PVR_DEV_ADDR(fence->code_offset),
+            DIV_ROUND_UP(fence->data_size, 4U),
+            dwords);
       }
       pvr_csb_clear_relocation_mark(csb);
       return pvr_csb_get_status(csb);

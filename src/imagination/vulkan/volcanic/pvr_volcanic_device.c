@@ -7,15 +7,19 @@
 #include "pvr_device.h"
 
 #include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <vulkan/vulkan.h>
 
 #include "hwdef/volcanic_hw_utils.h"
 #include "pvr_bo.h"
+#include "pvr_debug.h"
 #include "pvr_entrypoints.h"
 #include "pvr_free_list.h"
 #include "pvr_instance.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/u_atomic.h"
@@ -61,8 +65,50 @@ static VkResult pvr_volcanic_init_null_pages(struct pvr_device *device)
    return VK_SUCCESS;
 }
 
+static VkResult pvr_volcanic_init_compute_fence_pds(struct pvr_device *device)
+{
+   uint32_t fence_code[2];
+   uint32_t fence_data[4];
+   VkResult result;
+
+   pvr_volcanic_emit_compute_fence_pds(fence_code, fence_data);
+
+   result = pvr_gpu_upload_pds(device,
+                               fence_data,
+                               ARRAY_SIZE(fence_data),
+                               16U,
+                               fence_code,
+                               ARRAY_SIZE(fence_code),
+                               16U,
+                               16U,
+                               &device->pds_compute_fence_program);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+      fprintf(stderr,
+              "[pvr-volcanic] compute fence PDS: pds_data_off=0x%" PRIx32
+              "(%udw) pds_code_off=0x%" PRIx32 "(%udw) code=%08x %08x "
+              "data=%08x %08x\n",
+              device->pds_compute_fence_program.data_offset,
+              device->pds_compute_fence_program.data_size,
+              device->pds_compute_fence_program.code_offset,
+              device->pds_compute_fence_program.code_size,
+              fence_code[0],
+              fence_code[1],
+              fence_data[0],
+              fence_data[1]);
+   }
+
+   return VK_SUCCESS;
+}
+
 static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
 {
+   if (device->pds_compute_fence_program.pvr_bo) {
+      pvr_bo_suballoc_free(device->pds_compute_fence_program.pvr_bo);
+      device->pds_compute_fence_program.pvr_bo = NULL;
+   }
    if (device->null_state.null_bo) {
       pvr_bo_free(device, device->null_state.null_bo);
       device->null_state.null_bo = NULL;
@@ -165,6 +211,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    result = pvr_volcanic_init_null_pages(device);
    if (result != VK_SUCCESS)
       goto err_dec_device_count;
+
+   result = pvr_volcanic_init_compute_fence_pds(device);
+   if (result != VK_SUCCESS)
+      goto err_finish_null_pages;
 
    result = pvr_free_list_create(device,
                                  PVR_VOLCANIC_GLOBAL_FREE_LIST_INITIAL_SIZE,

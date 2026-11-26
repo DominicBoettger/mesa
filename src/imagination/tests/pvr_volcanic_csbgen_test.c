@@ -107,6 +107,30 @@ int main(void)
       pvr_csb_unpack(&term_word, CDMCTRL_STREAM_TERMINATE);
    assert(term.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_TERMINATE);
 
+   /* 2a. Volcanic primary CDM dealloc-fence-and-terminate block (block_type=3
+    * + BIT(28)) and DOUTC fence PDS program (0xf4001003, 0xd2800000).
+    */
+   uint32_t fence_code[2] = { 0 };
+   uint32_t fence_data[4] = { 0 };
+   pvr_volcanic_emit_compute_fence_pds(fence_code, fence_data);
+   assert(fence_code[0] == 0xf4001003U);
+   assert(fence_code[1] == 0xd2800000U);
+   assert(fence_data[0] == 1U && fence_data[1] == 0U &&
+          fence_data[2] == 0U && fence_data[3] == 0U);
+
+   uint32_t term_k[8] = { 0 };
+   pvr_volcanic_pack_cdm_terminate_kernel(
+      PVR_DEV_ADDR(UINT64_C(0x1000)),
+      PVR_DEV_ADDR(UINT64_C(0x1010)),
+      1U,
+      term_k);
+   assert(term_k[0] == 0xd8000002U);
+   assert(term_k[1] == 0x00001006U);
+   assert(term_k[2] == 0x00001010U);
+   assert(term_k[3] == 0U && term_k[4] == 0U && term_k[5] == 0U);
+   assert(term_k[6] == 0x02000000U);
+   assert(term_k[7] == 0U);
+
    /* 2b. Volcanic PDS DOUTU & DOUTD exact bit-layout round-trip (volcanic/pds.xml). */
    uint64_t doutu = pvr_volcanic_pack_pds_doutu_src0(
       PVR_DEV_ADDR(UINT64_C(0x12340)), 7U, true, false, true);
