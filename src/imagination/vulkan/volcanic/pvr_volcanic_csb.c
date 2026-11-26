@@ -325,11 +325,7 @@ uint32_t pvr_volcanic_pack_pds_inst_bra(bool neg,
    assert(pred <= 0x7U);
    assert(rel_offset >= -16384 && rel_offset <= 16383);
 
-   /* Volcanic PDS BRA encoding: SRCC at bits[23:20] (0x8 | pred),
-    * SETC=6 (KEEP) at bits[19:16], neg at bit[27], rel_offset at bits[14:0].
-    * BRA !IF1, +2 (neg=1, pred=2, rel_offset=2) -> 0xdca60002.
-    */
-   return 0xd4860000U | ((uint32_t)neg << 27) | ((pred & 0x7U) << 20) |
+   return 0xd4b00000U | ((uint32_t)neg << 27) | ((pred & 0x7U) << 17) |
           ((uint32_t)rel_offset & 0x7fffU);
 }
 
@@ -342,7 +338,7 @@ void pvr_volcanic_emit_compute_fence_pds(uint32_t code_out[static 4],
                                          uint32_t data_out[static 4])
 {
    /* Pure Volcanic CDM dealloc-fence/terminate PDS program:
-    *   code[0]: BRA !IF1, +2 (0xdca60002) - skip coeff-update pass
+    *   code[0]: BRA !IF1, +2 (0xdcb40002) - skip coeff-update pass
     *   code[1]: HALT (0xd2800000)
     *   code[2]: DOUTC end=1, src1=const32[2], src0=const64[0] (0xf4001003)
     *   code[3]: HALT (0xd2800000)
@@ -378,12 +374,29 @@ void pvr_volcanic_emit_compute_pds(
    uint32_t pc = 0U;
 
    if (info->has_workgroup_id) {
-      /* Deliver workgroup_id.xyz in the IF1 == 1 pass (skipped when IF1 == 0
-       * via Volcanic BRA !IF1, +(1 + wg_writes) -> 0xdca60002). Default dest=1
-       * (COMMON_STORE -> cf0..cf2 via 0x90000347, end=1 -> 0xf4001b01). Allow
-       * opt-in A/B override via PVR_VOLCANIC_WGID_DEST=0|1|2|3.
+      /* Default (silicon-proven Retest #34b 4-dw unconditional IF0 PDS):
+       *   code: f0001b01 f0002301 f8001002 d2800000
+       *   data[3]=0x00000d0e (dest=0 UNIFIED_STORE -> vi1..vi3, last=0).
+       * Opt-in diagnostic hook PVR_VOLCANIC_PDS_IF1_BRA=<hex>:
+       *   emits 5-dw <bra> f4001b01 f0002301 f8001002 d2800000 with
+       *   data[3]=0x90000347 (dest=1 COMMON_STORE, last=1, end=1).
+       * Opt-in PVR_VOLCANIC_WGID_DEST=0|1|2|3 overrides dest in either mode.
        */
-      uint32_t wgid_dest = VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE;
+      bool use_if1_bra = false;
+      uint32_t if1_bra_word = 0U;
+      const char *bra_env = getenv("PVR_VOLCANIC_PDS_IF1_BRA");
+      if (bra_env && bra_env[0] != '\0') {
+         char *endp = NULL;
+         unsigned long parsed = strtoul(bra_env, &endp, 16);
+         if (endp && *endp == '\0' && parsed != 0UL && parsed <= 0xffffffffUL) {
+            use_if1_bra = true;
+            if1_bra_word = (uint32_t)parsed;
+         }
+      }
+
+      uint32_t wgid_dest = use_if1_bra
+                              ? VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE
+                              : VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE;
       const char *wgid_dest_env = getenv("PVR_VOLCANIC_WGID_DEST");
       if (wgid_dest_env && wgid_dest_env[0] >= '0' && wgid_dest_env[0] <= '3' &&
           wgid_dest_env[1] == '\0') {
@@ -422,12 +435,14 @@ void pvr_volcanic_emit_compute_pds(
          swizzles[slot] |= src_comp << (lane * 2U);
       }
 
-      /* Skip IF1 == 1 coefficient-update DOUTW(s) when running in IF0. */
-      prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_bra(
-         true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)(1U + wg_writes));
+      if (use_if1_bra)
+         prog_out->code[pc++] = if1_bra_word;
 
       for (uint32_t i = 0U; i < wg_writes; i++) {
-         const bool is_last = (i + 1U == wg_writes);
+         const bool is_last =
+            use_if1_bra ? (i + 1U == wg_writes)
+                        : (!info->has_local_id && i + 1U == wg_writes);
+         const bool end_bit = use_if1_bra && is_last;
          const uint32_t c32_idx = next_c32++;
          prog_out->data[c32_idx] = pvr_volcanic_pack_pds_doutw_src1(
             groups[i],
@@ -435,9 +450,8 @@ void pvr_volcanic_emit_compute_pds(
             swizzles[i],
             wgid_dest,
             is_last);
-         /* Final IF1 DOUTW sets end=1 to terminate the IF1 == 1 pass cleanly. */
          prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
-            false, is_last, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
+            false, end_bit, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
       }
    }
 
