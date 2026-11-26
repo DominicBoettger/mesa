@@ -1151,7 +1151,7 @@ static const struct vbit_pos bit06_fwait_bits[2] = { {1,0}, {1,1} };
 static const struct vbit_pos bit06_sft1_bits[4] = { {2,4}, {2,5}, {2,6}, {2,7} };
 static const struct vbit_pos bit06_maskm_bits[4] = { {0,25}, {2,8}, {2,9}, {2,10} };
 static const struct vbit_pos bit06_sft2_bits[4] = { {2,16}, {2,17}, {2,18}, {2,19} };
-static const struct vbit_pos bit06_tst0_bits[3] = { {0,26}, {0,27}, {2,20} };
+static const struct vbit_pos bit06_tst0_bits[3] = { {2,20}, {0,26}, {0,27} };
 static const struct vbit_pos bit06_srcsel_bits[2] = { {2,21}, {2,22} };
 static const struct vbit_pos bit06_cntop_bits[2] = { {1,14}, {1,15} };
 static const struct vbit_pos bit06_shc_bits[3] = { {2,12}, {2,13}, {2,14} };
@@ -2194,7 +2194,8 @@ static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc)
 
 static struct pco_volcanic_reg vemit_alloc_int(struct vemit_ctx *vc)
 {
-   uint8_t idx = 4U + (vc->next_scratch_int++ & 3U);
+   /* Hardware DXT-48-1536 shaders allocate internal scratch regs i0..i1. */
+   uint8_t idx = vc->next_scratch_int++ & 1U;
    return pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
 }
 
@@ -2262,7 +2263,7 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
    struct pco_volcanic_reg sl = vemit_alloc_slot(vc);
    struct pco_volcanic_ctrl limm = {
       .op = PCO_VOLCANIC_CTRL_LIMM,
-      .bcc = 4,
+      .bcc = 0, /* ALWAYS (unconditional; bcc=4 is predicated) */
       .dst = (uint8_t)sl.index,
       .imm = val,
    };
@@ -2416,7 +2417,7 @@ static bool vemit_stage_src(struct vemit_ctx *vc,
       if (vslot_encode(ranges, num_ranges, sl, &dummy)) {
          struct pco_volcanic_ctrl limm = {
             .op = PCO_VOLCANIC_CTRL_LIMM,
-            .bcc = 4,
+            .bcc = 0, /* ALWAYS (unconditional; bcc=4 is predicated) */
             .dst = (uint8_t)sl.index,
             .imm = pco_volcanic_sc_table[reg->index],
          };
@@ -2920,6 +2921,9 @@ static bool vemit_cps(struct vemit_ctx *vc,
       .use_lut32 = true,
       .cc = cc,
       .sf = PCO_VOLCANIC_SF_NONE,
+      .mask_en = true,
+      .tst_op0 = 2,
+      .src_sel = 3,
       .lut = 0xaaaaccccU,
       .dst0 = dst,
       .dst1 = pco_vreg_none(),
@@ -3384,6 +3388,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .use_lut32 = true,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
+         .mask_en = true,
+         .src_sel = 3,
          .lut = ((uint32_t)lut16 << 16) | lut16,
          .dst0 = dst,
          .dst1 = pco_vreg_none(),
@@ -3453,6 +3459,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .use_lut32 = true,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
+         .mask_en = true,
+         .src_sel = 3,
          .lut = 0xaaaaaaaaU,
          .sh_c = sh_c,
          .dst0 = dst,
@@ -3483,6 +3491,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .use_lut32 = true,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
+         .mask_en = true,
+         .src_sel = 3,
          .lut = 0x88888888U,
          .sh_c = instr->op == PCO_OP_UBFE ? 2 : 5,
          .dst0 = dst,
@@ -3512,6 +3522,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .use_lut32 = true,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
+         .mask_en = true,
+         .src_sel = 3,
          .lut = 0xd8d8d8d8U,
          .dst0 = dst,
          .dst1 = pco_vreg_none(),

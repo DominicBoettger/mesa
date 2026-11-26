@@ -1215,6 +1215,9 @@ static void test_volcanic_isa_roundtrip_vectors(void)
          .use_lut32 = true,
          .cc = PCO_VOLCANIC_CC_EXEC_MASK,
          .sf = PCO_VOLCANIC_SF_NONE,
+         .mask_en = true,
+         .tst_op0 = 2,
+         .src_sel = 3,
          .lut = 0xaaaaccccU,
          .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 3),
          .dst1 = pco_vreg_none(),
@@ -1227,6 +1230,19 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       struct pco_volcanic_bit b_out;
       assert(elen > 0 && pco_volcanic_decode_bit(re, elen, &b_out, &dlen) && dlen == elen);
       assert(b_out.use_lut32 && b_out.lut == 0xaaaaccccU && b_out.dst0.index == 3);
+      assert(b_out.mask_en && b_out.tst_op0 == 2U && b_out.src_sel == 3U);
+      /* Verify bit06_tst0_bits = {{2,20},{0,26},{0,27}}: tst_op0=2 sets W0[26]=1, W2[20]=0. */
+      assert((re[0] & (1U << 26)) != 0U && (re[0] & (1U << 27)) == 0U);
+
+      /* Unconditional CTRL.LIMM (bcc=0, sl12=128) regression (must never emit bcc=4). */
+      struct pco_volcanic_ctrl limm_in = {
+         .op = PCO_VOLCANIC_CTRL_LIMM,
+         .bcc = 0,
+         .dst = 12,
+         .imm = 128U,
+      };
+      assert(pco_volcanic_encode_ctrl(&limm_in, re) == 3U);
+      assert(re[0] == 0x0000019cU && re[1] == 0x00000080U && re[2] == 0x80000003U);
 
       const uint32_t bit38_vec[2] = { 0x00069278U, 0xa5b608a0U };
       assert(pco_volcanic_decode_bit(bit38_vec, 2, &b_out, &dlen) && dlen == 2U && !b_out.use_lut32);
@@ -1509,12 +1525,20 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
          if (fam == PCO_VOLCANIC_FAM_BIT_LUT32) {
             struct pco_volcanic_bit bit_dec;
             assert(pco_volcanic_decode_bit(words + off, num_dw - off, &bit_dec, NULL));
+            assert(bit_dec.mask_en && bit_dec.src_sel == 3U);
+            if (bit_dec.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL)
+               assert(bit_dec.dst0.index <= 1U);
             if (bit_dec.sh_c == 3U) {
                assert(bit_dec.lut == 0xaaaaaaaaU);
                assert(bit_dec.src1.bank == PCO_VOLCANIC_BANK_SC && bit_dec.src1.index == 0U);
                assert(bit_dec.src2.bank == PCO_VOLCANIC_BANK_SC && bit_dec.src2.index == 59U);
                saw_valid_lsr = true;
             }
+          } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
+             struct pco_volcanic_ctrl ctrl_dec;
+             assert(pco_volcanic_decode_ctrl(words + off, num_dw - off, &ctrl_dec, NULL));
+             if (ctrl_dec.op == PCO_VOLCANIC_CTRL_LIMM)
+                assert(ctrl_dec.bcc == 0U);
           } else if (fam == PCO_VOLCANIC_FAM_DMA) {
              struct pco_volcanic_dma dma_dec;
              assert(pco_volcanic_decode_dma(words + off, num_dw - off, &dma_dec, NULL));
@@ -1527,6 +1551,12 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
           } else if (fam == PCO_VOLCANIC_FAM_INT) {
              struct pco_volcanic_int int_dec;
              assert(pco_volcanic_decode_int(words + off, num_dw - off, &int_dec, NULL));
+             if (int_dec.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL)
+                assert(int_dec.dst0.index <= 1U);
+             if (int_dec.src0.bank == PCO_VOLCANIC_BANK_INTERNAL)
+                assert(int_dec.src0.index <= 1U);
+             if (int_dec.src1.bank == PCO_VOLCANIC_BANK_INTERNAL)
+                assert(int_dec.src1.index <= 1U);
              /* Hardware INT dst_fmt bit2 (W2[18]) must be 1 for U32/S32. */
              assert(int_dec.dst_fmt == PCO_VOLCANIC_INT_FMT_U32 ||
                     int_dec.dst_fmt == PCO_VOLCANIC_INT_FMT_S32);
