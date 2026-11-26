@@ -217,7 +217,7 @@ int main(void)
    assert(cpds_prog.data[4] == 0x80000001U); /* local_id -> vi0 (UNIFIED, last=1) */
    assert(cpds_prog.code[0] == 0xdcb40002U); /* BRA !IF1, +2 */
    assert(cpds_prog.code[1] ==
-          (0xf4000001U | (3U << 11) | (0x60U << 3))); /* DOUTW end=1 wg */
+          (0xf0000001U | (3U << 11) | (0x60U << 3))); /* DOUTW end=0 wg */
    assert(cpds_prog.code[2] ==
           (0xf0000001U | (4U << 11) | (0x60U << 3))); /* DOUTW end=0 local */
    assert(cpds_prog.code[3] ==

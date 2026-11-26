@@ -370,8 +370,13 @@ void pvr_volcanic_emit_compute_pds(
             swizzles[i],
             VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
             is_last);
+         /* BIT(26) (end) in Volcanic PDS DOUT* halts the PDS program; only
+          * DOUTW_SRC1[31] (is_last) marks the final Common Store write. Keep
+          * end=false here so Task 0 (IF1=1, IF0=1) continues to local_id DOUTW
+          * and DOUTU instead of halting early.
+          */
          prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
-            false, is_last, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
+            false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
       }
    }
 

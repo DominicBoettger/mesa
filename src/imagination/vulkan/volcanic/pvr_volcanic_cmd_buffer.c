@@ -629,7 +629,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    const struct pvr_volcanic_pipeline *pipeline)
 {
    struct pvr_device *device = cmd_buffer->device;
-   uint32_t code_buf[PVR_MAX_DESCRIPTOR_SETS] = { 0 };
+   uint32_t code_buf[PVR_MAX_DESCRIPTOR_SETS + 1U] = { 0 };
    uint32_t data_buf[PVR_MAX_DESCRIPTOR_SETS * 3U] = { 0 };
    struct pvr_pds_upload pds_upload = { 0 };
    VkResult result;
@@ -685,8 +685,10 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       kick++;
    }
 
+   code_buf[total_sets] = pvr_volcanic_pack_pds_inst_halt(false);
+
    const uint32_t data_size_dw = ALIGN_POT(total_sets * 3U, 4U);
-   const uint32_t code_size_dw = total_sets;
+   const uint32_t code_size_dw = total_sets + 1U;
 
    result = pvr_gpu_upload_pds(device,
                                data_buf,
