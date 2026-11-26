@@ -2446,8 +2446,8 @@ static bool vemit_stage_src(struct vemit_ctx *vc,
          .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
          .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
          .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
-         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
          .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
       };
       if (!vemit_int(vc, mv))
@@ -2459,8 +2459,8 @@ static bool vemit_stage_src(struct vemit_ctx *vc,
    return false;
 }
 
-/* Emit Volcanic ISA_INT 32-bit IADD (alu_op=1: dst = src0 + src2, src1=sc0).
- * Respects int_src2_ranges by choosing or staging the second addend into src2.
+/* Emit Volcanic ISA_INT 32-bit IADD (alu_op=0: dst = src0 + src1, src2=sc0).
+ * Both src0 and src1 use int_src01_ranges (accepts SH, TEMP 0..255, SR, VI, SLOT, SC, INT).
  */
 static bool vemit_int_add(struct vemit_ctx *vc,
                           enum pco_volcanic_cc cc,
@@ -2473,18 +2473,8 @@ static bool vemit_int_add(struct vemit_ctx *vc,
                           bool b_neg,
                           bool b_abs)
 {
-   uint32_t dummy;
-   if (!vslot_encode(int_src2_ranges, ARRAY_SIZE(int_src2_ranges), b, &dummy)) {
-      if (vslot_encode(int_src2_ranges, ARRAY_SIZE(int_src2_ranges), a, &dummy)) {
-         struct pco_volcanic_reg tr = a; a = b; b = tr;
-         bool tn = a_neg; a_neg = b_neg; b_neg = tn;
-         bool ta = a_abs; a_abs = b_abs; b_abs = ta;
-      } else {
-         if (!vemit_stage_src(vc, cc, int_src2_ranges, ARRAY_SIZE(int_src2_ranges), &b))
-            return false;
-      }
-   }
-   if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &a))
+   if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &a) ||
+       !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &b))
       return false;
 
    struct pco_volcanic_int add = {
@@ -2499,19 +2489,84 @@ static bool vemit_int_add(struct vemit_ctx *vc,
       .dst0 = dst,
       .dst1 = pco_vreg_none(),
       .src0 = a,
-      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      .src1 = b,
+      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      .src0_fmt = fmt,
+      .src1_fmt = fmt,
+      .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      .src0_neg = a_neg,
+      .src0_abs = a_abs,
+      .src1_neg = b_neg,
+      .src1_abs = b_abs,
+   };
+   return vemit_int(vc, add);
+}
+
+/* Emit Volcanic ISA_INT 32-bit IMUL (alu_op=1: dst = src0 * src2) or
+ * IMAD (alu_op=2: dst = src0 * src2 + src1).
+ * Respects int_src2_ranges by swapping commutative multiplicands or staging into src2.
+ */
+static bool vemit_int_mul_or_mad(struct vemit_ctx *vc,
+                                 enum pco_volcanic_cc cc,
+                                 enum pco_volcanic_int_fmt fmt,
+                                 struct pco_volcanic_reg dst,
+                                 struct pco_volcanic_reg a,
+                                 bool a_neg,
+                                 bool a_abs,
+                                 struct pco_volcanic_reg b,
+                                 bool b_neg,
+                                 bool b_abs,
+                                 bool is_mad,
+                                 struct pco_volcanic_reg c,
+                                 bool c_neg,
+                                 bool c_abs)
+{
+   uint32_t dummy;
+   if (!vslot_encode(int_src2_ranges, ARRAY_SIZE(int_src2_ranges), b, &dummy)) {
+      if (vslot_encode(int_src2_ranges, ARRAY_SIZE(int_src2_ranges), a, &dummy)) {
+         struct pco_volcanic_reg tr = a; a = b; b = tr;
+         bool tn = a_neg; a_neg = b_neg; b_neg = tn;
+         bool ta = a_abs; a_abs = b_abs; b_abs = ta;
+      } else {
+         if (!vemit_stage_src(vc, cc, int_src2_ranges, ARRAY_SIZE(int_src2_ranges), &b))
+            return false;
+      }
+   }
+   if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &a))
+      return false;
+   if (is_mad &&
+       !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &c))
+      return false;
+
+   struct pco_volcanic_int inst = {
+      .op = PCO_VOLCANIC_INT_TEST_NONE,
+      .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+      .cc = cc,
+      .sf = PCO_VOLCANIC_SF_NONE,
+      .res_fmt = is_mad ? PCO_VOLCANIC_INT_ALU_MAD : PCO_VOLCANIC_INT_ALU_MUL,
+      .dst_fmt = fmt,
+      .dest_mask = true,
+      .pred_out_en = false,
+      .dst0 = dst,
+      .dst1 = pco_vreg_none(),
+      .src0 = a,
+      .src1 = is_mad ? c : pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
       .src2 = b,
       .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
       .src0_fmt = fmt,
-      .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      .src1_fmt = is_mad ? fmt : PCO_VOLCANIC_INT_FMT_U8,
       .src2_fmt = fmt,
       .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
       .src0_neg = a_neg,
       .src0_abs = a_abs,
+      .src1_neg = is_mad ? c_neg : false,
+      .src1_abs = is_mad ? c_abs : false,
       .src2_neg = b_neg,
       .src2_abs = b_abs,
    };
-   return vemit_int(vc, add);
+   return vemit_int(vc, inst);
 }
 
 static bool vemit_reg_copy(struct vemit_ctx *vc,
@@ -2609,8 +2664,8 @@ static bool vemit_reg_copy(struct vemit_ctx *vc,
       .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
       .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
       .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
-      .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+      .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+      .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
       .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
    };
    return vemit_int(vc, mv);
@@ -3124,39 +3179,13 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       if (instr->op == PCO_OP_IMADD32 && !vmap_ref(vc, instr->src[2], &s2))
          return false;
 
-      if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s0) ||
-          !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s1) ||
-          !vemit_stage_src(vc, cc, int_src2_ranges, ARRAY_SIZE(int_src2_ranges), &s2))
-         return false;
-
-      struct pco_volcanic_int inst = {
-         .op = PCO_VOLCANIC_INT_TEST_NONE,
-         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-         .cc = cc,
-         .sf = PCO_VOLCANIC_SF_NONE,
-         .res_fmt = instr->op == PCO_OP_IMUL32 ? PCO_VOLCANIC_INT_ALU_MUL
-                                               : PCO_VOLCANIC_INT_ALU_MAD,
-         .dst_fmt = fmt,
-         .dest_mask = true,
-         .pred_out_en = false,
-         .dst0 = dst,
-         .dst1 = pco_vreg_none(),
-         .src0 = s0,
-         .src1 = s1,
-         .src2 = s2,
-         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-         .src0_fmt = fmt,
-         .src1_fmt = fmt,
-         .src2_fmt = instr->op == PCO_OP_IMADD32 ? fmt : PCO_VOLCANIC_INT_FMT_U8,
-         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
-         .src0_neg = instr->src[0].neg,
-         .src0_abs = instr->src[0].abs,
-         .src1_neg = instr->src[1].neg,
-         .src1_abs = instr->src[1].abs,
-         .src2_neg = instr->op == PCO_OP_IMADD32 ? instr->src[2].neg : false,
-         .src2_abs = instr->op == PCO_OP_IMADD32 ? instr->src[2].abs : false,
-      };
-      if (!vemit_int(vc, inst))
+      if (!vemit_int_mul_or_mad(vc, cc, fmt, dst,
+                                s0, instr->src[0].neg, instr->src[0].abs,
+                                s1, instr->src[1].neg, instr->src[1].abs,
+                                instr->op == PCO_OP_IMADD32,
+                                s2,
+                                instr->op == PCO_OP_IMADD32 ? instr->src[2].neg : false,
+                                instr->op == PCO_OP_IMADD32 ? instr->src[2].abs : false))
          return false;
       break;
    }
@@ -3391,29 +3420,11 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
             struct pco_volcanic_reg mul_c;
             if (!vemit_const_u32(vc, 1U << shift_imm, &mul_c))
                return false;
-            if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s0))
-               return false;
-            struct pco_volcanic_int mul = {
-               .op = PCO_VOLCANIC_INT_TEST_NONE,
-               .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-               .cc = cc,
-               .sf = PCO_VOLCANIC_SF_NONE,
-               .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
-               .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-               .dest_mask = true,
-               .pred_out_en = false,
-               .dst0 = dst,
-               .dst1 = pco_vreg_none(),
-               .src0 = s0,
-               .src1 = mul_c,
-               .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-               .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-               .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-               .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-               .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
-               .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
-            };
-            if (!vemit_int(vc, mul))
+            if (!vemit_int_mul_or_mad(vc, cc, PCO_VOLCANIC_INT_FMT_U32, dst,
+                                      s0, false, false,
+                                      mul_c, false, false,
+                                      false, pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                      false, false))
                return false;
             break;
          }

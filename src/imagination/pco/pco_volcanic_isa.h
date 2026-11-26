@@ -313,11 +313,13 @@ enum pco_volcanic_int_fmt {
    PCO_VOLCANIC_INT_FMT_S64 = 7,
 };
 
-/** Primary INT ALU operation ({W0[13], W1[3], W3[21]}). */
+/** Primary INT ALU operation ({W0[13], W1[3], W3[21]}).
+ *  Hardware MAD datapath computes src0 * src2 + src1.
+ */
 enum pco_volcanic_int_res_fmt {
-   PCO_VOLCANIC_INT_ALU_MUL = 0,      /* src0 * src1 */
-   PCO_VOLCANIC_INT_ALU_ADD = 1,      /* src0 + src2 */
-   PCO_VOLCANIC_INT_ALU_MAD = 2,      /* src0 * src1 + src2 */
+   PCO_VOLCANIC_INT_ALU_ADD = 0,      /* src0 + src1 */
+   PCO_VOLCANIC_INT_ALU_MUL = 1,      /* src0 * src2 */
+   PCO_VOLCANIC_INT_ALU_MAD = 2,      /* src0 * src2 + src1 */
    PCO_VOLCANIC_INT_ALU_MOV_TEST = 3, /* src0 / ICMP */
    PCO_VOLCANIC_INT_RES_8 = 0,
    PCO_VOLCANIC_INT_RES_16 = 1,
@@ -335,7 +337,7 @@ struct pco_volcanic_int {
    uint8_t fence_wait;
    uint8_t fence_set;
    uint8_t movc;
-   enum pco_volcanic_int_res_fmt res_fmt; /* primary ALU op: 0=MUL,1=ADD,2=MAD,3=MOV/TEST */
+   enum pco_volcanic_int_res_fmt res_fmt; /* primary ALU op: 0=ADD,1=MUL,2=MAD,3=MOV/TEST */
    enum pco_volcanic_int_fmt dst_fmt;     /* {W0[11], W1[12], W2[18]}: U8..S64 */
    bool dest_mask;                        /* W1[20]: 1 for ALU dst0 write, 0 for pure ICMP */
    bool pred_out_en;                      /* W1[18]: 1 for ICMP writing p0 */
