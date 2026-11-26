@@ -2221,8 +2221,22 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
 
 static bool vemit_cond(struct vemit_ctx *vc, struct pco_volcanic_cond c)
 {
-   if (c.fence_wait == 0)
-      c.fence_wait = vemit_consume_wait(vc);
+   /* CNDST/CNDSM/CNDLT/CNDLTB ping-pong sf (4=W0, 5=W1) against any incoming
+    * fw so wait != set (e.g. fw=1 -> sf=5 W1 -> 0x8001535e), and arm active_wf
+    * so the following CTRL.BR waits on CNDST's fence (e.g. fw=2).
+    * CNDEND/CNDEF sit at block joins (active_wf already drained) and keep
+    * hardware default sf=4, fw=0 without arming active_wf.
+    */
+   if (c.op != PCO_VOLCANIC_COND_CNDEND && c.op != PCO_VOLCANIC_COND_CNDEF) {
+      uint8_t fw = 0U, prod_wf = 0U;
+      vemit_wf_step(vc, true, &fw, &prod_wf);
+      if (c.fence_wait == 0)
+         c.fence_wait = fw;
+      c.sf = vemit_wf_to_dma_sf(prod_wf);
+   } else {
+      if (c.fence_wait == 0)
+         c.fence_wait = vemit_consume_wait(vc);
+   }
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_cond(&c, w);
    return vemit_append_words(vc, w, len);

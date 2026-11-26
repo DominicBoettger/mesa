@@ -1852,8 +1852,12 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             assert(ssbo_words[off] != 0x8000101eU);
             struct pco_volcanic_cond cd;
             assert(pco_volcanic_decode_cond(ssbo_words + off, ssbo_dw - off, &cd, NULL));
-            if (cd.op == PCO_VOLCANIC_COND_CNDST)
+            if (cd.op == PCO_VOLCANIC_COND_CNDST) {
                assert(cd.fence_wait == 1U || cd.fence_wait == 2U);
+               assert(cd.sf == 4U || cd.sf == 5U);
+               assert(!((cd.fence_wait == 1U && cd.sf == 4U) ||
+                        (cd.fence_wait == 2U && cd.sf == 5U)));
+            }
             prev_was_dma_ld = false;
          } else if (fam == PCO_VOLCANIC_FAM_MOV) {
             struct pco_volcanic_mov mv;
@@ -2206,6 +2210,37 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                 u64_dec.src2.bank == u64_vecs[i].s2.bank &&
                 u64_dec.src2.index == u64_vecs[i].s2.index &&
                 u64_dec.dst1.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST);
+      }
+
+      /* Exact hardware CNDST (fw=1, sf=5 W1 -> 0x8001535e) & CTRL.BR (fw=2 ->
+       * 0003b81c / 0003f81c 80000000) ping-pong vectors (zero wait==set).
+       */
+      {
+         struct pco_volcanic_cond cnd = {
+            .op = PCO_VOLCANIC_COND_CNDST,
+            .cc = PCO_VOLCANIC_CC_ALWAYS,
+            .cc2 = 3U,
+            .sf = 5U,
+            .fence_wait = 1U,
+            .p0 = 1U,
+            .neg0 = true,
+         };
+         uint32_t cw[4] = { 0 };
+         assert(pco_volcanic_encode_cond(&cnd, cw) == 1U && cw[0] == 0x8001535eU);
+         struct pco_volcanic_ctrl br_iadd = {
+            .op = PCO_VOLCANIC_CTRL_BR,
+            .bcc = 2U,
+            .fence_wait = 2U,
+            .imm = 29U,
+            .min_words = 2U,
+         };
+         struct pco_volcanic_ctrl br_fma = br_iadd;
+         br_fma.imm = 31U;
+         uint32_t bw[4] = { 0 };
+         assert(pco_volcanic_encode_ctrl(&br_iadd, bw) == 2U &&
+                bw[0] == 0x0003b81cU && bw[1] == 0x80000000U);
+         assert(pco_volcanic_encode_ctrl(&br_fma, bw) == 2U &&
+                bw[0] == 0x0003f81cU && bw[1] == 0x80000000U);
       }
    }
 
