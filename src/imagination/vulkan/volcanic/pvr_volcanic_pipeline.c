@@ -404,6 +404,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
             (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI0 ||
              bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI1 ||
              bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI2 ||
+             bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI3 ||
              bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CF0 ||
              bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CF1 ||
              bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_SH0 ||
@@ -417,7 +418,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
              * dump_* probes (100% bit-identical r1=sr14*4, DMA.ST, CTRL.END):
              *   1. INT.MUL  r1 = sr14 * sc61(4)
              *   2. r2 = sr14 + 1 (min_dma_st)
-             *        OR vi0/vi1/vi2 + sc0 (dump_vi0/vi1/vi2)
+             *        OR vi0/vi1/vi2/vi3 + sc0 (dump_vi0/vi1/vi2/vi3)
              *        OR MOV cf0/cf1/sh0/cs0 (sf=4 W0) + CTRL.NOP fw=1 (dump_cf0/cf1/sh0/cs0)
              *   3. DMA.ST   *(uint32_t *)(sh0:sh1 + r1) = r2 (4B, SF=4, fset=0, bypass+coh)
              *   4. CTRL.END fence_wait=1 (0x8000071c)
@@ -448,14 +449,16 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
             if (use_min_dma_st ||
                 bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI0 ||
                 bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI1 ||
-                bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI2) {
+                bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI2 ||
+                bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI3) {
                struct pco_volcanic_reg s0 =
                   pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM);
                uint16_t sc_idx = 33U; /* 1 for min_dma_st */
                if (!use_min_dma_st) {
                   uint16_t vi_idx =
                      (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI0) ? 0U :
-                     (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI1) ? 1U : 2U;
+                     (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI1) ? 1U :
+                     (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI2) ? 2U : 3U;
                   s0 = pco_vreg(PCO_VOLCANIC_BANK_VI, vi_idx);
                   sc_idx = 0U; /* + 0 */
                }

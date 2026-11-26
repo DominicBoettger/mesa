@@ -157,6 +157,7 @@ enum pvr_volcanic_cdm_bisect_mode {
    PVR_VOLCANIC_CDM_BISECT_DUMP_VI0,
    PVR_VOLCANIC_CDM_BISECT_DUMP_VI1,
    PVR_VOLCANIC_CDM_BISECT_DUMP_VI2,
+   PVR_VOLCANIC_CDM_BISECT_DUMP_VI3,
    PVR_VOLCANIC_CDM_BISECT_DUMP_CF0,
    PVR_VOLCANIC_CDM_BISECT_DUMP_CF1,
    PVR_VOLCANIC_CDM_BISECT_DUMP_SH0,
@@ -192,6 +193,8 @@ pvr_volcanic_get_cdm_bisect_mode(void)
       return PVR_VOLCANIC_CDM_BISECT_DUMP_VI1;
    if (strcmp(env, "dump_vi2") == 0)
       return PVR_VOLCANIC_CDM_BISECT_DUMP_VI2;
+   if (strcmp(env, "dump_vi3") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_DUMP_VI3;
    if (strcmp(env, "dump_cf0") == 0)
       return PVR_VOLCANIC_CDM_BISECT_DUMP_CF0;
    if (strcmp(env, "dump_cf1") == 0)
@@ -231,6 +234,8 @@ pvr_volcanic_cdm_bisect_mode_name(enum pvr_volcanic_cdm_bisect_mode mode)
       return "dump_vi1";
    case PVR_VOLCANIC_CDM_BISECT_DUMP_VI2:
       return "dump_vi2";
+   case PVR_VOLCANIC_CDM_BISECT_DUMP_VI3:
+      return "dump_vi3";
    case PVR_VOLCANIC_CDM_BISECT_DUMP_CF0:
       return "dump_cf0";
    case PVR_VOLCANIC_CDM_BISECT_DUMP_CF1:
