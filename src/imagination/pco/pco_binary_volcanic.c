@@ -952,6 +952,7 @@ static const struct vbit_pos int_op_bits[4] = { {0,8}, {0,25}, {1,26}, {1,30} };
 static const struct vbit_pos int_movc_bits[3] = { {3,3}, {3,17}, {3,18} };
 static const struct vbit_pos int_alumode_bits[2] = { {0,12}, {0,21} };
 static const struct vbit_pos int_resfmt_bits[3] = { {0,13}, {1,3}, {3,21} };
+static const struct vbit_pos int_opfmt_bits[3] = { {0,11}, {1,12}, {2,18} };
 static const struct vbit_pos int_submode_bits[2] = { {3,11}, {3,16} };
 static const struct vbit_pos int_s0fmt_bits[3] = { {0,10}, {2,8}, {2,9} };
 static const struct vbit_pos int_s1fmt_bits[3] = { {0,14}, {0,23}, {2,13} };
@@ -993,6 +994,8 @@ unsigned pco_volcanic_encode_int(const struct pco_volcanic_int *in,
    vbits_put(w, int_movc_bits, 3, int_movc_enc[in->movc]);
    vbits_put(w, int_alumode_bits, 2, cc_encode_swapped((enum pco_volcanic_cc)in->alu_mode));
    vbits_put(w, int_resfmt_bits, 3, in->res_fmt);
+   /* Hardware INT operation format (U32=4 sets W2[18]=1, matching def[2]=0x040c0a98). */
+   vbits_put(w, int_opfmt_bits, 3, in->src0_fmt & 7U);
    vbit_set(w, 3, 13, in->sat ? 1U : 0U);
    vbit_set(w, 2, 15, in->carry_sel ? 1U : 0U);
    vbits_put(w, int_submode_bits, 2, in->sub_mode & 3U);
@@ -3065,7 +3068,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .src0_fmt = fmt,
          .src1_fmt = fmt,
          .src2_fmt = fmt,
-         .src3_fmt = fmt,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
          .src0_neg = instr->src[0].neg,
          .src0_abs = instr->src[0].abs,
          .src1_neg = instr->src[1].neg,
@@ -3115,7 +3118,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
                .src0_fmt = is_signed ? PCO_VOLCANIC_INT_FMT_S64 : PCO_VOLCANIC_INT_FMT_U64,
                .src1_fmt = is_signed ? PCO_VOLCANIC_INT_FMT_S32 : PCO_VOLCANIC_INT_FMT_U32,
                .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
-               .src3_fmt = is_signed ? PCO_VOLCANIC_INT_FMT_S32 : PCO_VOLCANIC_INT_FMT_U32,
+               .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
             };
             if (vemit_int(vc, add64))
                break;
@@ -3512,8 +3515,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       struct pco_volcanic_dma ld = {
          .op = PCO_VOLCANIC_DMA_LD,
          .cc = cc,
-         .sf = 0,
-         .fence_set = (uint8_t)(drc + 1U),
+         /* Volcanic SF=4/5 sets Wait-Fence 0/1; fence_set is desched-wait (0). */
+         .sf = (uint8_t)(4U + (drc & 1U)),
+         .fence_set = 0U,
          .cache_bypass = true,
          .cache_coherent = true,
          .data = pco_vreg_none(),
@@ -3552,8 +3556,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       struct pco_volcanic_dma st = {
          .op = PCO_VOLCANIC_DMA_ST,
          .cc = cc,
-         .sf = 0,
-         .fence_set = (uint8_t)(drc + 1U),
+         /* Volcanic SF=4/5 sets Wait-Fence 0/1; fence_set is desched-wait (0). */
+         .sf = (uint8_t)(4U + (drc & 1U)),
+         .fence_set = 0U,
          .cache_bypass = true,
          .cache_coherent = true,
          .data = data,
@@ -3587,8 +3592,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .op = PCO_VOLCANIC_DMA_ATOM32,
          .atomop = aop,
          .cc = cc,
-         .sf = 0,
-         .fence_set = (uint8_t)(drc + 1U),
+         /* Volcanic SF=4/5 sets Wait-Fence 0/1; fence_set is desched-wait (0). */
+         .sf = (uint8_t)(4U + (drc & 1U)),
+         .fence_set = 0U,
          .cache_coherent = true,
          .data = data,
          .index = pco_vreg_none(),
@@ -3613,8 +3619,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       struct pco_volcanic_dma idf = {
          .op = PCO_VOLCANIC_DMA_IDF,
          .cc = cc,
-         .sf = 0,
-         .fence_set = (uint8_t)(drc + 1U),
+         /* Volcanic SF=4/5 sets Wait-Fence 0/1; fence_set is desched-wait (0). */
+         .sf = (uint8_t)(4U + (drc & 1U)),
+         .fence_set = 0U,
          .data = pco_vreg_none(),
          .index = pco_vreg_none(),
          .addr_base = addr,
@@ -3657,30 +3664,40 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          instr->op == PCO_OP_CNDSM ? PCO_VOLCANIC_COND_CNDSM :
          instr->op == PCO_OP_CNDLT ? PCO_VOLCANIC_COND_CNDLT :
                                      PCO_VOLCANIC_COND_CNDEND;
-      uint16_t adj =
+      uint16_t emc_adj =
          (instr->op != PCO_OP_CNDSM && pco_ref_is_imm(instr->src[1]))
             ? (uint16_t)pco_ref_get_imm(instr->src[1])
             : 0U;
+      if (emc_adj > 6U)
+         return false;
       bool neg0 = false;
       uint8_t cc2 = 0;
       if (pco_instr_has_cnd(instr)) {
          switch (pco_instr_get_cnd(instr)) {
          case PCO_CND_ALWAYS:   cc2 = 0; break;
-         case PCO_CND_P0_TRUE:  cc2 = 1; break;
-         case PCO_CND_P0_FALSE: cc2 = 1; neg0 = true; break;
+         case PCO_CND_P0_TRUE:  cc2 = 3; break;
+         case PCO_CND_P0_FALSE: cc2 = 3; neg0 = true; break;
          case PCO_CND_NEVER:    cc2 = 2; break;
          default:               return false;
          }
+      }
+      /* Never leak a prior block's pending fence_wait onto a CNDEND/CNDEF join. */
+      if ((cop == PCO_VOLCANIC_COND_CNDEND || cop == PCO_VOLCANIC_COND_CNDEF) &&
+          vc->pending_wait_mask != 0U) {
+         if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+                .op = PCO_VOLCANIC_CTRL_NOP,
+             }))
+            return false;
       }
       struct pco_volcanic_cond c = {
          .op = cop,
          .cc = cc,
          .cc2 = cc2,
          .sf = 4, /* hardware default */
-         .p0 = 0,
+         .p0 = (uint8_t)emc_adj,
          .p1 = 0,
          .neg0 = neg0,
-         .adj = adj,
+         .adj = 0,
       };
       if (!vemit_cond(vc, c))
          return false;
@@ -3694,16 +3711,16 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       if (pco_instr_has_branch_cnd(instr)) {
          switch (pco_instr_get_branch_cnd(instr)) {
          case PCO_BRANCH_CND_ALLINST:
-            bcc = 1;
+            bcc = 2;
             break;
          case PCO_BRANCH_CND_ANYINST:
-            bcc = 2;
+            bcc = 1;
             break;
          case PCO_BRANCH_CND_EXEC_COND:
             if (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK)
                bcc = 0;
             else if (cc == PCO_VOLCANIC_CC_P0)
-               bcc = 2;
+               bcc = 1;
             else
                return false; /* !p0 branch BCC encoding is [OPEN] */
             break;
@@ -3796,8 +3813,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       unsigned cnt = pco_ref_get_imm(instr->src[persp ? 3 : 2]);
       struct pco_volcanic_itr it = {
          .cc = cc,
-         .sf = PCO_VOLCANIC_SF_NONE,
-         .fence_set = (uint8_t)(drc + 1U),
+         .sf = (drc & 1U) ? PCO_VOLCANIC_SF_1 : PCO_VOLCANIC_SF_0,
+         .fence_set = 0U,
          .persp_mode = persp ? 1 : 0,
          .sat = pco_instr_get_sat(instr),
          .itr_mode = (uint8_t)pco_instr_get_itr_mode(instr),
@@ -3999,6 +4016,19 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
          }
          if (!ok)
             break;
+
+         /* Flush any trailing WDF wait mask inside its originating block via
+          * CTRL.NOP (e.g. 0x8000069c for w=1) so fence_wait never leaks across
+          * a branch join onto a subsequent block's CNDEND/CNDEF.
+          */
+         if (vc.pending_wait_mask != 0U) {
+            if (!vemit_ctrl(&vc, (struct pco_volcanic_ctrl){
+                   .op = PCO_VOLCANIC_CTRL_NOP,
+                })) {
+               ok = false;
+               break;
+            }
+         }
       }
       if (!ok)
          break;

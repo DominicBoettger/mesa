@@ -152,6 +152,8 @@ enum pvr_volcanic_cdm_bisect_mode {
    PVR_VOLCANIC_CDM_BISECT_SHLOAD_ONLY,
    PVR_VOLCANIC_CDM_BISECT_NOP_PDS,
    PVR_VOLCANIC_CDM_BISECT_NOP_USC,
+   PVR_VOLCANIC_CDM_BISECT_NOP_USC_T6,
+   PVR_VOLCANIC_CDM_BISECT_MIN_DMA_ST,
    PVR_VOLCANIC_CDM_BISECT_FULL_8000,
 };
 
@@ -173,6 +175,10 @@ pvr_volcanic_get_cdm_bisect_mode(void)
       return PVR_VOLCANIC_CDM_BISECT_NOP_PDS;
    if (strcmp(env, "nop_usc") == 0)
       return PVR_VOLCANIC_CDM_BISECT_NOP_USC;
+   if (strcmp(env, "nop_usc_t6") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_NOP_USC_T6;
+   if (strcmp(env, "min_dma_st") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_MIN_DMA_ST;
    if (strcmp(env, "full_8000") == 0)
       return PVR_VOLCANIC_CDM_BISECT_FULL_8000;
    return PVR_VOLCANIC_CDM_BISECT_FULL;
@@ -194,6 +200,10 @@ pvr_volcanic_cdm_bisect_mode_name(enum pvr_volcanic_cdm_bisect_mode mode)
       return "nop_pds";
    case PVR_VOLCANIC_CDM_BISECT_NOP_USC:
       return "nop_usc";
+   case PVR_VOLCANIC_CDM_BISECT_NOP_USC_T6:
+      return "nop_usc_t6";
+   case PVR_VOLCANIC_CDM_BISECT_MIN_DMA_ST:
+      return "min_dma_st";
    case PVR_VOLCANIC_CDM_BISECT_FULL_8000:
       return "full_8000";
    case PVR_VOLCANIC_CDM_BISECT_FULL:

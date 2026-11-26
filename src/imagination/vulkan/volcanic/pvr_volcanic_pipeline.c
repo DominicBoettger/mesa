@@ -16,6 +16,7 @@
 #include "hwdef/volcanic_hw_utils.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
+#include "pco/pco_volcanic_isa.h"
 #include "pvr_bo.h"
 #include "pvr_csb.h"
 #include "pvr_debug.h"
@@ -395,17 +396,100 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
             pvr_volcanic_get_cdm_bisect_mode();
          const bool use_nop_usc =
             (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS);
+             bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS ||
+             bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC_T6);
+         const bool use_min_dma_st =
+            (bisect == PVR_VOLCANIC_CDM_BISECT_MIN_DMA_ST);
          static const uint32_t volcanic_ctrl_end_usc[1] = { 0x8000031cU };
-         const pco_data *cs_data = pco_shader_data(shader);
-         const unsigned bin_size = use_nop_usc
-                                      ? sizeof(volcanic_ctrl_end_usc)
-                                      : pco_shader_binary_size(shader);
-         const void *bin_data = use_nop_usc
-                                   ? (const void *)volcanic_ctrl_end_usc
-                                   : pco_shader_binary_data(shader);
+         uint32_t min_dma_st_usc[16];
+         unsigned min_dma_st_bytes = 0U;
+         if (use_min_dma_st) {
+            /* Minimal 4-instruction (11-dword = 44 B) clean-room SSBO store shader
+             * (zero COND/BR/BIT_LUT32/LIMM/cs0; writes 1..128 to ssbo[0..127]):
+             *   1. INT.IMUL r1 = sr14 * sc61(4)   (U32, opfmt=4)
+             *   2. INT.IADD r2 = sr14 + sc33(1)   (U32, opfmt=4)
+             *   3. DMA.ST   *(uint32_t *)(sh0:sh1 + r1) = r2 (4B, SF=4, fset=0, bypass+coh)
+             *   4. CTRL.END fence_wait=1 (0x8000071c)
+             */
+            unsigned off = 0U;
+            struct pco_volcanic_int imul = {
+               .op = PCO_VOLCANIC_INT_IMUL,
+               .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+               .cc = PCO_VOLCANIC_CC_ALWAYS,
+               .sf = PCO_VOLCANIC_SF_NONE,
+               .res_fmt = PCO_VOLCANIC_INT_RES_32,
+               .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
+               .dst1 = pco_vreg_none(),
+               .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
+               .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 61), /* 4 */
+               .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+               .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+               .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+            };
+            off += pco_volcanic_encode_int(&imul, min_dma_st_usc + off);
 
-         pipeline->compute.usc_temps = use_nop_usc ? 0U : cs_data->common.temps;
+            struct pco_volcanic_int iadd = {
+               .op = PCO_VOLCANIC_INT_IADD,
+               .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+               .cc = PCO_VOLCANIC_CC_ALWAYS,
+               .sf = PCO_VOLCANIC_SF_NONE,
+               .res_fmt = PCO_VOLCANIC_INT_RES_32,
+               .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
+               .dst1 = pco_vreg_none(),
+               .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
+               .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 33), /* 1 */
+               .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+               .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+               .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+            };
+            off += pco_volcanic_encode_int(&iadd, min_dma_st_usc + off);
+
+            struct pco_volcanic_dma st = {
+               .op = PCO_VOLCANIC_DMA_ST,
+               .cc = PCO_VOLCANIC_CC_ALWAYS,
+               .sf = 4U, /* SF_SET(0): Wait-Fence 0 */
+               .fence_set = 0U,
+               .fence_wait = 0U,
+               .cache_bypass = true,
+               .cache_coherent = true,
+               .data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
+               .index = pco_vreg_none(),
+               .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0),
+               .addr_off = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
+               .dst = pco_vreg_none(),
+               .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+               .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4),
+               .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+               .aux_state = pco_vreg_none(),
+            };
+            off += pco_volcanic_encode_dma(&st, min_dma_st_usc + off);
+
+            struct pco_volcanic_ctrl end = {
+               .op = PCO_VOLCANIC_CTRL_END,
+               .fence_wait = 1U, /* wait on Wait-Fence 0 */
+            };
+            off += pco_volcanic_encode_ctrl(&end, min_dma_st_usc + off);
+            min_dma_st_bytes = off * sizeof(uint32_t);
+         }
+         const pco_data *cs_data = pco_shader_data(shader);
+         const unsigned bin_size = use_nop_usc     ? sizeof(volcanic_ctrl_end_usc) :
+                                   use_min_dma_st  ? min_dma_st_bytes :
+                                                     pco_shader_binary_size(shader);
+         const void *bin_data = use_nop_usc     ? (const void *)volcanic_ctrl_end_usc :
+                                use_min_dma_st  ? (const void *)min_dma_st_usc :
+                                                  pco_shader_binary_data(shader);
+
+         pipeline->compute.usc_temps =
+            (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC ||
+             bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
+               ? 0U
+               : use_min_dma_st ? 3U : cs_data->common.temps;
          pipeline->compute.usc_vtxins =
             (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
                ? 0U
@@ -416,7 +500,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                : cs_data->common.coeffs;
          pipeline->compute.usc_shareds = cs_data->common.shareds;
          pipeline->compute.entry_offset =
-            use_nop_usc ? 0U : cs_data->common.entry_offset;
+            (use_nop_usc || use_min_dma_st) ? 0U : cs_data->common.entry_offset;
 
          for (unsigned s = 0; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
             if (cs_data->common.desc_sets[s].used &&
