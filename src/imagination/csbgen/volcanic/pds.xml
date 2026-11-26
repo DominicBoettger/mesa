@@ -34,14 +34,22 @@ SPDX-License-Identifier: MIT
   </enum>
 
   <struct name="DOUT_FIELDS_DOUTD_SRC0" length="2">
-    <field name="doffset" start="48" end="60" type="uint"/>
     <field name="sbase" start="0" end="47" shift="0" type="address"/>
   </struct>
 
   <struct name="DOUT_FIELDS_DOUTD_SRC1" length="1">
     <field name="last" start="31" end="31" type="bool"/>
     <field name="dest" start="28" end="30" type="DOUTD_DEST"/>
+    <field name="doffset" start="13" end="25" type="uint"/>
     <field name="bsize" start="0" end="11" type="uint"/>
+  </struct>
+
+  <struct name="DOUT_FIELDS_DOUTW_SRC1" length="1">
+    <field name="last" start="31" end="31" type="bool"/>
+    <field name="dest" start="28" end="30" type="DOUTD_DEST"/>
+    <field name="doffset" start="13" end="25" type="uint"/>
+    <field name="swizzle" start="4" end="11" type="uint"/>
+    <field name="wmask" start="0" end="3" type="uint"/>
   </struct>
 
   <struct name="DOUT_FIELDS_DOUTU_SRC0" length="2">

@@ -30,7 +30,7 @@ void pvr_volcanic_pack_cdm_kernel(
       k0.usc_unified_size = info->usc_unified_size;
       k0.pds_temp_size = info->pds_temp_size;
       k0.pds_data_size = info->pds_data_size;
-      k0.usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ANY;
+      k0.usc_target = info->usc_target;
    }
 
    pvr_csb_pack (&dwords_out[1], CDMCTRL_KERNEL1, k1) {
@@ -56,7 +56,12 @@ void pvr_volcanic_pack_cdm_kernel(
    }
 
    pvr_csb_pack (&dwords_out[6], CDMCTRL_KERNEL8, k8) {
-      k8.max_instances = info->max_instances - 1U;
+      /* Volcanic CDMCTRL_KERNEL8.max_instances encodes 0 = max (128),
+       * 1..127 = 1..127 instances per task.
+       */
+      k8.max_instances = info->max_instances == VOLCANIC_MAX_INSTANCES_PER_TASK
+                            ? 0U
+                            : info->max_instances;
       k8.event_type = info->event_type;
       k8.usc_common_size = info->usc_common_size;
    }
@@ -127,34 +132,200 @@ void pvr_volcanic_pack_pds_doutd_dma(uint32_t dest_offset_dwords,
    assert(bsize_dwords <= 0xfffU);
 
    pvr_csb_pack (src0_out, PDSINST_DOUT_FIELDS_DOUTD_SRC0, src0) {
-      src0.doffset = dest_offset_dwords;
       src0.sbase = PVR_DEV_ADDR(src_addr.addr & ((UINT64_C(1) << 48) - 1U));
    }
 
    pvr_csb_pack (src1_out, PDSINST_DOUT_FIELDS_DOUTD_SRC1, src1) {
       src1.last = last;
       src1.dest = dest_store;
+      src1.doffset = dest_offset_dwords;
       src1.bsize = bsize_dwords;
    }
 }
 
-uint32_t pvr_volcanic_pack_pds_inst_doutd(bool cc,
-                                          bool end,
-                                          uint32_t src0_const64_idx,
-                                          uint32_t src1_const32_idx)
+uint32_t pvr_volcanic_pack_pds_doutw_src1(uint32_t dest_group_4dw,
+                                          uint32_t wmask,
+                                          uint32_t swizzle,
+                                          uint32_t dest_store,
+                                          bool last)
 {
-   /* Verified Volcanic DOUTD opcode = 0xf0000000:
+   uint32_t word = 0U;
+
+   assert(dest_group_4dw <= 0x1fffU);
+   assert(wmask <= 0xfU);
+   assert(swizzle <= 0xffU);
+
+   pvr_csb_pack (&word, PDSINST_DOUT_FIELDS_DOUTW_SRC1, src1) {
+      src1.last = last;
+      src1.dest = dest_store;
+      src1.doffset = dest_group_4dw;
+      src1.swizzle = swizzle;
+      src1.wmask = wmask;
+   }
+
+   return word;
+}
+
+static inline uint32_t pvr_volcanic_pack_pds_inst_dout(uint32_t subop,
+                                                       bool cc,
+                                                       bool end,
+                                                       uint32_t src0_reg64_idx,
+                                                       uint32_t src1_reg32_idx)
+{
+   /* Verified Volcanic DOUT instruction layout:
+    *   [31:28] = 0xf
     *   [27]    = cc
     *   [26]    = end
-    *   [19:11] = src0 (9-bit 64-bit const index)
-    *   [10:3]  = src1 (8-bit 32-bit const index)
+    *   [19:11] = src1 (9-bit 32-bit register/constant index)
+    *   [10:3]  = src0 (8-bit 64-bit register/constant index; 0x60+ = temp64)
+    *   [2:0]   = sub-opcode (0=DOUTD, 1=DOUTW, 2=DOUTU, 4=DOUTI)
     */
-   assert(src0_const64_idx <= 0x1ffU);
-   assert(src1_const32_idx <= 0xffU);
+   assert(src0_reg64_idx <= 0xffU);
+   assert(src1_reg32_idx <= 0x1ffU);
 
    return 0xf0000000U | ((uint32_t)cc << 27) | ((uint32_t)end << 26) |
-          ((src0_const64_idx & 0x1ffU) << 11) |
-          ((src1_const32_idx & 0xffU) << 3);
+          ((src1_reg32_idx & 0x1ffU) << 11) |
+          ((src0_reg64_idx & 0xffU) << 3) | (subop & 0x7U);
+}
+
+uint32_t pvr_volcanic_pack_pds_inst_doutd(bool cc,
+                                          bool end,
+                                          uint32_t src0_reg64_idx,
+                                          uint32_t src1_reg32_idx)
+{
+   return pvr_volcanic_pack_pds_inst_dout(0U,
+                                          cc,
+                                          end,
+                                          src0_reg64_idx,
+                                          src1_reg32_idx);
+}
+
+uint32_t pvr_volcanic_pack_pds_inst_doutw(bool cc,
+                                          bool end,
+                                          uint32_t src0_reg64_idx,
+                                          uint32_t src1_reg32_idx)
+{
+   return pvr_volcanic_pack_pds_inst_dout(1U,
+                                          cc,
+                                          end,
+                                          src0_reg64_idx,
+                                          src1_reg32_idx);
+}
+
+uint32_t pvr_volcanic_pack_pds_inst_doutu(bool cc,
+                                          bool end,
+                                          uint32_t src0_reg64_idx,
+                                          uint32_t src1_reg32_idx)
+{
+   return pvr_volcanic_pack_pds_inst_dout(2U,
+                                          cc,
+                                          end,
+                                          src0_reg64_idx,
+                                          src1_reg32_idx);
+}
+
+uint32_t pvr_volcanic_pack_pds_inst_bra(bool neg,
+                                        uint32_t pred,
+                                        int32_t rel_offset)
+{
+   assert(pred <= 0x7U);
+   assert(rel_offset >= -16384 && rel_offset <= 16383);
+
+   return 0xd4b00000U | ((uint32_t)neg << 27) | ((pred & 0x7U) << 17) |
+          ((uint32_t)rel_offset & 0x7fffU);
+}
+
+uint32_t pvr_volcanic_pack_pds_inst_halt(bool cc)
+{
+   return 0xd2800000U | ((uint32_t)cc << 27);
+}
+
+void pvr_volcanic_emit_compute_pds(
+   const struct pvr_volcanic_compute_pds_info *info,
+   struct pvr_volcanic_compute_pds_prog *prog_out)
+{
+   memset(prog_out, 0, sizeof(*prog_out));
+
+   /* Constant data segment layout:
+    *   data[0..1] (const64[0]): DOUTU SRC0 (USC exe_addr + temps)
+    *   data[2]    (const32[2]): DOUTU SRC1 (0)
+    *   data[3..]  (const32[3..]): DOUTW SRC1 words for workgroup & local IDs
+    */
+   prog_out->data[0] = (uint32_t)(info->doutu_src0 & 0xffffffffU);
+   prog_out->data[1] = (uint32_t)(info->doutu_src0 >> 32);
+   prog_out->data[2] = 0U;
+
+   uint32_t next_c32 = 3U;
+   uint32_t pc = 0U;
+
+   if (info->has_workgroup_id) {
+      /* Split workgroup_id.xyz across 4-dword Common Store groups if needed. */
+      uint32_t groups[2] = { 0U, 0U };
+      uint32_t wmasks[2] = { 0U, 0U };
+      uint32_t swizzles[2] = { 0U, 0U };
+      uint32_t wg_writes = 0U;
+
+      for (uint32_t c = 0U; c < 3U; c++) {
+         const uint32_t reg = info->workgroup_id_reg + c;
+         const uint32_t grp = reg >> 2;
+         const uint32_t lane = reg & 3U;
+         /* Volcanic CDM preloaded temp64[0] components: X=0, Y=1, Z=3. */
+         const uint32_t src_comp = (c == 2U) ? 3U : c;
+         uint32_t slot = wg_writes;
+
+         if (wg_writes > 0U && groups[wg_writes - 1U] == grp) {
+            slot = wg_writes - 1U;
+         } else {
+            assert(wg_writes < 2U);
+            groups[wg_writes] = grp;
+            wg_writes++;
+         }
+
+         wmasks[slot] |= 1U << lane;
+         swizzles[slot] |= src_comp << (lane * 2U);
+      }
+
+      /* Skip coefficient-update phase when IF1 == 0 (normal instance task). */
+      prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_bra(
+         true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)(1U + wg_writes));
+
+      for (uint32_t i = 0U; i < wg_writes; i++) {
+         const bool is_last = (i + 1U == wg_writes);
+         const uint32_t c32_idx = next_c32++;
+         prog_out->data[c32_idx] = pvr_volcanic_pack_pds_doutw_src1(
+            groups[i],
+            wmasks[i],
+            swizzles[i],
+            VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+            is_last);
+         prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
+            false, is_last, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
+      }
+   }
+
+   if (info->has_local_id) {
+      const uint32_t grp = info->local_id_reg >> 2;
+      const uint32_t lane = info->local_id_reg & 3U;
+      const uint32_t c32_idx = next_c32++;
+
+      prog_out->data[c32_idx] = pvr_volcanic_pack_pds_doutw_src1(
+         grp,
+         1U << lane,
+         0U,
+         VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE,
+         true);
+      prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
+         false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
+   }
+
+   /* Predicated on IF0 (default predicate), followed by unconditional HALT. */
+   prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutu(true, true, 0U, 2U);
+   prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_halt(false);
+
+   prog_out->code_size_dw = pc;
+   prog_out->data_size_dw = (next_c32 + 3U) & ~3U;
+   prog_out->temps_used =
+      (info->has_workgroup_id || info->has_local_id) ? 2U : 0U;
 }
 
 void pvr_volcanic_pack_tex_image_words(

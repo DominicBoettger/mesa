@@ -5,7 +5,9 @@
  */
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
@@ -13,6 +15,7 @@
 #include "hwdef/volcanic_hw_utils.h"
 #include "pvr_bo.h"
 #include "pvr_csb.h"
+#include "pvr_debug.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_macros.h"
@@ -278,6 +281,40 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
       submit_info.fw_stream,
       sizeof(submit_info.fw_stream));
    submit_info.flags.prevent_all_overlap = sub_cmd->uses_barrier;
+
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+      fprintf(stderr,
+              "[pvr-volcanic] CDM submit job=%u cs_base=0x%" PRIx64
+              " ctx_state=0x%" PRIx64 " border=0x%" PRIx64
+              " fw_stream_len=%u dispatches=%u shared_regs=%u\n",
+              submit_info.job_num,
+              kmd_info.cdm_ctrl_stream_base.addr,
+              kmd_info.cdm_context_state_base.addr,
+              kmd_info.border_color_table_addr.addr,
+              submit_info.fw_stream_len,
+              sub_cmd->dispatch_count,
+              sub_cmd->num_shared_regs);
+      const uint32_t fw_dw = submit_info.fw_stream_len / sizeof(uint32_t);
+      const uint32_t *fw_words = (const uint32_t *)submit_info.fw_stream;
+      fprintf(stderr, "[pvr-volcanic]   fw_stream:");
+      for (uint32_t i = 0U; i < fw_dw; i++)
+         fprintf(stderr, " %08x", fw_words[i]);
+      fprintf(stderr, "\n");
+      if (sub_cmd->control_stream.start && sub_cmd->control_stream.next >
+                                              sub_cmd->control_stream.start) {
+         const uint32_t *cs_words =
+            (const uint32_t *)sub_cmd->control_stream.start;
+         const uint32_t cs_dw =
+            MIN2((uint32_t)((const uint8_t *)sub_cmd->control_stream.next -
+                            (const uint8_t *)sub_cmd->control_stream.start) /
+                    sizeof(uint32_t),
+                 64U);
+         fprintf(stderr, "[pvr-volcanic]   cdm_cs(%udw):", cs_dw);
+         for (uint32_t i = 0U; i < cs_dw; i++)
+            fprintf(stderr, " %08x", cs_words[i]);
+         fprintf(stderr, "\n");
+      }
+   }
 
    result = vk_sync_create(&device->vk,
                            &device->pdevice->ws->syncobj_type,

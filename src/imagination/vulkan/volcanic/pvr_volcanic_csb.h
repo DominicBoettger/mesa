@@ -22,6 +22,7 @@ struct pvr_volcanic_cdm_kernel_info {
    uint32_t usc_unified_size;
    uint32_t pds_temp_size;
    uint32_t pds_data_size;
+   uint32_t usc_target;
    pvr_dev_addr_t pds_data_addr;
    pvr_dev_addr_t pds_code_addr;
    uint32_t sd_type;
@@ -35,6 +36,27 @@ struct pvr_volcanic_cdm_kernel_info {
    uint32_t workgroup_size_x;
    uint32_t workgroup_size_y;
    uint32_t workgroup_size_z;
+};
+
+#define PVR_VOLCANIC_PDS_REG64_TEMP_BASE 0x60U
+#define PVR_VOLCANIC_PDS_PRED_IF0 1U
+#define PVR_VOLCANIC_PDS_PRED_IF1 2U
+#define PVR_VOLCANIC_PDS_PRED_AL 4U
+
+struct pvr_volcanic_compute_pds_info {
+   uint64_t doutu_src0;
+   bool has_local_id;
+   uint32_t local_id_reg;
+   bool has_workgroup_id;
+   uint32_t workgroup_id_reg;
+};
+
+struct pvr_volcanic_compute_pds_prog {
+   uint32_t code[16];
+   uint32_t code_size_dw;
+   uint32_t data[16];
+   uint32_t data_size_dw;
+   uint32_t temps_used;
 };
 
 struct pvr_volcanic_tex_image_info {
@@ -215,7 +237,7 @@ void pvr_volcanic_pack_cdm_stream_link(pvr_dev_addr_t target_addr,
 
 uint32_t pvr_volcanic_pack_cdm_terminate(void);
 
-/* PDS (Volcanic DOUTU & DOUTD) */
+/* PDS (Volcanic DOUTU, DOUTD, DOUTW, BRA, HALT & compute primary emitter) */
 uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
                                           uint32_t usc_temps,
                                           bool mode,
@@ -230,10 +252,36 @@ void pvr_volcanic_pack_pds_doutd_dma(uint32_t dest_offset_dwords,
                                      uint64_t *src0_out,
                                      uint32_t *src1_out);
 
+uint32_t pvr_volcanic_pack_pds_doutw_src1(uint32_t dest_group_4dw,
+                                          uint32_t wmask,
+                                          uint32_t swizzle,
+                                          uint32_t dest_store,
+                                          bool last);
+
 uint32_t pvr_volcanic_pack_pds_inst_doutd(bool cc,
                                           bool end,
-                                          uint32_t src0_const64_idx,
-                                          uint32_t src1_const32_idx);
+                                          uint32_t src0_reg64_idx,
+                                          uint32_t src1_reg32_idx);
+
+uint32_t pvr_volcanic_pack_pds_inst_doutw(bool cc,
+                                          bool end,
+                                          uint32_t src0_reg64_idx,
+                                          uint32_t src1_reg32_idx);
+
+uint32_t pvr_volcanic_pack_pds_inst_doutu(bool cc,
+                                          bool end,
+                                          uint32_t src0_reg64_idx,
+                                          uint32_t src1_reg32_idx);
+
+uint32_t pvr_volcanic_pack_pds_inst_bra(bool neg,
+                                        uint32_t pred,
+                                        int32_t rel_offset);
+
+uint32_t pvr_volcanic_pack_pds_inst_halt(bool cc);
+
+void pvr_volcanic_emit_compute_pds(
+   const struct pvr_volcanic_compute_pds_info *info,
+   struct pvr_volcanic_compute_pds_prog *prog_out);
 
 /* TEXSTATE */
 void pvr_volcanic_pack_tex_image_words(

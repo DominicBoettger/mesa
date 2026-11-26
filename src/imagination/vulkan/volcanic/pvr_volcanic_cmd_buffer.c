@@ -5,7 +5,9 @@
  */
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
@@ -15,6 +17,7 @@
 #include "pvr_bo.h"
 #include "pvr_buffer.h"
 #include "pvr_csb.h"
+#include "pvr_debug.h"
 #include "pvr_descriptor_set.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
@@ -632,9 +635,11 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       return VK_SUCCESS;
 
    /* Emit pure Volcanic PDS DOUTD data & code segments (volcanic/pds.xml):
-    *   data[0 .. 2*N-1]: 64-bit DOUTD SRC0 (doffset[60:48] | sbase[47:0])
-    *   data[2*N .. 3*N-1]: 32-bit DOUTD SRC1 (last[31] | dest=COMMON[30:28] | bsize[11:0])
-    *   code[0 .. N-1]: Volcanic DOUTD instructions (0xf0000000, end=1 on last)
+    *   data[0 .. 2*N-1]: 64-bit DOUTD SRC0 (raw 48-bit sbase)
+    *   data[2*N .. 3*N-1]: 32-bit DOUTD SRC1 (last[31] | dest=COMMON[30:28] |
+    *                                          doffset[25:13] | bsize[11:0])
+    *   code[0 .. N-1]: Volcanic DOUTD instructions (0xf0000000, src1[19:11],
+    *                   src0[10:3], end=1 on last)
     */
    uint32_t kick = 0U;
    for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
@@ -665,7 +670,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       kick++;
    }
 
-   const uint32_t data_size_dw = total_sets * 3U;
+   const uint32_t data_size_dw = ALIGN_POT(total_sets * 3U, 4U);
    const uint32_t code_size_dw = total_sets;
 
    result = pvr_gpu_upload_pds(device,
@@ -682,20 +687,43 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    list_addtail(&pds_upload.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
 
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+      fprintf(stderr,
+              "[pvr-volcanic] shared-load PDS: sets=%u shareds=%u "
+              "pds_data_off=0x%" PRIx32 "(%udw) pds_code_off=0x%" PRIx32
+              "(%udw)\n",
+              total_sets,
+              pipeline->compute.usc_shareds,
+              pds_upload.data_offset,
+              data_size_dw,
+              pds_upload.code_offset,
+              code_size_dw);
+      fprintf(stderr, "[pvr-volcanic]   sh_code:");
+      for (uint32_t i = 0U; i < code_size_dw; i++)
+         fprintf(stderr, " %08x", code_buf[i]);
+      fprintf(stderr, "\n[pvr-volcanic]   sh_data:");
+      for (uint32_t i = 0U; i < data_size_dw; i++)
+         fprintf(stderr, " %08x", data_buf[i]);
+      fprintf(stderr, "\n");
+   }
+
    const struct pvr_volcanic_cdm_kernel_info sh_info = {
       .use_ext_block_type = false,
       .indirect_present = false,
+      .pds_seq_dep = false,
       .usc_unified_size = 0U,
       .pds_temp_size = 0U,
       .pds_data_size = DIV_ROUND_UP(data_size_dw, 4U),
+      .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL,
       .pds_data_addr = PVR_DEV_ADDR(pds_upload.data_offset),
       .pds_code_addr = PVR_DEV_ADDR(pds_upload.code_offset),
-      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_PDS,
+      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE,
       .usc_common_shared = true,
       .workgroup_x = 0U,
       .workgroup_y = 0U,
       .workgroup_z = 0U,
       .max_instances = 1U,
+      .event_type = 0U,
       .usc_common_size = DIV_ROUND_UP(pipeline->compute.usc_shareds * 4U, 16U),
       .workgroup_size_x = 1U,
       .workgroup_size_y = 1U,
@@ -760,9 +788,9 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       pipeline ? pipeline->compute.usc_coeffs * sizeof(uint32_t) : 0U;
 
    struct pvr_volcanic_cdm_kernel_info kinfo = {
-      .use_ext_block_type = has_real_pds,
+      .use_ext_block_type = false,
       .indirect_present = false,
-      .pds_seq_dep = has_real_pds,
+      .pds_seq_dep = false,
       .usc_unified_size = (unified_dwords + 1U) >> 1,
       .pds_temp_size = has_real_pds
                           ? DIV_ROUND_UP(pipeline->compute.pds_primary_temps, 2U)
@@ -771,20 +799,21 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
          has_real_pds
             ? DIV_ROUND_UP(pipeline->compute.pds_primary_data_size_dw, 4U)
             : 1U,
+      .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ANY,
       .pds_data_addr =
          has_real_pds ? PVR_DEV_ADDR(pipeline->compute.pds_primary.data_offset)
                       : PVR_DEV_ADDR(0x100U),
       .pds_code_addr =
          has_real_pds ? PVR_DEV_ADDR(pipeline->compute.pds_primary.code_offset)
                       : PVR_DEV_ADDR(0x200U),
-      .sd_type = has_real_pds ? VOLCANIC_CDMCTRL_SD_TYPE_PDS
-                              : VOLCANIC_CDMCTRL_SD_TYPE_NONE,
+      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE,
       .usc_common_shared = false,
       .workgroup_x = groupCountX - 1U,
       .workgroup_y = groupCountY - 1U,
       .workgroup_z = groupCountZ - 1U,
       .max_instances = pipeline ? pipeline->compute.max_instances
                                 : volcanic_get_max_instances_per_task(dev_info),
+      .event_type = has_real_pds ? 2U : 0U,
       .usc_common_size = DIV_ROUND_UP(common_bytes, 16U),
       .workgroup_size_x = pipeline ? pipeline->compute.workgroup_size[0] : 1U,
       .workgroup_size_y = pipeline ? pipeline->compute.workgroup_size[1] : 1U,

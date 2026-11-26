@@ -5,6 +5,7 @@
  */
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -15,9 +16,9 @@
 #include "hwdef/volcanic_hw_utils.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
-#include "pds/pvr_pds.h"
 #include "pvr_bo.h"
 #include "pvr_csb.h"
+#include "pvr_debug.h"
 #include "pvr_descriptor_set.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
@@ -221,35 +222,22 @@ static VkResult pvr_volcanic_upload_compute_pds(
    const pco_data *cs_data,
    const VkAllocationCallbacks *allocator)
 {
-   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-   struct pvr_pds_compute_shader_program pds_prog;
-   uint32_t *code_buf = NULL;
-   uint32_t *data_buf = NULL;
+   struct pvr_volcanic_compute_pds_info pds_info = { 0 };
+   struct pvr_volcanic_compute_pds_prog pds_prog = { 0 };
    VkResult result;
 
-   pvr_pds_compute_shader_program_init(&pds_prog);
-   pds_prog.kick_usc = true;
-   pds_prog.flattened_work_groups = true;
+   (void)allocator;
 
    if (cs_data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count > 0U) {
-      pds_prog.local_input_regs[0] =
+      pds_info.has_local_id = true;
+      pds_info.local_id_reg =
          cs_data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].start;
    }
 
    if (cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U) {
-      const uint32_t base =
+      pds_info.has_workgroup_id = true;
+      pds_info.workgroup_id_reg =
          cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start;
-      pds_prog.work_group_input_regs[0] = base + 0U;
-      pds_prog.work_group_input_regs[1] = base + 1U;
-      pds_prog.work_group_input_regs[2] = base + 2U;
-   }
-
-   if (cs_data->common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS].count > 0U) {
-      const uint32_t base =
-         cs_data->common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS].start;
-      pds_prog.num_work_groups_regs[0] = base + 0U;
-      pds_prog.num_work_groups_regs[1] = base + 1U;
-      pds_prog.num_work_groups_regs[2] = base + 2U;
    }
 
    const pvr_dev_addr_t usc_exec_offset = PVR_DEV_ADDR(
@@ -257,48 +245,51 @@ static VkResult pvr_volcanic_upload_compute_pds(
        device->heaps.usc_heap->base_addr.addr) +
       pipeline->compute.entry_offset);
 
-   pds_prog.usc_task_control.src0 = pvr_volcanic_pack_pds_doutu_src0(
+   pds_info.doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
       usc_exec_offset, pipeline->compute.usc_temps, false, false, false);
 
-   pvr_pds_compute_shader(&pds_prog, NULL, PDS_GENERATE_SIZES, dev_info);
-
-   code_buf = vk_zalloc2(&device->vk.alloc,
-                         allocator,
-                         MAX2(PVR_DW_TO_BYTES(pds_prog.code_size), 16U),
-                         8,
-                         VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-   data_buf = vk_zalloc2(&device->vk.alloc,
-                         allocator,
-                         MAX2(PVR_DW_TO_BYTES(pds_prog.data_size), 16U),
-                         8,
-                         VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-   if (!code_buf || !data_buf) {
-      vk_free2(&device->vk.alloc, allocator, code_buf);
-      vk_free2(&device->vk.alloc, allocator, data_buf);
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   pvr_pds_compute_shader(&pds_prog, code_buf, PDS_GENERATE_CODE_SEGMENT, dev_info);
-   pvr_pds_compute_shader(&pds_prog, data_buf, PDS_GENERATE_DATA_SEGMENT, dev_info);
+   pvr_volcanic_emit_compute_pds(&pds_info, &pds_prog);
 
    result = pvr_gpu_upload_pds(device,
-                               data_buf,
-                               pds_prog.data_size,
+                               pds_prog.data,
+                               pds_prog.data_size_dw,
                                16U,
-                               code_buf,
-                               pds_prog.code_size,
+                               pds_prog.code,
+                               pds_prog.code_size_dw,
                                16U,
                                16U,
                                &pipeline->compute.pds_primary);
-
-   vk_free2(&device->vk.alloc, allocator, code_buf);
-   vk_free2(&device->vk.alloc, allocator, data_buf);
-
    if (result != VK_SUCCESS)
       return result;
 
-   pipeline->compute.pds_primary_data_size_dw = pds_prog.data_size;
+   pipeline->compute.pds_primary_data_size_dw = pds_prog.data_size_dw;
    pipeline->compute.pds_primary_temps = pds_prog.temps_used;
+
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+      fprintf(stderr,
+              "[pvr-volcanic] compute PDS: usc_va=0x%" PRIx64
+              " usc_exec_off=0x%" PRIx64 " temps=%u vtxins=%u coeffs=%u "
+              "shareds=%u pds_data_off=0x%" PRIx32 "(%udw) pds_code_off=0x%"
+              PRIx32 "(%udw)\n",
+              pipeline->compute.shader_bo->dev_addr.addr,
+              usc_exec_offset.addr,
+              pipeline->compute.usc_temps,
+              pipeline->compute.usc_vtxins,
+              pipeline->compute.usc_coeffs,
+              pipeline->compute.usc_shareds,
+              pipeline->compute.pds_primary.data_offset,
+              pds_prog.data_size_dw,
+              pipeline->compute.pds_primary.code_offset,
+              pds_prog.code_size_dw);
+      fprintf(stderr, "[pvr-volcanic]   pds_code:");
+      for (uint32_t i = 0U; i < pds_prog.code_size_dw; i++)
+         fprintf(stderr, " %08x", pds_prog.code[i]);
+      fprintf(stderr, "\n[pvr-volcanic]   pds_data:");
+      for (uint32_t i = 0U; i < pds_prog.data_size_dw; i++)
+         fprintf(stderr, " %08x", pds_prog.data[i]);
+      fprintf(stderr, "\n");
+   }
+
    return VK_SUCCESS;
 }
 

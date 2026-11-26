@@ -28,6 +28,7 @@ int main(void)
       .usc_unified_size = 160U, /* > 127: proves 8-bit [19:12] widening */
       .pds_temp_size = 4U,
       .pds_data_size = 8U,
+      .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ANY,
       .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_PDS,
       .usc_common_shared = true,
       .pds_data_addr = PVR_DEV_ADDR(UINT64_C(0x1000)),
@@ -61,16 +62,33 @@ int main(void)
    assert(k0.usc_unified_size == 160U);
    assert(k0.pds_temp_size == 4U);
    assert(k0.pds_data_size == 8U);
+   assert(k0.usc_target == VOLCANIC_CDMCTRL_USC_TARGET_ANY);
    assert(k1.data_addr.addr == UINT64_C(0x1000));
    assert(k1.sd_type == VOLCANIC_CDMCTRL_SD_TYPE_PDS);
    assert(k1.usc_common_shared);
    assert(k2.code_addr.addr == UINT64_C(0x2000));
-   assert(k8.max_instances == 127U); /* 128 instances encoded as max - 1 */
+   assert(k8.max_instances == 0U); /* 128 instances encoded as 0 */
    assert(k8.event_type == 1U);
    assert(k8.usc_common_size == 64U);
    assert(k9.workgroup_size_x == 127U);
    assert(k9.workgroup_size_y == 3U);
    assert(k9.workgroup_size_z == 0U);
+
+   /* 1b. Shared-load kernel uses USC_TARGET_ALL and max_instances=1 encoded as 1. */
+   struct pvr_volcanic_cdm_kernel_info sh_info = kinfo;
+   sh_info.use_ext_block_type = false;
+   sh_info.usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL;
+   sh_info.max_instances = 1U;
+   sh_info.event_type = 0U;
+   uint32_t sh_dwords[8] = { 0 };
+   pvr_volcanic_pack_cdm_kernel(&sh_info, sh_dwords);
+   struct VOLCANIC_CDMCTRL_KERNEL0 sh_k0 =
+      pvr_csb_unpack(&sh_dwords[0], CDMCTRL_KERNEL0);
+   struct VOLCANIC_CDMCTRL_KERNEL8 sh_k8 =
+      pvr_csb_unpack(&sh_dwords[6], CDMCTRL_KERNEL8);
+   assert(sh_k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL);
+   assert(sh_k0.usc_target == VOLCANIC_CDMCTRL_USC_TARGET_ALL);
+   assert(sh_k8.max_instances == 1U);
 
    /* 2. Volcanic CDM stream link & terminate round-trip (40-bit VA). */
    const pvr_dev_addr_t link_addr = PVR_DEV_ADDR(UINT64_C(0x8000012340));
@@ -116,14 +134,40 @@ int main(void)
       true,
       &doutd_src0,
       &doutd_src1);
-   /* SRC0: doffset[60:48] = 12, raw 48-bit sbase[47:0], bit 62 (Rogue SLCMODE) = 0! */
-   assert((doutd_src0 & ((UINT64_C(1) << 48) - 1U)) == UINT64_C(0x8000123456));
-   assert(((doutd_src0 >> 48) & 0x1fffULL) == 12ULL);
-   assert(((doutd_src0 >> 62) & 1ULL) == 0ULL);
-   /* SRC1: last[31]=1, dest[30:28]=1 (COMMON_STORE), bsize[11:0]=4, [27:12]=0! */
-   assert(doutd_src1 == (0x80000000U | (1U << 28) | 4U));
+   /* SRC0: raw 48-bit sbase[47:0] only, upper 16 bits = 0. */
+   assert(doutd_src0 == UINT64_C(0x8000123456));
+   /* SRC1: last[31]=1, dest[30:28]=1 (COMMON_STORE), doffset[25:13]=12, bsize[11:0]=4. */
+   assert(doutd_src1 == (0x80000000U | (1U << 28) | (12U << 13) | 4U));
+   /* Volcanic DOUT: src1 (9b 32-bit idx) at [19:11], src0 (8b 64-bit idx) at [10:3]. */
    uint32_t doutd_inst = pvr_volcanic_pack_pds_inst_doutd(false, true, 0U, 2U);
-   assert(doutd_inst == (0xf0000000U | (1U << 26) | (0U << 11) | (2U << 3)));
+   assert(doutd_inst == (0xf0000000U | (1U << 26) | (2U << 11) | (0U << 3)));
+
+   /* 2c. Pure Volcanic compute primary PDS emitter (BRA !IF1, DOUTW, DOUTU, HALT). */
+   const struct pvr_volcanic_compute_pds_info cpds_info = {
+      .doutu_src0 = doutu,
+      .has_local_id = true,
+      .local_id_reg = 0U,
+      .has_workgroup_id = true,
+      .workgroup_id_reg = 0U,
+   };
+   struct pvr_volcanic_compute_pds_prog cpds_prog = { 0 };
+   pvr_volcanic_emit_compute_pds(&cpds_info, &cpds_prog);
+   assert(cpds_prog.code_size_dw == 5U);
+   assert(cpds_prog.data_size_dw == 8U);
+   assert(cpds_prog.temps_used == 2U);
+   assert(cpds_prog.data[0] == (uint32_t)(doutu & 0xffffffffU));
+   assert(cpds_prog.data[1] == (uint32_t)(doutu >> 32));
+   assert(cpds_prog.data[2] == 0U);
+   assert(cpds_prog.data[3] == 0x90000347U); /* wg.xyz -> cf0..2 (COMMON, last=1) */
+   assert(cpds_prog.data[4] == 0x80000001U); /* local_id -> vi0 (UNIFIED, last=1) */
+   assert(cpds_prog.code[0] == 0xdcb40002U); /* BRA !IF1, +2 */
+   assert(cpds_prog.code[1] ==
+          (0xf4000001U | (3U << 11) | (0x60U << 3))); /* DOUTW end=1 wg */
+   assert(cpds_prog.code[2] ==
+          (0xf0000001U | (4U << 11) | (0x60U << 3))); /* DOUTW end=0 local */
+   assert(cpds_prog.code[3] ==
+          (0xfc000002U | (2U << 11) | (0U << 3))); /* DOUTU cc=1 end=1 */
+   assert(cpds_prog.code[4] == 0xd2800000U); /* HALT */
 
    /* 3. Volcanic TEXSTATE 32K (15b w/h), raw byte VA, smpcnt[7:6], WORD3, SAMPLER_WORD1. */
    const struct pvr_volcanic_tex_image_info tinfo = {
