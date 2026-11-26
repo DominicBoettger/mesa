@@ -225,6 +225,7 @@ int main(void)
    assert(cpds_prog.code_size_dw == 6U);
    assert(cpds_prog.data_size_dw == 8U);
    assert(cpds_prog.temps_used == 4U);
+   assert(DIV_ROUND_UP(cpds_prog.temps_used, 4U) == 1U);
    assert(cpds_prog.data[0] == (uint32_t)(doutu & 0xffffffffU));
    assert(cpds_prog.data[1] == (uint32_t)(doutu >> 32));
    assert(cpds_prog.data[2] == 0U);

@@ -900,8 +900,11 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       .pds_seq_dep = false,
       .wg_mode = wg_mode,
       .usc_unified_size = (unified_dwords + 1U) >> 1,
+      /* Volcanic CDMCTRL_KERNEL0.pds_temp_size is encoded in 4-dword (16-byte)
+       * units (same chunk granularity as pds_data_size).
+       */
       .pds_temp_size = has_real_pds
-                          ? DIV_ROUND_UP(pipeline->compute.pds_primary_temps, 2U)
+                          ? DIV_ROUND_UP(pipeline->compute.pds_primary_temps, 4U)
                           : 0U,
       .pds_data_size =
          has_real_pds

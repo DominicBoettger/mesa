@@ -398,18 +398,18 @@ enum pco_volcanic_mov_mode {
 struct pco_volcanic_mov {
    enum pco_volcanic_mov_mode mov_mode;
    enum pco_volcanic_cc cc;
-   enum pco_volcanic_sf sf;
+   uint8_t sf;        /* 0..5 (0=NONE, 1..3=DESCHED, 4..5=WAIT) */
    uint8_t fence_wait;
    uint8_t fence_set;
    uint8_t elem_size; /* 0..2 */
    bool pck_dir;
    uint8_t tst_op;    /* 0..11 */
-   struct pco_volcanic_reg src;      /* 12-bit slot (CS/TEMP/VI/SH/EMC/CF) */
-   struct pco_volcanic_reg dst;      /* 11-bit slot (CS/TEMP/VI/EMC/CF/SLOT/NONE) */
-   struct pco_volcanic_reg idx_addr; /* 15-bit slot (IMM/TEMP/NONE) */
-   struct pco_volcanic_reg conv_fmt; /* 11-bit slot (IMM 0..95 / reg) */
-   struct pco_volcanic_reg idx_mod;  /* 10-bit slot */
-   struct pco_volcanic_reg bst_len;  /* 10-bit slot */
+   struct pco_volcanic_reg dst;      /* 12-bit slot (+0x18: CS/TEMP/VI/SH/EMC/CF) */
+   struct pco_volcanic_reg src;      /* 11-bit slot (+0x20: CS/TEMP/VI/EMC/CF/SLOT/NONE) */
+   struct pco_volcanic_reg bst_len;  /* 15-bit slot (+0x30: IMM/TEMP/NONE) */
+   struct pco_volcanic_reg conv_fmt; /* 11-bit slot (+0x40: IMM/SH/TEMP/VI/SLOT) */
+   struct pco_volcanic_reg idx_addr; /* 10-bit slot (+0x48: SH/IMM/SLOT) */
+   struct pco_volcanic_reg idx_mod;  /* 10-bit slot (+0x50: SH/IMM/SLOT) */
 };
 
 /* ---- ISA_DMA (0x0e) ---- */
