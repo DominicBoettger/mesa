@@ -23,6 +23,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* =========================================================================
@@ -1366,7 +1367,7 @@ bool pco_volcanic_decode_bit(const uint32_t *words,
  * 7. ISA_MOV (0x0a)
  * ========================================================================= */
 
-static const struct vslot_range mov_dst_ranges[] = {
+static const struct vslot_range mov_src_ranges[] = {
    { PCO_VOLCANIC_BANK_CS,   0x000, 1023 },
    { PCO_VOLCANIC_BANK_TEMP, 0x400,  255 },
    { PCO_VOLCANIC_BANK_VI,   0x600,  127 },
@@ -1375,7 +1376,7 @@ static const struct vslot_range mov_dst_ranges[] = {
    { PCO_VOLCANIC_BANK_CF,   0xc00,  131 },
 };
 
-static const struct vslot_range mov_src_ranges[] = {
+static const struct vslot_range mov_dst_ranges[] = {
    { PCO_VOLCANIC_BANK_CS,   0x000, 1023 },
    { PCO_VOLCANIC_BANK_TEMP, 0x400,  255 },
    { PCO_VOLCANIC_BANK_VI,   0x500,  127 },
@@ -1411,10 +1412,10 @@ static const struct vslot_range mov_idxmod_ranges[] = {
    { PCO_VOLCANIC_BANK_SLOT, 0x300,  15 },
 };
 
-static const struct vbit_pos mov_dst_bits[12] = {
+static const struct vbit_pos mov_src_bits[12] = {
    {0,18}, {0,22}, {0,21}, {0,25}, {1,7}, {1,18}, {1,26}, {1,28}, {2,0}, {1,19}, {0,7}, {0,13},
 };
-static const struct vbit_pos mov_src_bits[11] = {
+static const struct vbit_pos mov_dst_bits[11] = {
    {0,9}, {0,10}, {0,23}, {0,24}, {1,15}, {1,24}, {1,27}, {1,29}, {0,14}, {1,5}, {0,30},
 };
 static const struct vbit_pos mov_bstlen_bits[15] = {
@@ -1444,9 +1445,9 @@ unsigned pco_volcanic_encode_mov(const struct pco_volcanic_mov *in,
        in->tst_op > 11 || in->sf > 5)
       return 0;
 
-   uint32_t d, s, bl, cf, ia, im;
-   if (!vslot_encode(mov_dst_ranges, ARRAY_SIZE(mov_dst_ranges), in->dst, &d) ||
-       !vslot_encode(mov_src_ranges, ARRAY_SIZE(mov_src_ranges), in->src, &s) ||
+   uint32_t s, d, bl, cf, ia, im;
+   if (!vslot_encode(mov_src_ranges, ARRAY_SIZE(mov_src_ranges), in->src, &s) ||
+       !vslot_encode(mov_dst_ranges, ARRAY_SIZE(mov_dst_ranges), in->dst, &d) ||
        !vslot_encode(mov_bstlen_ranges, ARRAY_SIZE(mov_bstlen_ranges), in->bst_len, &bl) ||
        !vslot_encode(mov_convfmt_ranges, ARRAY_SIZE(mov_convfmt_ranges), in->conv_fmt, &cf) ||
        !vslot_encode(mov_idxaddr_ranges, ARRAY_SIZE(mov_idxaddr_ranges), in->idx_addr, &ia) ||
@@ -1463,8 +1464,8 @@ unsigned pco_volcanic_encode_mov(const struct pco_volcanic_mov *in,
    vbit_set(w, 3, 0, in->pck_dir ? 1U : 0U);
    vbits_put(w, mov_tstop_bits, 4, in->tst_op);
 
-   vbits_put(w, mov_dst_bits, 12, d);
-   vbits_put(w, mov_src_bits, 11, s);
+   vbits_put(w, mov_src_bits, 12, s);
+   vbits_put(w, mov_dst_bits, 11, d);
    vbits_put(w, mov_bstlen_bits, 15, bl);
    vbits_put(w, mov_convfmt_bits, 11, cf);
    vbits_put(w, mov_idxaddr_bits, 10, ia);
@@ -1496,10 +1497,10 @@ bool pco_volcanic_decode_mov(const uint32_t *words,
    out->pck_dir = vbit_get(w, 3, 0) != 0;
    out->tst_op = vbits_get(w, mov_tstop_bits, 4);
 
-   if (!vslot_decode(mov_dst_ranges, ARRAY_SIZE(mov_dst_ranges),
-                     vbits_get(w, mov_dst_bits, 12), &out->dst) ||
-       !vslot_decode(mov_src_ranges, ARRAY_SIZE(mov_src_ranges),
-                     vbits_get(w, mov_src_bits, 11), &out->src) ||
+   if (!vslot_decode(mov_src_ranges, ARRAY_SIZE(mov_src_ranges),
+                     vbits_get(w, mov_src_bits, 12), &out->src) ||
+       !vslot_decode(mov_dst_ranges, ARRAY_SIZE(mov_dst_ranges),
+                     vbits_get(w, mov_dst_bits, 11), &out->dst) ||
        !vslot_decode(mov_bstlen_ranges, ARRAY_SIZE(mov_bstlen_ranges),
                      vbits_get(w, mov_bstlen_bits, 15), &out->bst_len) ||
        !vslot_decode(mov_convfmt_ranges, ARRAY_SIZE(mov_convfmt_ranges),
@@ -2463,6 +2464,29 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
 }
 
 
+/* Debug A/B toggle for compute workgroup-ID bank & fence mode:
+ *  - unset / "cs" (default): Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a
+ *  - "cf":                   Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
+ *  - "cf_d0":                Bank 6 (CF) + Desched-Fence D0 (sf=1, fs=1) -> 0x4003a8ca 0x80000808
+ */
+enum pco_volcanic_wgid_mode {
+   PCO_VOLCANIC_WGID_CS_W0 = 0,
+   PCO_VOLCANIC_WGID_CF_W0 = 1,
+   PCO_VOLCANIC_WGID_CF_D0 = 2,
+};
+
+static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
+{
+   const char *env = getenv("PVR_VOLCANIC_WGID_BANK");
+   if (!env || !env[0] || strcmp(env, "cs") == 0)
+      return PCO_VOLCANIC_WGID_CS_W0;
+   if (strcmp(env, "cf") == 0)
+      return PCO_VOLCANIC_WGID_CF_W0;
+   if (strcmp(env, "cf_d0") == 0)
+      return PCO_VOLCANIC_WGID_CF_D0;
+   return PCO_VOLCANIC_WGID_CS_W0;
+}
+
 static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg *out)
 {
    if (pco_ref_is_null(ref)) {
@@ -2505,7 +2529,8 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
       return true;
 
    case PCO_REG_CLASS_COEFF:
-      if (vc->shader->stage == MESA_SHADER_COMPUTE) {
+      if (vc->shader->stage == MESA_SHADER_COMPUTE &&
+          vget_wgid_mode() == PCO_VOLCANIC_WGID_CS_W0) {
          if (ref.val > 1023)
             return false;
          *out = pco_vreg(PCO_VOLCANIC_BANK_CS, (uint16_t)ref.val);
@@ -2556,11 +2581,13 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
 
 /* Helper to emit an ISA_MOV copy (CS/CF <-> TEMP/SH/VI).
  * Volcanic Two-Fence Scoreboard rules:
- *  - Copying from Common Store (src.bank == CS): MUST use Wait-Fence W0
- *    (sf=4, fence_set=0, e.g. 1-dw 0x800b80ca for r0=cs0) and mark W0 pending
- *    so the first consumer of dst emits fence_wait=1.
- *  - Other async ISA_MOV ops (e.g. PCK/UNPCK, CF->TEMP): emit Desched-Fence 0
- *    (sf=1, fence_set=1) with consumer fence_wait=0.
+ *  - Copying from Common Store (src.bank == CS) or compute CF in "cf" mode:
+ *    MUST use Wait-Fence W0 (sf=4, fence_set=0; 1-dw 0xc00b804a for r0=cs0,
+ *    0xc00ba0ca for r0=cf0) and mark W0 pending so the first consumer of dst
+ *    emits fence_wait=1.
+ *  - Other async ISA_MOV ops (e.g. PCK/UNPCK, CF->TEMP in non-compute or
+ *    "cf_d0" mode): emit Desched-Fence D0 (sf=1, fence_set=1; 2-dw
+ *    0x4003a8ca 0x80000808 for r0=cf0) with consumer fence_wait=0.
  */
 static bool vemit_mov_simple(struct vemit_ctx *vc,
                              enum pco_volcanic_cc cc,
@@ -2568,12 +2595,16 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
                              struct pco_volcanic_reg src,
                              uint16_t conv_fmt_imm)
 {
-   const bool is_cs_read = (src.bank == PCO_VOLCANIC_BANK_CS);
+   const bool use_w0 =
+      (src.bank == PCO_VOLCANIC_BANK_CS) ||
+      (src.bank == PCO_VOLCANIC_BANK_CF &&
+       vc->shader->stage == MESA_SHADER_COMPUTE &&
+       vget_wgid_mode() == PCO_VOLCANIC_WGID_CF_W0);
    struct pco_volcanic_mov m = {
       .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
       .cc = cc,
-      .sf = is_cs_read ? 4U : 1U,
-      .fence_set = is_cs_read ? 0U : 1U,
+      .sf = use_w0 ? 4U : 1U,
+      .fence_set = use_w0 ? 0U : 1U,
       .elem_size = 0,
       .dst = dst,
       .src = src,
@@ -2588,7 +2619,7 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
    }
    if (!vemit_mov(vc, m))
       return false;
-   if (is_cs_read) {
+   if (use_w0) {
       vc->pending_mov_w0_valid = true;
       vc->pending_mov_w0_dst = dst;
    }
@@ -2606,9 +2637,7 @@ static bool vemit_stage_src(struct vemit_ctx *vc,
    if (vslot_encode(ranges, num_ranges, *reg, &dummy))
       return true;
 
-   /* CS/CF -> stage via ISA_MOV into a dedicated scratch TEMP (MOV_DST accepts
-    * TEMP/VI/SH/CS/CF, not SLOT).
-    */
+   /* CS/CF -> stage via ISA_MOV into a dedicated scratch TEMP. */
    if (reg->bank == PCO_VOLCANIC_BANK_CS || reg->bank == PCO_VOLCANIC_BANK_CF) {
       struct pco_volcanic_reg tmp;
       if (!vemit_get_even_temp_pair(vc, &tmp) ||

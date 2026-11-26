@@ -404,8 +404,8 @@ struct pco_volcanic_mov {
    uint8_t elem_size; /* 0..2 */
    bool pck_dir;
    uint8_t tst_op;    /* 0..11 */
-   struct pco_volcanic_reg dst;      /* 12-bit slot (+0x18: CS/TEMP/VI/SH/EMC/CF) */
-   struct pco_volcanic_reg src;      /* 11-bit slot (+0x20: CS/TEMP/VI/EMC/CF/SLOT/NONE) */
+   struct pco_volcanic_reg dst;      /* 11-bit slot (+0x20: CS/TEMP/VI/EMC/CF/SLOT/NONE) */
+   struct pco_volcanic_reg src;      /* 12-bit slot (+0x18: CS/TEMP/VI/SH/EMC/CF) */
    struct pco_volcanic_reg bst_len;  /* 15-bit slot (+0x30: IMM/TEMP/NONE) */
    struct pco_volcanic_reg conv_fmt; /* 11-bit slot (+0x40: IMM/SH/TEMP/VI/SLOT) */
    struct pco_volcanic_reg idx_addr; /* 10-bit slot (+0x48: SH/IMM/SLOT) */
