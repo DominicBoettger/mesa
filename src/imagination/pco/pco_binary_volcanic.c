@@ -1175,27 +1175,69 @@ static const struct vbit_pos bit38_src2_bits[10] = {
 static const struct vbit_pos bit38_src3_bits[5] = {
    {2,19}, {3,1}, {3,21}, {1,29}, {2,15},
 };
+static const struct vbit_pos bit38_lut_bits[16] = {
+   {3,14}, {0,21}, {1, 0}, {1,23}, {2,17}, {0,26}, {0,27}, {1,26},
+   {2,24}, {0,22}, {0,30}, {1,24}, {2,14}, {0,28}, {0,24}, {2, 9},
+};
 static const struct vbit_pos bit38_cc_bits[2] = { {1,14}, {2,6} };
 static const struct vbit_pos bit38_sf_bits[2] = { {0,10}, {0,23} };
 static const struct vbit_pos bit38_fset_bits[3] = { {2,7}, {2,11}, {2,13} };
 static const struct vbit_pos bit38_fwait_bits[2] = { {0,11}, {0,18} };
+static const struct vbit_pos bit38_sft1_bits[4] = { {2,2}, {1,30}, {3,3}, {3,8} };
+static const struct vbit_pos bit38_maskm_bits[4] = { {2,22}, {2,30}, {1,6}, {1,28} };
+static const struct vbit_pos bit38_sft2_bits[4] = { {3,4}, {3,6}, {3,11}, {2,23} };
+static const struct vbit_pos bit38_tst0_bits[3] = { {3,20}, {0,12}, {1,27} };
+static const struct vbit_pos bit38_srcsel_bits[2] = { {1,18}, {2,25} };
+static const struct vbit_pos bit38_cntop_bits[2] = { {2,29}, {3,16} };
 static const struct vbit_pos bit38_shc_bits[3] = { {1,13}, {2,21}, {3,0} };
+static const struct vbit_pos bit38_tst1_bits[3] = { {3,15}, {3,17}, {3,18} };
 static const uint8_t bit38_shc_swap[8] = { 0, 2, 1, 3, 4, 6, 5, 7 };
 
 unsigned pco_volcanic_encode_bit(const struct pco_volcanic_bit *in,
                                  uint32_t out[4])
 {
-   /* Use 0x06 (BIT_NO_DST1_TST_OP1) which has all 32/32 LUT bits verified. */
-   if (!in->use_lut32)
-      return 0;
-
-   uint32_t d0, s0, s1, s2, s3;
+   uint32_t d0, d1 = 0, s0, s1, s2, s3;
    if (!vslot_encode(int_dst0_ranges, ARRAY_SIZE(int_dst0_ranges), in->dst0, &d0) ||
        !vslot_encode(int_src01_ranges, ARRAY_SIZE(int_src01_ranges), in->src0, &s0) ||
        !vslot_encode(int_src01_ranges, ARRAY_SIZE(int_src01_ranges), in->src1, &s1) ||
        !vslot_encode(bit_src2_ranges, ARRAY_SIZE(bit_src2_ranges), in->src2, &s2) ||
        !vslot_encode(int_src3_ranges, ARRAY_SIZE(int_src3_ranges), in->src3, &s3))
       return 0;
+
+   if (!in->use_lut32) {
+      if (!vslot_encode(int_dst1_ranges, ARRAY_SIZE(int_dst1_ranges), in->dst1, &d1))
+         return 0;
+
+      uint32_t w[4] = { 0x38U, 0, 0, 0 };
+      vbits_put(w, bit38_cc_bits, 2, cc_encode_swapped(in->cc));
+      vbits_put(w, bit38_sf_bits, 2, sf_encode_std(in->sf));
+      vbits_put(w, bit38_fset_bits, 3, in->fence_set);
+      vbits_put(w, bit38_fwait_bits, 2, in->fence_wait);
+
+      vbits_put(w, bit38_sft1_bits, 4, in->sft1_mode & 0xfU);
+      vbits_put(w, bit38_maskm_bits, 4, in->mask_mode & 0xfU);
+      vbit_set(w, 1, 11, in->mask_en ? 1U : 0U);
+      vbits_put(w, bit38_sft2_bits, 4, in->sft2_mode & 0xfU);
+      vbits_put(w, bit38_tst0_bits, 3, in->tst_op0 & 0x7U);
+      vbits_put(w, bit38_srcsel_bits, 2, in->src_sel & 0x3U);
+      vbit_set(w, 2, 18, in->flag60 ? 1U : 0U);
+      vbit_set(w, 2, 26, in->cnt_en ? 1U : 0U);
+      vbits_put(w, bit38_cntop_bits, 2, in->cnt_op & 0x3U);
+      vbits_put(w, bit38_shc_bits, 3, bit38_shc_swap[in->sh_c & 0x7U]);
+      vbit_set(w, 2, 3, in->flag78 ? 1U : 0U);
+      vbit_set(w, 2, 5, in->flag7c ? 1U : 0U);
+      vbits_put(w, bit38_tst1_bits, 3, in->tst_op1 & 0x7U);
+
+      vbits_put(w, bit38_lut_bits, 16, in->lut & 0xffffU);
+      vbits_put(w, bit38_dst0_bits, 10, d0);
+      vbits_put(w, bit38_dst1_bits, 5, d1);
+      vbits_put(w, bit38_src0_bits, 11, s0);
+      vbits_put(w, bit38_src1_bits, 11, s1);
+      vbits_put(w, bit38_src2_bits, 10, s2);
+      vbits_put(w, bit38_src3_bits, 5, s3);
+
+      return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_BIT_LUT16, w, 1, out);
+   }
 
    uint32_t w[4] = { 0x06U, 0, 0, 0 };
    vbits_put(w, bit06_cc_bits, 2, in->cc & 3U);
@@ -1276,9 +1318,20 @@ bool pco_volcanic_decode_bit(const uint32_t *words,
       out->sf = sf_decode_std(vbits_get(w, bit38_sf_bits, 2));
       out->fence_set = vbits_get(w, bit38_fset_bits, 3);
       out->fence_wait = vbits_get(w, bit38_fwait_bits, 2);
+      out->sft1_mode = vbits_get(w, bit38_sft1_bits, 4);
+      out->mask_mode = vbits_get(w, bit38_maskm_bits, 4);
       out->mask_en = vbit_get(w, 1, 11) != 0;
+      out->sft2_mode = vbits_get(w, bit38_sft2_bits, 4);
+      out->tst_op0 = vbits_get(w, bit38_tst0_bits, 3);
+      out->src_sel = vbits_get(w, bit38_srcsel_bits, 2);
+      out->flag60 = vbit_get(w, 2, 18) != 0;
       out->cnt_en = vbit_get(w, 2, 26) != 0;
+      out->cnt_op = vbits_get(w, bit38_cntop_bits, 2);
       out->sh_c = bit38_shc_swap[vbits_get(w, bit38_shc_bits, 3) & 7U];
+      out->flag78 = vbit_get(w, 2, 3) != 0;
+      out->flag7c = vbit_get(w, 2, 5) != 0;
+      out->tst_op1 = vbits_get(w, bit38_tst1_bits, 3);
+      out->lut = vbits_get(w, bit38_lut_bits, 16);
 
       if (!vslot_decode(int_dst0_ranges, ARRAY_SIZE(int_dst0_ranges),
                         vbits_get(w, bit38_dst0_bits, 10), &out->dst0) ||
@@ -2906,13 +2959,34 @@ static bool vemit_compare_to_p0(struct vemit_ctx *vc,
    return vemit_int(vc, cmp);
 }
 
-/* Emit p0 ? true_val : false_val into dst via BIT 0x06 CPS (LUT 0xaaaacccc). */
+/* Emit p0 ? true_val : false_val into dst.
+ * Shipping DXT-48-1536 shaders use predicated ISA_INT (cc=P0/NOT_P0) rather
+ * than unshipped BIT06 (0x06) CPS; lower via predicated copies whenever the
+ * enclosing execution predicate is ALWAYS or EXEC_MASK.
+ */
 static bool vemit_cps(struct vemit_ctx *vc,
                       enum pco_volcanic_cc cc,
                       struct pco_volcanic_reg dst,
                       struct pco_volcanic_reg true_val,
                       struct pco_volcanic_reg false_val)
 {
+   if (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK) {
+      bool dst_is_true = (dst.bank == true_val.bank && dst.index == true_val.index);
+      bool dst_is_false = (dst.bank == false_val.bank && dst.index == false_val.index);
+      if (dst_is_true && dst_is_false)
+         return true;
+      if (dst_is_true)
+         return vemit_reg_copy(vc, PCO_VOLCANIC_CC_NOT_P0, dst, false_val,
+                               false, false, false);
+      if (dst_is_false)
+         return vemit_reg_copy(vc, PCO_VOLCANIC_CC_P0, dst, true_val,
+                               false, false, false);
+      if (!vemit_reg_copy(vc, cc, dst, false_val, false, false, false))
+         return false;
+      return vemit_reg_copy(vc, PCO_VOLCANIC_CC_P0, dst, true_val,
+                            false, false, false);
+   }
+
    if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &true_val) ||
        !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &false_val))
       return false;
@@ -3196,8 +3270,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
 
    case PCO_OP_ADD64_32: {
       /* (dest0, dest1) = (src0_lo, src1_hi) + src2_32
-       * Always lower via exact 32-bit IADD + ICMP(LT) + CPS + IADD so both
-       * low and high 32-bit halves are computed with verified 32-bit Volcanic INT ops.
+       * Lower via shipping-proven 32-bit ISA_INT IADD + ICMP(LT) + predicated
+       * IADD.p0 (zero unshipped BIT06 CPS and zero i1 carry scratch).
        */
       if (!pco_ref_is_null(instr->src[3]))
          return false;
@@ -3222,13 +3296,24 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
                                   PCO_TST_OP_MAIN_LESS, lo_tmp, false, false,
                                   s0, false, false))
             return false;
-         struct pco_volcanic_reg carry = vemit_alloc_int(vc);
-         if (!vemit_cps(vc, cc, carry, pco_vreg(PCO_VOLCANIC_BANK_SC, 33), /* 1 */
-                        pco_vreg(PCO_VOLCANIC_BANK_SC, 0)))
-            return false;
-         if (!vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, d1,
-                            s1, false, false, carry, false, false))
-            return false;
+         if (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK) {
+            if (d1.bank != s1.bank || d1.index != s1.index) {
+               if (!vemit_reg_copy(vc, cc, d1, s1, false, false, false))
+                  return false;
+            }
+            if (!vemit_int_add(vc, PCO_VOLCANIC_CC_P0, PCO_VOLCANIC_INT_FMT_U32,
+                               d1, d1, false, false,
+                               pco_vreg(PCO_VOLCANIC_BANK_SC, 33), false, false))
+               return false;
+         } else {
+            struct pco_volcanic_reg carry = vemit_alloc_int(vc);
+            if (!vemit_cps(vc, cc, carry, pco_vreg(PCO_VOLCANIC_BANK_SC, 33), /* 1 */
+                           pco_vreg(PCO_VOLCANIC_BANK_SC, 0)))
+               return false;
+            if (!vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, d1,
+                               s1, false, false, carry, false, false))
+               return false;
+         }
       }
       if (d0.bank != PCO_VOLCANIC_BANK_NONE) {
          if (!vemit_reg_copy(vc, cc, d0, lo_tmp, false, false, false))
@@ -3452,21 +3537,21 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
           !vemit_stage_src(vc, cc, bit_src2_ranges, ARRAY_SIZE(bit_src2_ranges), &s1))
          return false;
 
-      /* BIT_LUT32 truth table maps in0 = src0 (0xaaaaaaaa) and post-shift
-       * unit sh_c shifts the LUT output by src2.
+      /* Emit shipping BIT_LUT16 (0x38, BIT_NO_P0_LUT): LUT 0xcccc selects
+       * in1 = src1 (value) and post-shift unit sh_c shifts by src2 (shift_amt).
        */
       struct pco_volcanic_bit b = {
-         .use_lut32 = true,
+         .use_lut32 = false,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
          .mask_en = true,
          .src_sel = 3,
-         .lut = 0xaaaaaaaaU,
+         .lut = 0x0000ccccU,
          .sh_c = sh_c,
          .dst0 = dst,
          .dst1 = pco_vreg_none(),
-         .src0 = s0,
-         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src1 = s0,
          .src2 = s1,
          .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
       };
