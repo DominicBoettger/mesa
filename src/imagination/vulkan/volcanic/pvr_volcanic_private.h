@@ -154,8 +154,13 @@ enum pvr_volcanic_cdm_bisect_mode {
    PVR_VOLCANIC_CDM_BISECT_NOP_USC,
    PVR_VOLCANIC_CDM_BISECT_NOP_USC_T6,
    PVR_VOLCANIC_CDM_BISECT_MIN_DMA_ST,
-   PVR_VOLCANIC_CDM_BISECT_REG_DUMP,
-   PVR_VOLCANIC_CDM_BISECT_REG_DUMP_CS,
+   PVR_VOLCANIC_CDM_BISECT_DUMP_VI0,
+   PVR_VOLCANIC_CDM_BISECT_DUMP_VI1,
+   PVR_VOLCANIC_CDM_BISECT_DUMP_VI2,
+   PVR_VOLCANIC_CDM_BISECT_DUMP_CF0,
+   PVR_VOLCANIC_CDM_BISECT_DUMP_CF1,
+   PVR_VOLCANIC_CDM_BISECT_DUMP_SH0,
+   PVR_VOLCANIC_CDM_BISECT_DUMP_CS0,
    PVR_VOLCANIC_CDM_BISECT_FULL_8000,
 };
 
@@ -181,10 +186,20 @@ pvr_volcanic_get_cdm_bisect_mode(void)
       return PVR_VOLCANIC_CDM_BISECT_NOP_USC_T6;
    if (strcmp(env, "min_dma_st") == 0)
       return PVR_VOLCANIC_CDM_BISECT_MIN_DMA_ST;
-   if (strcmp(env, "reg_dump") == 0)
-      return PVR_VOLCANIC_CDM_BISECT_REG_DUMP;
-   if (strcmp(env, "reg_dump_cs") == 0)
-      return PVR_VOLCANIC_CDM_BISECT_REG_DUMP_CS;
+   if (strcmp(env, "dump_vi0") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_DUMP_VI0;
+   if (strcmp(env, "dump_vi1") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_DUMP_VI1;
+   if (strcmp(env, "dump_vi2") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_DUMP_VI2;
+   if (strcmp(env, "dump_cf0") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_DUMP_CF0;
+   if (strcmp(env, "dump_cf1") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_DUMP_CF1;
+   if (strcmp(env, "dump_sh0") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_DUMP_SH0;
+   if (strcmp(env, "dump_cs0") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_DUMP_CS0;
    if (strcmp(env, "full_8000") == 0)
       return PVR_VOLCANIC_CDM_BISECT_FULL_8000;
    return PVR_VOLCANIC_CDM_BISECT_FULL;
@@ -210,10 +225,20 @@ pvr_volcanic_cdm_bisect_mode_name(enum pvr_volcanic_cdm_bisect_mode mode)
       return "nop_usc_t6";
    case PVR_VOLCANIC_CDM_BISECT_MIN_DMA_ST:
       return "min_dma_st";
-   case PVR_VOLCANIC_CDM_BISECT_REG_DUMP:
-      return "reg_dump";
-   case PVR_VOLCANIC_CDM_BISECT_REG_DUMP_CS:
-      return "reg_dump_cs";
+   case PVR_VOLCANIC_CDM_BISECT_DUMP_VI0:
+      return "dump_vi0";
+   case PVR_VOLCANIC_CDM_BISECT_DUMP_VI1:
+      return "dump_vi1";
+   case PVR_VOLCANIC_CDM_BISECT_DUMP_VI2:
+      return "dump_vi2";
+   case PVR_VOLCANIC_CDM_BISECT_DUMP_CF0:
+      return "dump_cf0";
+   case PVR_VOLCANIC_CDM_BISECT_DUMP_CF1:
+      return "dump_cf1";
+   case PVR_VOLCANIC_CDM_BISECT_DUMP_SH0:
+      return "dump_sh0";
+   case PVR_VOLCANIC_CDM_BISECT_DUMP_CS0:
+      return "dump_cs0";
    case PVR_VOLCANIC_CDM_BISECT_FULL_8000:
       return "full_8000";
    case PVR_VOLCANIC_CDM_BISECT_FULL:

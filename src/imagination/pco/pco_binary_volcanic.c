@@ -2468,11 +2468,13 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
  *  - unset / "cf" (default): Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
  *  - "cf_d0":                Bank 6 (CF) + Desched-Fence D0 (sf=1, fs=1) -> 0x4003a8ca 0x80000808
  *  - "cs":                   Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a
+ *  - "zero":                 Diagnostic isolation -> SC0 (0x84028e0f) + IMUL fw=0
  */
 enum pco_volcanic_wgid_mode {
    PCO_VOLCANIC_WGID_CF_W0 = 0,
    PCO_VOLCANIC_WGID_CF_D0 = 1,
    PCO_VOLCANIC_WGID_CS_W0 = 2,
+   PCO_VOLCANIC_WGID_ZERO = 3,
 };
 
 static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
@@ -2484,6 +2486,8 @@ static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
       return PCO_VOLCANIC_WGID_CF_D0;
    if (strcmp(env, "cs") == 0)
       return PCO_VOLCANIC_WGID_CS_W0;
+   if (strcmp(env, "zero") == 0)
+      return PCO_VOLCANIC_WGID_ZERO;
    return PCO_VOLCANIC_WGID_CF_W0;
 }
 
@@ -2529,16 +2533,22 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
       return true;
 
    case PCO_REG_CLASS_COEFF:
-      if (vc->shader->stage == MESA_SHADER_COMPUTE &&
-          vget_wgid_mode() == PCO_VOLCANIC_WGID_CS_W0) {
-         if (ref.val > 1023)
-            return false;
-         *out = pco_vreg(PCO_VOLCANIC_BANK_CS, (uint16_t)ref.val);
-      } else {
-         if (ref.val > 131)
-            return false;
-         *out = pco_vreg(PCO_VOLCANIC_BANK_CF, (uint16_t)ref.val);
+      if (vc->shader->stage == MESA_SHADER_COMPUTE) {
+         const enum pco_volcanic_wgid_mode wmode = vget_wgid_mode();
+         if (wmode == PCO_VOLCANIC_WGID_ZERO) {
+            *out = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+            return true;
+         }
+         if (wmode == PCO_VOLCANIC_WGID_CS_W0) {
+            if (ref.val > 1023)
+               return false;
+            *out = pco_vreg(PCO_VOLCANIC_BANK_CS, (uint16_t)ref.val);
+            return true;
+         }
       }
+      if (ref.val > 131)
+         return false;
+      *out = pco_vreg(PCO_VOLCANIC_BANK_CF, (uint16_t)ref.val);
       return true;
 
    case PCO_REG_CLASS_SLOT:
