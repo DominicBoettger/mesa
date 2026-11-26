@@ -102,6 +102,44 @@ uint32_t pvr_volcanic_pack_cdm_terminate(void)
    return word;
 }
 
+void pvr_volcanic_pack_cdm_fence_kernel(pvr_dev_addr_t pds_data_offset,
+                                        pvr_dev_addr_t pds_code_offset,
+                                        uint32_t pds_data_size_chunks,
+                                        uint32_t dwords_out[static 8])
+{
+   /* Volcanic CDM non-terminating PDS fence block emitted immediately before
+    * the dealloc-fence-and-terminate block: block_type=3 (COMPUTE_KERNEL_EXT),
+    * pds_seq_dep (BIT(27)), event_object_present=0, sd_type=PDS,
+    * usc_common_shared=0, usc_target=ALL, 1x1x1 workgroup, max_instances=1.
+    */
+   const struct pvr_volcanic_cdm_kernel_info info = {
+      .use_ext_block_type = true,
+      .indirect_present = false,
+      .event_object_present = false,
+      .pds_seq_dep = true,
+      .wg_mode = 0U,
+      .usc_unified_size = 0U,
+      .pds_temp_size = 0U,
+      .pds_data_size = pds_data_size_chunks,
+      .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL,
+      .pds_data_addr = pds_data_offset,
+      .pds_code_addr = pds_code_offset,
+      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_PDS,
+      .usc_common_shared = false,
+      .workgroup_x = 0U,
+      .workgroup_y = 0U,
+      .workgroup_z = 0U,
+      .max_instances = 1U,
+      .event_type = 0U,
+      .usc_common_size = 0U,
+      .workgroup_size_x = 1U,
+      .workgroup_size_y = 1U,
+      .workgroup_size_z = 1U,
+   };
+
+   pvr_volcanic_pack_cdm_kernel(&info, dwords_out);
+}
+
 void pvr_volcanic_pack_cdm_terminate_kernel(pvr_dev_addr_t pds_data_offset,
                                             pvr_dev_addr_t pds_code_offset,
                                             uint32_t pds_data_size_chunks,
@@ -357,9 +395,9 @@ void pvr_volcanic_emit_compute_pds(
          swizzles[slot] |= src_comp << (lane * 2U);
       }
 
-      /* Skip coefficient-update phase when IF1 == 0 (normal instance task). */
+      /* Skip coefficient-update phase (wg_writes DOUTWs + HALT) when IF1 == 0. */
       prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_bra(
-         true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)(1U + wg_writes));
+         true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)(2U + wg_writes));
 
       for (uint32_t i = 0U; i < wg_writes; i++) {
          const bool is_last = (i + 1U == wg_writes);
@@ -370,14 +408,16 @@ void pvr_volcanic_emit_compute_pds(
             swizzles[i],
             VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
             is_last);
-         /* BIT(26) (end) in Volcanic PDS DOUT* halts the PDS program; only
-          * DOUTW_SRC1[31] (is_last) marks the final Common Store write. Keep
-          * end=false here so Task 0 (IF1=1, IF0=1) continues to local_id DOUTW
-          * and DOUTU instead of halting early.
+         /* The final Common Store DOUTW sets end=1 because it is immediately
+          * followed by the unconditional HALT terminating the IF1=1
+          * coefficient-update pass.
           */
          prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
-            false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
+            false, is_last, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
       }
+
+      /* Terminate the IF1=1 coefficient-update pass before local_id DOUTW. */
+      prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_halt(false);
    }
 
    if (info->has_local_id) {
@@ -395,8 +435,10 @@ void pvr_volcanic_emit_compute_pds(
          false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
    }
 
-   /* Predicated on IF0 (default predicate), followed by unconditional HALT. */
-   prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutu(true, true, 0U, 2U);
+   /* Predicated on IF0 (cc=1); Volcanic requires end=0 when DOUTU.cc != HALT.cc,
+    * followed by an unconditional HALT.
+    */
+   prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutu(true, false, 0U, 2U);
    prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_halt(false);
 
    prog_out->code_size_dw = pc;

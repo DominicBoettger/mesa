@@ -149,6 +149,19 @@ int main(void)
    assert(fence_data[0] == 1U && fence_data[1] == 0U &&
           fence_data[2] == 0U && fence_data[3] == 0U);
 
+   uint32_t fence_k[8] = { 0 };
+   pvr_volcanic_pack_cdm_fence_kernel(
+      PVR_DEV_ADDR(UINT64_C(0x1000)),
+      PVR_DEV_ADDR(UINT64_C(0x1010)),
+      1U,
+      fence_k);
+   assert(fence_k[0] == 0xc8000002U);
+   assert(fence_k[1] == 0x00001004U);
+   assert(fence_k[2] == 0x00001010U);
+   assert(fence_k[3] == 0U && fence_k[4] == 0U && fence_k[5] == 0U);
+   assert(fence_k[6] == 0x02000000U);
+   assert(fence_k[7] == 0U);
+
    uint32_t term_k[8] = { 0 };
    pvr_volcanic_pack_cdm_terminate_kernel(
       PVR_DEV_ADDR(UINT64_C(0x1000)),
@@ -207,7 +220,7 @@ int main(void)
    };
    struct pvr_volcanic_compute_pds_prog cpds_prog = { 0 };
    pvr_volcanic_emit_compute_pds(&cpds_info, &cpds_prog);
-   assert(cpds_prog.code_size_dw == 5U);
+   assert(cpds_prog.code_size_dw == 6U);
    assert(cpds_prog.data_size_dw == 8U);
    assert(cpds_prog.temps_used == 2U);
    assert(cpds_prog.data[0] == (uint32_t)(doutu & 0xffffffffU));
@@ -215,14 +228,12 @@ int main(void)
    assert(cpds_prog.data[2] == 0U);
    assert(cpds_prog.data[3] == 0x90000347U); /* wg.xyz -> cf0..2 (COMMON, last=1) */
    assert(cpds_prog.data[4] == 0x80000001U); /* local_id -> vi0 (UNIFIED, last=1) */
-   assert(cpds_prog.code[0] == 0xdcb40002U); /* BRA !IF1, +2 */
-   assert(cpds_prog.code[1] ==
-          (0xf0000001U | (3U << 11) | (0x60U << 3))); /* DOUTW end=0 wg */
-   assert(cpds_prog.code[2] ==
-          (0xf0000001U | (4U << 11) | (0x60U << 3))); /* DOUTW end=0 local */
-   assert(cpds_prog.code[3] ==
-          (0xfc000002U | (2U << 11) | (0U << 3))); /* DOUTU cc=1 end=1 */
-   assert(cpds_prog.code[4] == 0xd2800000U); /* HALT */
+   assert(cpds_prog.code[0] == 0xdcb40003U); /* BRA !IF1, +3 */
+   assert(cpds_prog.code[1] == 0xf4001b01U); /* DOUTW end=1 wg */
+   assert(cpds_prog.code[2] == 0xd2800000U); /* HALT */
+   assert(cpds_prog.code[3] == 0xf0002301U); /* DOUTW end=0 local */
+   assert(cpds_prog.code[4] == 0xf8001002U); /* DOUTU cc=1 end=0 */
+   assert(cpds_prog.code[5] == 0xd2800000U); /* HALT */
 
    /* 3. Volcanic TEXSTATE 32K (15b w/h), raw byte VA, smpcnt[7:6], WORD3, SAMPLER_WORD1. */
    const struct pvr_volcanic_tex_image_info tinfo = {

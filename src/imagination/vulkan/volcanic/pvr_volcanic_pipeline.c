@@ -246,7 +246,7 @@ static VkResult pvr_volcanic_upload_compute_pds(
       pipeline->compute.entry_offset);
 
    pds_info.doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
-      usc_exec_offset, pipeline->compute.usc_temps, false, false, false);
+      usc_exec_offset, pipeline->compute.usc_temps, true, false, false);
 
    pvr_volcanic_emit_compute_pds(&pds_info, &pds_prog);
 

@@ -182,19 +182,28 @@ VkResult PVR_PER_ARCH(csb_emit_terminate)(struct pvr_csb *csb)
 
       /* On Volcanic DXT-48-1536, block_type=2 (0x80000000) is STREAM_RETURN
        * (pops from CDM Stack State CR 0x0598), NOT STREAM_TERMINATE. Primary
-       * CDM streams terminate via an 8-dword COMPUTE_KERNEL_EXT (block_type=3)
-       * + BIT(28) dealloc-fence-and-terminate block.
+       * CDM streams emit a non-terminating PDS fence block (block_type=3,
+       * event_object_present=0, usc_common_shared=0) immediately followed by
+       * an 8-dword COMPUTE_KERNEL_EXT (block_type=3) + BIT(28)
+       * dealloc-fence-and-terminate block.
        */
       assert(fence->pvr_bo != NULL);
 
+      const pvr_dev_addr_t fence_data = PVR_DEV_ADDR(fence->data_offset);
+      const pvr_dev_addr_t fence_code = PVR_DEV_ADDR(fence->code_offset);
+      const uint32_t fence_data_chunks = DIV_ROUND_UP(fence->data_size, 4U);
+
       pvr_csb_set_relocation_mark(csb);
-      uint32_t *dwords = pvr_arch_csb_alloc_dwords(csb, 8U);
+      uint32_t *dwords = pvr_arch_csb_alloc_dwords(csb, 16U);
       if (dwords) {
-         pvr_volcanic_pack_cdm_terminate_kernel(
-            PVR_DEV_ADDR(fence->data_offset),
-            PVR_DEV_ADDR(fence->code_offset),
-            DIV_ROUND_UP(fence->data_size, 4U),
-            dwords);
+         pvr_volcanic_pack_cdm_fence_kernel(fence_data,
+                                            fence_code,
+                                            fence_data_chunks,
+                                            dwords);
+         pvr_volcanic_pack_cdm_terminate_kernel(fence_data,
+                                                fence_code,
+                                                fence_data_chunks,
+                                                dwords + 8U);
       }
       pvr_csb_clear_relocation_mark(csb);
       return pvr_csb_get_status(csb);
