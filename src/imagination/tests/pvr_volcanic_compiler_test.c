@@ -1039,7 +1039,7 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       }
    }
 
-   /* 5. Shipping DXT-48-1536 MOV vectors (decode r0 -> r4 + round-trip). */
+   /* 5. Shipping DXT-48-1536 MOV vectors (conv_fmt 10b & idx_mod 11b bit-exact). */
    {
       const uint32_t mov2[2] = { 0x408381caU, 0x80531200U };
       struct pco_volcanic_mov m, dec;
@@ -1047,12 +1047,26 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       assert(pco_volcanic_decode_mov(mov2, 2, &m, &dlen) && dlen == 2U);
       assert(m.src.bank == PCO_VOLCANIC_BANK_TEMP && m.src.index == 0U);
       assert(m.dst.bank == PCO_VOLCANIC_BANK_TEMP && m.dst.index == 4U);
+      assert(m.conv_fmt.bank == PCO_VOLCANIC_BANK_IMM && m.conv_fmt.index == 85U);
+      assert(m.idx_mod.bank == PCO_VOLCANIC_BANK_IMM && m.idx_mod.index == 0U);
       uint32_t re[4] = { 0 };
       unsigned elen = pco_volcanic_encode_mov(&m, re);
-      assert(elen >= 1U && elen <= 4U);
+      assert(elen == 2U && re[1] == mov2[1]);
       assert(pco_volcanic_decode_mov(re, elen, &dec, &dlen) && dlen == elen);
       assert(dec.src.bank == PCO_VOLCANIC_BANK_TEMP && dec.src.index == 0U);
       assert(dec.dst.bank == PCO_VOLCANIC_BANK_TEMP && dec.dst.index == 4U);
+      assert(dec.conv_fmt.bank == PCO_VOLCANIC_BANK_IMM && dec.conv_fmt.index == 85U);
+      assert(dec.idx_mod.bank == PCO_VOLCANIC_BANK_IMM && dec.idx_mod.index == 0U);
+
+      /* Non-zero pack conversion (IMM 50 = U32 pack) round-trip. */
+      struct pco_volcanic_mov mpck = m;
+      mpck.conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 50U);
+      mpck.idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U);
+      elen = pco_volcanic_encode_mov(&mpck, re);
+      assert(elen >= 2U && elen <= 4U);
+      assert(pco_volcanic_decode_mov(re, elen, &dec, &dlen) && dlen == elen);
+      assert(dec.conv_fmt.bank == PCO_VOLCANIC_BANK_IMM && dec.conv_fmt.index == 50U);
+      assert(dec.idx_mod.bank == PCO_VOLCANIC_BANK_IMM && dec.idx_mod.index == 0U);
    }
 
    /* 6. Shipping DXT-48-1536 DMA LD & ST vectors + all 11 ATOM32 ops + SH alignment. */
@@ -1340,6 +1354,50 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                                       sz / sizeof(uint32_t),
                                       NULL, &saw_ld, &saw_st, NULL, NULL);
       assert(saw_ld && saw_st);
+      ralloc_free(b.shader);
+   }
+
+   /* 2c. PCO_OP_SHIFT (SHR -> BIT_LUT32): verify lut=0xaaaaaaaa (in0=src0),
+    *     src0=value, src1=sc0, src2=shift_amt (regression for iadd_sg vi0 >> 7).
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_compute_shr_bit");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 128;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *shr = nir_ushr_imm(&b, tid, 7);
+      nir_def *addr = nir_vec2(&b, nir_imm_int(&b, 0x48000), nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, shr, addr, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned num_dw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(words, num_dw, NULL, NULL, NULL, NULL, NULL);
+
+      bool saw_valid_lsr = false;
+      for (unsigned off = 0; off < num_dw; ) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         unsigned len = pco_volcanic_packet_len(words + off, num_dw - off);
+         if (fam == PCO_VOLCANIC_FAM_BIT_LUT32) {
+            struct pco_volcanic_bit bit_dec;
+            assert(pco_volcanic_decode_bit(words + off, num_dw - off, &bit_dec, NULL));
+            if (bit_dec.sh_c == 3U) {
+               assert(bit_dec.lut == 0xaaaaaaaaU);
+               assert(bit_dec.src1.bank == PCO_VOLCANIC_BANK_SC && bit_dec.src1.index == 0U);
+               assert(bit_dec.src2.bank == PCO_VOLCANIC_BANK_SC && bit_dec.src2.index == 59U);
+               saw_valid_lsr = true;
+            }
+         }
+         off += len;
+      }
+      assert(saw_valid_lsr);
       ralloc_free(b.shader);
    }
 

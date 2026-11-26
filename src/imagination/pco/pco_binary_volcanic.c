@@ -1322,17 +1322,17 @@ static const struct vslot_range mov_idxaddr_ranges[] = {
 };
 
 static const struct vslot_range mov_convfmt_ranges[] = {
+   { PCO_VOLCANIC_BANK_SH,   0x000, 511 },
+   { PCO_VOLCANIC_BANK_IMM,  0x200, 255 },
+   { PCO_VOLCANIC_BANK_SLOT, 0x300,  15 },
+};
+
+static const struct vslot_range mov_idxmod_ranges[] = {
    { PCO_VOLCANIC_BANK_IMM,  0x000, 1023 },
    { PCO_VOLCANIC_BANK_SH,   0x400,  511 },
    { PCO_VOLCANIC_BANK_TEMP, 0x600,  255 },
    { PCO_VOLCANIC_BANK_VI,   0x700,  127 },
    { PCO_VOLCANIC_BANK_SLOT, 0x780,   15 },
-};
-
-static const struct vslot_range mov_idxmod_ranges[] = {
-   { PCO_VOLCANIC_BANK_SH,   0x000, 511 },
-   { PCO_VOLCANIC_BANK_IMM,  0x200, 255 },
-   { PCO_VOLCANIC_BANK_SLOT, 0x300,  15 },
 };
 
 static const struct vslot_range mov_bstlen_ranges[] = {
@@ -1350,11 +1350,11 @@ static const struct vbit_pos mov_dst_bits[11] = {
 static const struct vbit_pos mov_idxaddr_bits[15] = {
    {0,27}, {0,26}, {0,28}, {1,0}, {1,2}, {1,6}, {1,8}, {1,14}, {1,23}, {1,1}, {1,30}, {0,6}, {0,15}, {0,16}, {0,17},
 };
-static const struct vbit_pos mov_convfmt_bits[11] = {
-   {2,23}, {2,10}, {2,24}, {2,25}, {2,26}, {2,27}, {2,11}, {2,28}, {2,29}, {2,30}, {2,12},
-};
-static const struct vbit_pos mov_idxmod_bits[10] = {
+static const struct vbit_pos mov_convfmt_bits[10] = {
    {1,22}, {1,4}, {1,17}, {1,21}, {1,12}, {2,3}, {1,16}, {2,8}, {2,9}, {2,5},
+};
+static const struct vbit_pos mov_idxmod_bits[11] = {
+   {2,23}, {2,10}, {2,24}, {2,25}, {2,26}, {2,27}, {2,11}, {2,28}, {2,29}, {2,30}, {2,12},
 };
 static const struct vbit_pos mov_bstlen_bits[10] = {
    {1,11}, {1,25}, {1,20}, {2,16}, {2,17}, {2,18}, {2,19}, {2,20}, {2,21}, {2,22},
@@ -1395,8 +1395,8 @@ unsigned pco_volcanic_encode_mov(const struct pco_volcanic_mov *in,
    vbits_put(w, mov_src_bits, 12, s);
    vbits_put(w, mov_dst_bits, 11, d);
    vbits_put(w, mov_idxaddr_bits, 15, ia);
-   vbits_put(w, mov_convfmt_bits, 11, cf);
-   vbits_put(w, mov_idxmod_bits, 10, im);
+   vbits_put(w, mov_convfmt_bits, 10, cf);
+   vbits_put(w, mov_idxmod_bits, 11, im);
    vbits_put(w, mov_bstlen_bits, 10, bl);
 
    return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_MOV, w, 1, out);
@@ -1432,9 +1432,9 @@ bool pco_volcanic_decode_mov(const uint32_t *words,
        !vslot_decode(mov_idxaddr_ranges, ARRAY_SIZE(mov_idxaddr_ranges),
                      vbits_get(w, mov_idxaddr_bits, 15), &out->idx_addr) ||
        !vslot_decode(mov_convfmt_ranges, ARRAY_SIZE(mov_convfmt_ranges),
-                     vbits_get(w, mov_convfmt_bits, 11), &out->conv_fmt) ||
+                     vbits_get(w, mov_convfmt_bits, 10), &out->conv_fmt) ||
        !vslot_decode(mov_idxmod_ranges, ARRAY_SIZE(mov_idxmod_ranges),
-                     vbits_get(w, mov_idxmod_bits, 10), &out->idx_mod) ||
+                     vbits_get(w, mov_idxmod_bits, 11), &out->idx_mod) ||
        !vslot_decode(mov_bstlen_ranges, ARRAY_SIZE(mov_bstlen_ranges),
                      vbits_get(w, mov_bstlen_bits, 10), &out->bst_len))
       return false;
@@ -3412,20 +3412,23 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       }
 
       if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s0) ||
-          !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s1))
+          !vemit_stage_src(vc, cc, bit_src2_ranges, ARRAY_SIZE(bit_src2_ranges), &s1))
          return false;
 
+      /* BIT_LUT32 truth table maps in0 = src0 (0xaaaaaaaa) and post-shift
+       * unit sh_c shifts the LUT output by src2.
+       */
       struct pco_volcanic_bit b = {
          .use_lut32 = true,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
-         .lut = 0xccccccccU,
+         .lut = 0xaaaaaaaaU,
          .sh_c = sh_c,
          .dst0 = dst,
          .dst1 = pco_vreg_none(),
          .src0 = s0,
-         .src1 = s1,
-         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = s1,
          .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
       };
       if (!vemit_bit(vc, b))
