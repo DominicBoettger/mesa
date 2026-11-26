@@ -404,20 +404,23 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          uint32_t min_dma_st_usc[16];
          unsigned min_dma_st_bytes = 0U;
          if (use_min_dma_st) {
-            /* Minimal 4-instruction (11-dword = 44 B) clean-room SSBO store shader
+            /* Minimal 4-instruction (11-dword = 44 B) clean-room SSBO store shader v2
              * (zero COND/BR/BIT_LUT32/LIMM/cs0; writes 1..128 to ssbo[0..127]):
-             *   1. INT.IMUL r1 = sr14 * sc61(4)   (U32, opfmt=4)
-             *   2. INT.IADD r2 = sr14 + sc33(1)   (U32, opfmt=4)
+             *   1. INT.MUL  r1 = sr14 * sc61(4)   (alu_op=0, dst_fmt=U32, dest_mask=1)
+             *   2. INT.ADD  r2 = sr14 + sc33(1)   (alu_op=1, src2=sc33, dst_fmt=U32, dest_mask=1)
              *   3. DMA.ST   *(uint32_t *)(sh0:sh1 + r1) = r2 (4B, SF=4, fset=0, bypass+coh)
              *   4. CTRL.END fence_wait=1 (0x8000071c)
              */
             unsigned off = 0U;
             struct pco_volcanic_int imul = {
-               .op = PCO_VOLCANIC_INT_IMUL,
+               .op = PCO_VOLCANIC_INT_TEST_NONE,
                .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
                .cc = PCO_VOLCANIC_CC_ALWAYS,
                .sf = PCO_VOLCANIC_SF_NONE,
-               .res_fmt = PCO_VOLCANIC_INT_RES_32,
+               .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
+               .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .dest_mask = true,
+               .pred_out_en = false,
                .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
                .dst1 = pco_vreg_none(),
                .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
@@ -426,25 +429,28 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
                .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
                .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-               .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
                .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
             };
             off += pco_volcanic_encode_int(&imul, min_dma_st_usc + off);
 
             struct pco_volcanic_int iadd = {
-               .op = PCO_VOLCANIC_INT_IADD,
+               .op = PCO_VOLCANIC_INT_TEST_NONE,
                .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
                .cc = PCO_VOLCANIC_CC_ALWAYS,
                .sf = PCO_VOLCANIC_SF_NONE,
-               .res_fmt = PCO_VOLCANIC_INT_RES_32,
+               .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+               .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .dest_mask = true,
+               .pred_out_en = false,
                .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
                .dst1 = pco_vreg_none(),
                .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
-               .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 33), /* 1 */
-               .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+               .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+               .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 33), /* 1 */
                .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
                .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-               .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
                .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
                .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
             };

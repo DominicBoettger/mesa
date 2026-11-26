@@ -1033,10 +1033,58 @@ static void test_volcanic_isa_roundtrip_vectors(void)
          assert(elen >= 1U && elen <= 4U);
          assert(pco_volcanic_decode_int(re, elen, &dec, &dlen) && dlen == elen);
          assert(dec.op == in.op && dec.alu_mode == in.alu_mode &&
+                dec.res_fmt == in.res_fmt && dec.dst_fmt == in.dst_fmt &&
+                dec.dest_mask == in.dest_mask && dec.pred_out_en == in.pred_out_en &&
                 dec.dst0.bank == in.dst0.bank && dec.dst0.index == in.dst0.index &&
                 dec.src0.bank == in.src0.bank && dec.src0.index == in.src0.index &&
                 dec.src1.bank == in.src1.bank && dec.src1.index == in.src1.index);
       }
+
+      /* Bit-exact Volcanic INT ALU (IMUL32/IADD32) + ICMP regression vectors. */
+      struct pco_volcanic_int imul32 = {
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 61),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      };
+      uint32_t re[4] = { 0 };
+      assert(pco_volcanic_encode_int(&imul32, re) == 3U);
+      assert(re[0] == 0x011bc0a0U && re[1] == 0x01d08130U && re[2] == 0x800c0a98U);
+
+      struct pco_volcanic_int iadd32 = {
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 33),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      };
+      assert(pco_volcanic_encode_int(&iadd32, re) == 3U);
+      assert(re[0] == 0x015320a0U && re[1] == 0x01900611U && re[2] == 0x800c0a98U);
    }
 
    /* 5. Shipping DXT-48-1536 MOV vectors (conv_fmt 10b & idx_mod 11b bit-exact). */
@@ -1446,9 +1494,17 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                 saw_uncached_st = true;
              }
           } else if (fam == PCO_VOLCANIC_FAM_INT) {
-             /* Hardware INT opfmt bit2 (W2[18]) must be 1 for U32/S32/U64/S64. */
-             if (len >= 3U)
-                assert((words[off + 2U] & (1U << 18)) != 0U);
+             struct pco_volcanic_int int_dec;
+             assert(pco_volcanic_decode_int(words + off, num_dw - off, &int_dec, NULL));
+             /* Hardware INT dst_fmt bit2 (W2[18]) must be 1 for U32/S32. */
+             assert(int_dec.dst_fmt == PCO_VOLCANIC_INT_FMT_U32 ||
+                    int_dec.dst_fmt == PCO_VOLCANIC_INT_FMT_S32);
+             if (int_dec.pred_out_en) {
+                assert(!int_dec.dest_mask && int_dec.res_fmt == PCO_VOLCANIC_INT_ALU_MOV_TEST);
+                assert(int_dec.op >= 3U && int_dec.op <= 8U);
+             } else {
+                assert(int_dec.dest_mask && int_dec.op == PCO_VOLCANIC_INT_TEST_NONE);
+             }
           }
          off += len;
       }

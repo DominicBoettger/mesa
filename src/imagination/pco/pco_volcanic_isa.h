@@ -271,16 +271,27 @@ struct pco_volcanic_af32 {
 
 /* ---- ISA_INT (W0[3:0]=0x0) ---- */
 
+/** Secondary INT test/minmax opcode ({W0[8], W0[25], W1[26], W1[30]}).
+ *  Must be 0 (NONE) for all pure ALU ops (IMUL/IADD/IMAD/IMOV).
+ *  For 2-src ICMP (src0 cmp src1): EQ=3, GT=4, GTE=5, NEQ=6, LT=7, LTE=8.
+ */
 enum pco_volcanic_int_op {
    PCO_VOLCANIC_INT_IMOV = 0,
+   PCO_VOLCANIC_INT_TEST_NONE = 0,
    PCO_VOLCANIC_INT_IADD = 1,
    PCO_VOLCANIC_INT_IMUL = 2,
    PCO_VOLCANIC_INT_IMAD_OR_LT = 3,
+   PCO_VOLCANIC_INT_TEST_EQ = 3,
    PCO_VOLCANIC_INT_EQ_OR_MAX = 4,
+   PCO_VOLCANIC_INT_TEST_GT = 4,
    PCO_VOLCANIC_INT_IMAD_ALT_OR_NEQ = 5,
+   PCO_VOLCANIC_INT_TEST_GTE = 5,
    PCO_VOLCANIC_INT_GTE = 6,
+   PCO_VOLCANIC_INT_TEST_NEQ = 6,
    PCO_VOLCANIC_INT_IMAD64_OR_GT_OR_MIN = 7,
+   PCO_VOLCANIC_INT_TEST_LT = 7,
    PCO_VOLCANIC_INT_LTE = 8,
+   PCO_VOLCANIC_INT_TEST_LTE = 8,
    PCO_VOLCANIC_INT_MOV_OR_TIMER = 11,
 };
 
@@ -302,7 +313,12 @@ enum pco_volcanic_int_fmt {
    PCO_VOLCANIC_INT_FMT_S64 = 7,
 };
 
+/** Primary INT ALU operation ({W0[13], W1[3], W3[21]}). */
 enum pco_volcanic_int_res_fmt {
+   PCO_VOLCANIC_INT_ALU_MUL = 0,      /* src0 * src1 */
+   PCO_VOLCANIC_INT_ALU_ADD = 1,      /* src0 + src2 */
+   PCO_VOLCANIC_INT_ALU_MAD = 2,      /* src0 * src1 + src2 */
+   PCO_VOLCANIC_INT_ALU_MOV_TEST = 3, /* src0 / ICMP */
    PCO_VOLCANIC_INT_RES_8 = 0,
    PCO_VOLCANIC_INT_RES_16 = 1,
    PCO_VOLCANIC_INT_RES_32 = 2,
@@ -312,14 +328,17 @@ enum pco_volcanic_int_res_fmt {
 };
 
 struct pco_volcanic_int {
-   enum pco_volcanic_int_op op;
+   enum pco_volcanic_int_op op;       /* test/minmax sub-op (0 for pure ALU) */
    enum pco_volcanic_int_alu_mode alu_mode;
    enum pco_volcanic_cc cc;
    enum pco_volcanic_sf sf;
    uint8_t fence_wait;
    uint8_t fence_set;
    uint8_t movc;
-   enum pco_volcanic_int_res_fmt res_fmt;
+   enum pco_volcanic_int_res_fmt res_fmt; /* primary ALU op: 0=MUL,1=ADD,2=MAD,3=MOV/TEST */
+   enum pco_volcanic_int_fmt dst_fmt;     /* {W0[11], W1[12], W2[18]}: U8..S64 */
+   bool dest_mask;                        /* W1[20]: 1 for ALU dst0 write, 0 for pure ICMP */
+   bool pred_out_en;                      /* W1[18]: 1 for ICMP writing p0 */
    bool sat;
    bool carry_sel;
    uint8_t sub_mode;
