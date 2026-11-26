@@ -1587,12 +1587,14 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
 
       /* Regression: SSBO compute shader must:
        *  - never put SH in src0 of 32-bit ISA_INT (commute to src1 or stage),
+       *  - never read INTERNAL (i0..i1) in ICMP (pred_out_en=1),
+       *  - place non-zero SC immediates (e.g. sc33=+1) in src0 of IADD,
        *  - even-align every TEMP/SH-bank DMA addr_base,
        *  - emit zero unbalanced 0x8000101e CNDST,
        *  - terminate with CTRL.END fw=1 (0x8000071c) after DMA.ST,
        *  - emit zero unshipped BIT06 (0x06).
        */
-      bool saw_sh_in_src1 = false, saw_end_fw1 = false;
+      bool saw_sh_in_src1 = false, saw_end_fw1 = false, saw_sc33_in_src0 = false;
       for (unsigned off = 0; off < ssbo_dw; ) {
          enum pco_volcanic_family fam = pco_volcanic_classify_w0(ssbo_words[off]);
          unsigned len = pco_volcanic_packet_len(ssbo_words + off, ssbo_dw - off);
@@ -1613,6 +1615,16 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                if (i.src1.bank == PCO_VOLCANIC_BANK_SH)
                   saw_sh_in_src1 = true;
             }
+            if (i.pred_out_en) {
+               assert(i.src0.bank != PCO_VOLCANIC_BANK_INTERNAL);
+               assert(i.src1.bank != PCO_VOLCANIC_BANK_INTERNAL);
+            }
+            if (i.res_fmt == PCO_VOLCANIC_INT_ALU_ADD) {
+               assert(!(i.src1.bank == PCO_VOLCANIC_BANK_SC && i.src1.index != 0U &&
+                        i.src0.bank != PCO_VOLCANIC_BANK_SC));
+               if (i.src0.bank == PCO_VOLCANIC_BANK_SC && i.src0.index == 33U)
+                  saw_sc33_in_src0 = true;
+            }
          } else if (fam == PCO_VOLCANIC_FAM_DMA) {
             struct pco_volcanic_dma d;
             assert(pco_volcanic_decode_dma(ssbo_words + off, ssbo_dw - off, &d, NULL));
@@ -1622,7 +1634,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
          }
          off += len;
       }
-      assert(saw_sh_in_src1 && saw_end_fw1);
+      assert(saw_sh_in_src1 && saw_end_fw1 && saw_sc33_in_src0);
       ralloc_free(b.shader);
    }
 

@@ -2604,8 +2604,8 @@ static bool vemit_stage_int32_src0(struct vemit_ctx *vc,
 }
 
 /* Emit Volcanic ISA_INT 32-bit IADD (alu_op=0: dst = src0 + src1, src2=sc0).
- * Commutes SH operands into src1 (or stages src0 via IADD(sc0, shN)) so SH
- * never occupies src0 of a 32-bit U32/S32 ISA_INT instruction.
+ * Commutes SH operands into src1 (never src0) and non-zero SC immediates
+ * (e.g. sc33 = 1) into src0 to match DXT-48-1536 hardware register-bank rules.
  */
 static bool vemit_int_add(struct vemit_ctx *vc,
                           enum pco_volcanic_cc cc,
@@ -2618,7 +2618,9 @@ static bool vemit_int_add(struct vemit_ctx *vc,
                           bool b_neg,
                           bool b_abs)
 {
-   if (a.bank == PCO_VOLCANIC_BANK_SH && b.bank != PCO_VOLCANIC_BANK_SH) {
+   if ((a.bank == PCO_VOLCANIC_BANK_SH && b.bank != PCO_VOLCANIC_BANK_SH) ||
+       (b.bank == PCO_VOLCANIC_BANK_SC && b.index != 0U &&
+        a.bank != PCO_VOLCANIC_BANK_SC && a.bank != PCO_VOLCANIC_BANK_SH)) {
       struct pco_volcanic_reg tr = a; a = b; b = tr;
       bool tn = a_neg; a_neg = b_neg; b_neg = tn;
       bool ta = a_abs; a_abs = b_abs; b_abs = ta;
@@ -3015,9 +3017,32 @@ static bool vemit_compare_to_p0(struct vemit_ctx *vc,
    enum pco_volcanic_int_op iop;
    if (!vmap_tst_type_int_fmt(tst_type, &ifmt) || !vmap_int_cmp(tst_op, &iop))
       return false;
-   if (!vemit_stage_int32_src0(vc, cc, &s0) ||
-       !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s1))
+
+   /* Volcanic DXT-48-1536 ICMP (pred_out_en=1) must not read INTERNAL (i0..i1)
+    * or SH in src0 (reading i0 immediately after IADD fires a bogus carry on
+    * silicon). Stage disallowed banks into dedicated TEMP scratch registers.
+    */
+   if (s0.bank == PCO_VOLCANIC_BANK_SH || s0.bank == PCO_VOLCANIC_BANK_INTERNAL) {
+      struct pco_volcanic_reg tmp;
+      if (!vemit_get_even_temp_pair(vc, &tmp) ||
+          !vemit_reg_copy(vc, cc, tmp, s0, false, false, false))
+         return false;
+      s0 = tmp;
+   } else if (!vemit_stage_int32_src0(vc, cc, &s0)) {
       return false;
+   }
+   if (s1.bank == PCO_VOLCANIC_BANK_INTERNAL) {
+      struct pco_volcanic_reg pair;
+      if (!vemit_get_even_temp_pair(vc, &pair))
+         return false;
+      struct pco_volcanic_reg tmp = pco_vreg(PCO_VOLCANIC_BANK_TEMP,
+                                             (uint16_t)(pair.index + 1U));
+      if (!vemit_reg_copy(vc, cc, tmp, s1, false, false, false))
+         return false;
+      s1 = tmp;
+   } else if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s1)) {
+      return false;
+   }
 
    struct pco_volcanic_int cmp = {
       .op = iop,
@@ -3383,10 +3408,10 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
 
    case PCO_OP_ADD64_32: {
       /* (dest0, dest1) = (src0_lo, src1_hi) + src2_32
-       * Lower via silicon-proven 32-bit ISA_INT IADD (with SH commuted into
-       * src1) + ICMP(LT) + predicated IADD.p0 (zero unshipped BIT06 CPS, zero
-       * SH in 32-bit ISA_INT src0, and zero U64 IADD TEMP/INTERNAL src0/src2
-       * quirks).
+       * Lower via silicon-proven 32-bit ISA_INT IADD (SH in src1, SC33 in src0)
+       * + TEMP-sourced ICMP(LT) + predicated IADD.p0. Keep lo_tmp in TEMP
+       * (directly in d0 when non-aliasing, otherwise dedicated TEMP scratch)
+       * so ICMP never reads INTERNAL (i0).
        */
       if (!pco_ref_is_null(instr->src[3]))
          return false;
@@ -3399,14 +3424,24 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
           !vmap_ref(vc, instr->src[2], &s2))
          return false;
 
-      struct pco_volcanic_reg lo_tmp = vemit_alloc_int(vc);
+      bool d0_direct = (d0.bank == PCO_VOLCANIC_BANK_TEMP) &&
+                       !(d0.bank == s0.bank && d0.index == s0.index) &&
+                       !(d0.bank == s1.bank && d0.index == s1.index) &&
+                       !(d0.bank == d1.bank && d0.index == d1.index);
+      struct pco_volcanic_reg lo_tmp;
+      if (d0_direct) {
+         lo_tmp = d0;
+      } else {
+         if (!vemit_get_even_temp_pair(vc, &lo_tmp))
+            return false;
+      }
       if (!vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, lo_tmp,
                          s0, instr->src[0].neg, instr->src[0].abs,
                          s2, instr->src[2].neg, instr->src[2].abs))
          return false;
 
       if (d1.bank != PCO_VOLCANIC_BANK_NONE) {
-         /* carry = (lo_tmp < s0) unsigned */
+         /* carry = (lo_tmp < s0) unsigned; lo_tmp is guaranteed TEMP. */
          if (!vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32,
                                   PCO_TST_OP_MAIN_LESS, lo_tmp, false, false,
                                   s0, false, false))
@@ -3417,11 +3452,15 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
                   return false;
             }
             if (!vemit_int_add(vc, PCO_VOLCANIC_CC_P0, PCO_VOLCANIC_INT_FMT_U32,
-                               d1, d1, false, false,
-                               pco_vreg(PCO_VOLCANIC_BANK_SC, 33), false, false))
+                               d1, pco_vreg(PCO_VOLCANIC_BANK_SC, 33), false, false,
+                               d1, false, false))
                return false;
          } else {
-            struct pco_volcanic_reg carry = vemit_alloc_int(vc);
+            struct pco_volcanic_reg pair;
+            if (!vemit_get_even_temp_pair(vc, &pair))
+               return false;
+            struct pco_volcanic_reg carry = pco_vreg(PCO_VOLCANIC_BANK_TEMP,
+                                                     (uint16_t)(pair.index + 1U));
             if (!vemit_cps(vc, cc, carry, pco_vreg(PCO_VOLCANIC_BANK_SC, 33), /* 1 */
                            pco_vreg(PCO_VOLCANIC_BANK_SC, 0)))
                return false;
@@ -3430,7 +3469,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
                return false;
          }
       }
-      if (d0.bank != PCO_VOLCANIC_BANK_NONE) {
+      if (d0.bank != PCO_VOLCANIC_BANK_NONE &&
+          (d0.bank != lo_tmp.bank || d0.index != lo_tmp.index)) {
          if (!vemit_reg_copy(vc, cc, d0, lo_tmp, false, false, false))
             return false;
       }
