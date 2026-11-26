@@ -2209,6 +2209,8 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
 {
    if (d.fence_wait == 0)
       d.fence_wait = vemit_consume_wait(vc);
+   if (d.fence_wait == 0)
+      d.fence_wait = 1U;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_dma(&d, w);
    return vemit_append_words(vc, w, len);
@@ -2254,15 +2256,16 @@ static struct pco_volcanic_reg vemit_alloc_int(struct vemit_ctx *vc)
    return pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
 }
 
-/* Lazily reserve a dedicated even-aligned TEMP pair (r_even, r_even+1) above
- * the PCO-allocated temp range for native U64 IADD and even-aligned DMA base
- * addresses, updating shader->data.common.temps so DOUTU_SRC0.temps covers it.
+/* Lazily reserve a dedicated quad-aligned (reg % 4 == 0) TEMP pair
+ * (r_quad, r_quad+1) above the PCO-allocated temp range for native U64 IADD
+ * and 64-bit DMA TEMP address pairs, updating shader->data.common.temps so
+ * DOUTU_SRC0.temps covers it.
  */
 static bool vemit_get_even_temp_pair(struct vemit_ctx *vc,
                                      struct pco_volcanic_reg *out)
 {
    if (vc->even_temp_scratch == UINT16_MAX) {
-      unsigned base = (vc->shader->data.common.temps + 1U) & ~1U;
+      unsigned base = (vc->shader->data.common.temps + 3U) & ~3U;
       if (base + 1U > 255U)
          return false;
       vc->even_temp_scratch = (uint16_t)base;
@@ -2808,12 +2811,15 @@ static bool vemit_reg_copy(struct vemit_ctx *vc,
          return vemit_mov_simple(vc, cc, dst, src, 0);
    }
 
-   /* SH/SC -> TEMP copies use bitwise FOP.FMOV (op=8, d1=NONE, s0=sc0, s1=sc0,
-    * s2=src, sf=NONE) so 32-bit ISA_INT IADD never takes SC in src0 when
-    * writing a TEMP register on DXT-48-1536 hardware.
+   /* TEMP/SH/SC -> TEMP copies use bitwise FOP.FMOV (op=8, d1=NONE, s0=sc0,
+    * s1=sc0, s2=src, sf=NONE) — a 1-dword instruction for TEMP->TEMP — so
+    * 32-bit ISA_INT IADD is never used for register-to-register copies or with
+    * SC in src0 when writing a TEMP register on DXT-48-1536 hardware.
     */
    if (dst.bank == PCO_VOLCANIC_BANK_TEMP &&
-       (src.bank == PCO_VOLCANIC_BANK_SH || src.bank == PCO_VOLCANIC_BANK_SC)) {
+       (src.bank == PCO_VOLCANIC_BANK_TEMP ||
+        src.bank == PCO_VOLCANIC_BANK_SH ||
+        src.bank == PCO_VOLCANIC_BANK_SC)) {
       return vemit_fmov_raw(vc, cc, dst, src, false, false, false);
    }
 
@@ -3168,42 +3174,15 @@ static bool vemit_cps(struct vemit_ctx *vc,
    return vemit_bit(vc, cps);
 }
 
-/* Stage a TEMP register into INTERNAL0 (i0) via shipping 2-dword BIT_LUT16
- * (0x38): mask_en=true (W1[11]=1 hardware default unmasked), tst_op0=2,
- * src_sel=3, lut=0x0000cccc (selects in1=src1), sh_c=0, src0/2/3=sc0.
- */
-static bool vemit_bit38_mov_to_i0(struct vemit_ctx *vc,
-                                  enum pco_volcanic_cc cc,
-                                  struct pco_volcanic_reg src)
-{
-   struct pco_volcanic_bit b = {
-      .use_lut32 = false,
-      .cc = cc,
-      .sf = PCO_VOLCANIC_SF_NONE,
-      .mask_en = true,
-      .tst_op0 = 2,
-      .src_sel = 3,
-      .lut = 0x0000ccccU,
-      .sh_c = 0,
-      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, 0),
-      .dst1 = pco_vreg_none(),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-      .src1 = src,
-      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-   };
-   return vemit_bit(vc, b);
-}
-
-/* Volcanic DMA 64-bit address pairs in TEMP must start on an even register
- * (an odd TEMP base wraps hi32 to r_odd^1 instead of r_odd+1 on DXT-48-1536).
- * Copy odd TEMP pairs into our lazily reserved even scratch pair.
+/* Volcanic DMA 64-bit address pairs in TEMP must be quad-aligned (reg % 4 == 0,
+ * e.g. r0:r1, r4:r5, r8:r9) on DXT-48-1536 hardware. Copy any non-quad-aligned
+ * TEMP pair into our lazily reserved quad-aligned scratch pair via 1-dw FMOV.
  */
 static bool vemit_align_dma_addr(struct vemit_ctx *vc,
                                  enum pco_volcanic_cc cc,
                                  struct pco_volcanic_reg *addr)
 {
-   if (addr->bank == PCO_VOLCANIC_BANK_TEMP && (addr->index & 1U) != 0U) {
+   if (addr->bank == PCO_VOLCANIC_BANK_TEMP && (addr->index & 3U) != 0U) {
       struct pco_volcanic_reg pair;
       if (!vemit_get_even_temp_pair(vc, &pair))
          return false;
@@ -3482,12 +3461,12 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
 
    case PCO_OP_ADD64_32: {
       /* (dest0, dest1) = (src0_lo, src1_hi) + src2_32
-       * Lower via native 64-bit Volcanic ISA_INT U64 IADD using the shipping
-       * operand-bank contract (never pairing s2=TEMP with s0=TEMP or s1=TEMP,
-       * which conflicts on the Volcanic ISA_INT TEMP read port):
-       *   dst0 = r_even (TEMP, U64), dst1 = BIT_PRED_DST (writes r_even:r_even+1)
+       * Lower via native 64-bit Volcanic ISA_INT U64 IADD using the hardware
+       * operand-bank and alignment contract (never pairing s2=TEMP with
+       * s0=TEMP or s1=TEMP, and keeping dst0 quad-aligned r0/r4/r8...):
+       *   dst0 = r_quad  (TEMP, % 4 == 0, U64), dst1 = BIT_PRED_DST
        *   src0 = sh_lo   (SH,        src0_fmt = U64)
-       *   src1 = i0      (INTERNAL0, src1_fmt = U32; staged via BIT_LUT16 0xcccc)
+       *   src1 = i0      (INTERNAL0, src1_fmt = U32; staged via 1-dw FOP.FMOV)
        *   src2 = base_hi (TEMP,      src2_fmt = U8;  copied via FOP.FMOV if SH/SC)
        * By commutativity, ((hi32 << 32) | lo32) + zext64(off32) equals
        * ((hi32 << 32) | off32) + zext64(lo32), so both primary (sh0 + r_off)
@@ -3521,12 +3500,12 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          struct pco_volcanic_reg tmp_off =
             (s0.bank == PCO_VOLCANIC_BANK_TEMP) ? s0 : s2;
 
-         bool d0_even_pair = ((d0.index & 1U) == 0U) && (d1.index == d0.index + 1U);
+         bool d0_quad_pair = ((d0.index & 3U) == 0U) && (d1.index == d0.index + 1U);
          bool dst_aliases_src =
             (tmp_off.index == d0.index || tmp_off.index == d1.index) ||
             (s1.bank == PCO_VOLCANIC_BANK_TEMP &&
              (s1.index == d0.index || s1.index == d1.index));
-         bool direct_dst = d0_even_pair && !dst_aliases_src;
+         bool direct_dst = d0_quad_pair && !dst_aliases_src;
 
          struct pco_volcanic_reg dst_pair;
          struct pco_volcanic_reg r_hi = s1;
@@ -3560,7 +3539,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          }
 
          if (can_u64) {
-            if (!vemit_bit38_mov_to_i0(vc, cc, tmp_off))
+            if (!vemit_fmov_raw(vc, cc,
+                                pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, 0),
+                                tmp_off, false, false, false))
                return false;
 
             struct pco_volcanic_int add64 = {
@@ -3575,7 +3556,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
                .dst0 = dst_pair,
                .dst1 = pco_vreg(PCO_VOLCANIC_BANK_BIT_PRED_DST, 0),
                .src0 = sh_lo, /* lo32/off32 in SH, U64 */
-               .src1 = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, 0), /* TEMP staged via BIT_LUT16, U32 */
+               .src1 = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, 0), /* TEMP staged via 1-dw FOP.FMOV, U32 */
                .src2 = r_hi,  /* hi32 in TEMP, U8 */
                .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
                .src0_fmt = PCO_VOLCANIC_INT_FMT_U64,

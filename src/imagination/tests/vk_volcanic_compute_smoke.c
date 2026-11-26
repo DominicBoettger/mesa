@@ -526,15 +526,16 @@ int main(int argc, char **argv)
 
       printf("\n--- Kernel[%zu]: %s ---\n", k, kernels[k].name);
 
+      const uint32_t buf_elems = (uint32_t)(buf_size / sizeof(uint32_t));
       void *mapped = NULL;
       CHECK_VK(p_vkMapMemory(device, buf_mem, 0, buf_size, 0, &mapped));
       if (kernels[k].is_float_fma) {
          float *f_buf = (float *)mapped;
-         for (uint32_t i = 0; i < elem_count; i++)
+         for (uint32_t i = 0; i < buf_elems; i++)
             f_buf[i] = (float)i;
       } else {
          uint32_t *u_buf = (uint32_t *)mapped;
-         for (uint32_t i = 0; i < elem_count; i++)
+         for (uint32_t i = 0; i < buf_elems; i++)
             u_buf[i] = 0xdeadbeefU;
       }
       p_vkUnmapMemory(device, buf_mem);
@@ -714,6 +715,25 @@ int main(int argc, char **argv)
                }
             }
             if (mismatches > 0U) {
+               uint32_t first_mod = buf_elems;
+               for (uint32_t i = 0; i < buf_elems; i++) {
+                  if (fabsf(f_buf[i] - (float)i) > 1e-4f) {
+                     first_mod = i;
+                     break;
+                  }
+               }
+               if (first_mod < buf_elems) {
+                  fprintf(stderr,
+                          "First non-sentinel in %zuB SSBO: idx=%u val=%f\n",
+                          (size_t)buf_size,
+                          first_mod,
+                          f_buf[first_mod]);
+               } else {
+                  fprintf(stderr,
+                          "First non-sentinel in %zuB SSBO: none in %u elements\n",
+                          (size_t)buf_size,
+                          buf_elems);
+               }
                fprintf(stderr, "FAIL: %s %u/%u elements mismatched\n",
                        kernels[k].name,
                        mismatches,
@@ -749,6 +769,25 @@ int main(int argc, char **argv)
                }
             }
             if (mismatches > 0U) {
+               uint32_t first_mod = buf_elems;
+               for (uint32_t i = 0; i < buf_elems; i++) {
+                  if (u_buf[i] != 0xdeadbeefU) {
+                     first_mod = i;
+                     break;
+                  }
+               }
+               if (first_mod < buf_elems) {
+                  fprintf(stderr,
+                          "First non-sentinel in %zuB SSBO: idx=%u val=0x%08x\n",
+                          (size_t)buf_size,
+                          first_mod,
+                          u_buf[first_mod]);
+               } else {
+                  fprintf(stderr,
+                          "First non-sentinel in %zuB SSBO: none in %u elements\n",
+                          (size_t)buf_size,
+                          buf_elems);
+               }
                fprintf(stderr, "FAIL: %s %u/%u elements mismatched\n",
                        kernels[k].name,
                        mismatches,
