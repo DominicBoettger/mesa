@@ -2222,8 +2222,9 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
 static bool vemit_cond(struct vemit_ctx *vc, struct pco_volcanic_cond c)
 {
    /* CNDST/CNDSM/CNDLT/CNDLTB ping-pong sf (4=W0, 5=W1) against any incoming
-    * fw so wait != set (e.g. fw=1 -> sf=5 W1 -> 0x8001535e), and arm active_wf
-    * so the following CTRL.BR waits on CNDST's fence (e.g. fw=2).
+    * fw so wait != set (e.g. fw=1 -> sf=5 W1 -> 0x8001135e for P0_FALSE,
+    * 0x8001535e for P0_TRUE), and arm active_wf so the following CTRL.BR waits
+    * on CNDST's fence (e.g. fw=2).
     * CNDEND/CNDEF sit at block joins (active_wf already drained) and keep
     * hardware default sf=4, fw=0 without arming active_wf.
     */
@@ -2510,17 +2511,17 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
 }
 
 
-/* Compute workgroup-ID bank & fence mode (default: Bank 1 VI -> vi1..vi3):
- *  - unset / "vi" (default): Bank 1 (VI) vi1..vi3 -> INT.IADD r0 = vi1 + sc0 (sf=W0)
- *  - "cf":                   Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
+/* Compute workgroup-ID bank & fence mode (default: Bank 6 CF -> cf0..cf2):
+ *  - unset / "cf" (default): Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
  *  - "cf_d0":                Bank 6 (CF) + Desched-Fence D0 (sf=1, fs=1) -> 0x4003a8ca 0x80000808
+ *  - "vi":                   Bank 1 (VI) vi1..vi3 -> INT.IADD r0 = vi1 + sc0 (sf=W0)
  *  - "cs":                   Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a
  *  - "zero":                 Diagnostic isolation -> SC0 (FOP.FMOV sf=W0)
  */
 enum pco_volcanic_wgid_mode {
-   PCO_VOLCANIC_WGID_VI = 0,
-   PCO_VOLCANIC_WGID_CF_W0 = 1,
-   PCO_VOLCANIC_WGID_CF_D0 = 2,
+   PCO_VOLCANIC_WGID_CF_W0 = 0,
+   PCO_VOLCANIC_WGID_CF_D0 = 1,
+   PCO_VOLCANIC_WGID_VI = 2,
    PCO_VOLCANIC_WGID_CS_W0 = 3,
    PCO_VOLCANIC_WGID_ZERO = 4,
 };
@@ -2528,17 +2529,17 @@ enum pco_volcanic_wgid_mode {
 static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
 {
    const char *env = getenv("PVR_VOLCANIC_WGID_BANK");
-   if (!env || !env[0] || strcmp(env, "vi") == 0)
-      return PCO_VOLCANIC_WGID_VI;
-   if (strcmp(env, "cf") == 0)
+   if (!env || !env[0] || strcmp(env, "cf") == 0)
       return PCO_VOLCANIC_WGID_CF_W0;
    if (strcmp(env, "cf_d0") == 0)
       return PCO_VOLCANIC_WGID_CF_D0;
+   if (strcmp(env, "vi") == 0)
+      return PCO_VOLCANIC_WGID_VI;
    if (strcmp(env, "cs") == 0)
       return PCO_VOLCANIC_WGID_CS_W0;
    if (strcmp(env, "zero") == 0)
       return PCO_VOLCANIC_WGID_ZERO;
-   return PCO_VOLCANIC_WGID_VI;
+   return PCO_VOLCANIC_WGID_CF_W0;
 }
 
 static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg *out)
@@ -4765,14 +4766,18 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
             : 0U;
       if (emc_adj > 6U)
          return false;
-      bool neg0 = false;
+      /* Volcanic ISA_COND cc2 ({W0[14], W0[6]}) encodes both predicate select
+       * and polarity: 0=ALWAYS, 1=P0_FALSE (!p0), 2=NEVER, 3=P0_TRUE (p0).
+       * W0[16] (neg0) is a separate CNDST flag (1 on CNDST, 0 on CNDEND).
+       */
+      bool neg0 = (cop == PCO_VOLCANIC_COND_CNDST);
       uint8_t cc2 = 0;
       if (pco_instr_has_cnd(instr)) {
          switch (pco_instr_get_cnd(instr)) {
          case PCO_CND_ALWAYS:   cc2 = 0; break;
-         case PCO_CND_P0_TRUE:  cc2 = 3; break;
-         case PCO_CND_P0_FALSE: cc2 = 3; neg0 = true; break;
+         case PCO_CND_P0_FALSE: cc2 = 1; break;
          case PCO_CND_NEVER:    cc2 = 2; break;
+         case PCO_CND_P0_TRUE:  cc2 = 3; break;
          default:               return false;
          }
       }
