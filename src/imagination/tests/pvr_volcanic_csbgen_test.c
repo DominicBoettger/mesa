@@ -90,6 +90,37 @@ int main(void)
    assert(sh_k0.usc_target == VOLCANIC_CDMCTRL_USC_TARGET_ALL);
    assert(sh_k8.max_instances == 1U);
 
+   /* 1c. 128-invocation WG compute dispatch sets KERNEL0.wg_mode=1 (BIT(20)). */
+   const struct pvr_volcanic_cdm_kernel_info wg128_info = {
+      .use_ext_block_type = false,
+      .indirect_present = false,
+      .event_object_present = false,
+      .pds_seq_dep = false,
+      .wg_mode = 1U,
+      .usc_unified_size = 1U,
+      .pds_temp_size = 1U,
+      .pds_data_size = 2U,
+      .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ANY,
+      .pds_data_addr = PVR_DEV_ADDR(UINT64_C(0x1080)),
+      .pds_code_addr = PVR_DEV_ADDR(UINT64_C(0x10a0)),
+      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE,
+      .usc_common_shared = false,
+      .workgroup_x = 0U,
+      .workgroup_y = 0U,
+      .workgroup_z = 0U,
+      .max_instances = 128U,
+      .event_type = 2U,
+      .usc_common_size = 1U,
+      .workgroup_size_x = 128U,
+      .workgroup_size_y = 1U,
+      .workgroup_size_z = 1U,
+   };
+   uint32_t wg128_dwords[8] = { 0 };
+   pvr_volcanic_pack_cdm_kernel(&wg128_info, wg128_dwords);
+   assert(wg128_dwords[0] == 0x00101085U);
+   assert(wg128_dwords[6] == 0x00001001U);
+   assert(wg128_dwords[7] == 0x07f00000U);
+
    /* 2. Volcanic CDM stream link & terminate round-trip (40-bit VA). */
    const pvr_dev_addr_t link_addr = PVR_DEV_ADDR(UINT64_C(0x8000012340));
    uint32_t link_dwords[2] = { 0 };

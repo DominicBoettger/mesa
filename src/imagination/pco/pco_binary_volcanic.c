@@ -3504,14 +3504,18 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       unsigned bytes = dwords * 4U;
       if (bytes == 0 || bytes > 2048U)
          return false;
-      bool bypass =
-         pco_instr_get_mcu_cache_mode_ld(instr) == PCO_MCU_CACHE_MODE_LD_BYPASS;
+      /* Use uncached bypass+coherent DMA (W3[27:26]=0b11) until an explicit
+       * CDM MCU flush/invalidate sub-kernel is wired before stream terminate,
+       * ensuring host-written SSBO inputs never hit stale MCU cache lines.
+       */
+      (void)pco_instr_get_mcu_cache_mode_ld(instr);
       struct pco_volcanic_dma ld = {
          .op = PCO_VOLCANIC_DMA_LD,
          .cc = cc,
          .sf = 0,
          .fence_set = (uint8_t)(drc + 1U),
-         .cache_bypass = bypass,
+         .cache_bypass = true,
+         .cache_coherent = true,
          .data = pco_vreg_none(),
          .index = pco_vreg_none(),
          .addr_base = addr,
@@ -3539,14 +3543,19 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       unsigned bytes = dwords * 4U;
       if (bytes == 0 || bytes > 2048U)
          return false;
-      bool coherent =
-         pco_instr_get_mcu_cache_mode_st(instr) == PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH;
+      /* Volcanic FW CDM completion does not flush the MCU cache; force
+       * bypass+coherent DMA stores (W3[27:26]=0b11) so SSBO writes reach
+       * backing memory directly for host readback until explicit CDM MCU
+       * flush sub-kernels are added.
+       */
+      (void)pco_instr_get_mcu_cache_mode_st(instr);
       struct pco_volcanic_dma st = {
          .op = PCO_VOLCANIC_DMA_ST,
          .cc = cc,
          .sf = 0,
          .fence_set = (uint8_t)(drc + 1U),
-         .cache_coherent = coherent,
+         .cache_bypass = true,
+         .cache_coherent = true,
          .data = data,
          .index = pco_vreg_none(),
          .addr_base = addr,

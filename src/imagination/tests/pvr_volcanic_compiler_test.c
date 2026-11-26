@@ -1382,6 +1382,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
       validate_volcanic_binary_stream(words, num_dw, NULL, NULL, NULL, NULL, NULL);
 
       bool saw_valid_lsr = false;
+      bool saw_uncached_st = false;
       for (unsigned off = 0; off < num_dw; ) {
          enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
          unsigned len = pco_volcanic_packet_len(words + off, num_dw - off);
@@ -1394,10 +1395,18 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                assert(bit_dec.src2.bank == PCO_VOLCANIC_BANK_SC && bit_dec.src2.index == 59U);
                saw_valid_lsr = true;
             }
+         } else if (fam == PCO_VOLCANIC_FAM_DMA) {
+            struct pco_volcanic_dma dma_dec;
+            assert(pco_volcanic_decode_dma(words + off, num_dw - off, &dma_dec, NULL));
+            if (dma_dec.op == PCO_VOLCANIC_DMA_ST) {
+               assert(dma_dec.cache_bypass && dma_dec.cache_coherent);
+               saw_uncached_st = true;
+            }
          }
          off += len;
       }
       assert(saw_valid_lsr);
+      assert(saw_uncached_st);
       ralloc_free(b.shader);
    }
 

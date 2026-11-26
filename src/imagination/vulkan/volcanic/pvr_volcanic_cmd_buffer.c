@@ -801,11 +801,21 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       pipeline ? MAX2(pipeline->compute.usc_vtxins, 1U) : 1U;
    const uint32_t common_bytes =
       pipeline ? pipeline->compute.usc_coeffs * sizeof(uint32_t) : 0U;
+   const uint32_t wg_x = pipeline ? pipeline->compute.workgroup_size[0] : 1U;
+   const uint32_t wg_y = pipeline ? pipeline->compute.workgroup_size[1] : 1U;
+   const uint32_t wg_z = pipeline ? pipeline->compute.workgroup_size[2] : 1U;
+   const uint32_t wg_invocations = wg_x * wg_y * wg_z;
+   /* Volcanic CDM requires KERNEL0.wg_mode=1 (BIT(20)) for 128-invocation
+    * workgroups and multi-slot workgroups that are exact multiples of 128.
+    */
+   const uint32_t wg_mode =
+      (wg_invocations >= 128U && (wg_invocations % 128U) == 0U) ? 1U : 0U;
 
    struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
       .indirect_present = false,
       .pds_seq_dep = false,
+      .wg_mode = wg_mode,
       .usc_unified_size = (unified_dwords + 1U) >> 1,
       .pds_temp_size = has_real_pds
                           ? DIV_ROUND_UP(pipeline->compute.pds_primary_temps, 2U)
@@ -830,9 +840,9 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                                 : volcanic_get_max_instances_per_task(dev_info),
       .event_type = has_real_pds ? 2U : 0U,
       .usc_common_size = DIV_ROUND_UP(common_bytes, 16U),
-      .workgroup_size_x = pipeline ? pipeline->compute.workgroup_size[0] : 1U,
-      .workgroup_size_y = pipeline ? pipeline->compute.workgroup_size[1] : 1U,
-      .workgroup_size_z = pipeline ? pipeline->compute.workgroup_size[2] : 1U,
+      .workgroup_size_x = wg_x,
+      .workgroup_size_y = wg_y,
+      .workgroup_size_z = wg_z,
    };
 
    pvr_csb_set_relocation_mark(&sub_cmd->control_stream);
