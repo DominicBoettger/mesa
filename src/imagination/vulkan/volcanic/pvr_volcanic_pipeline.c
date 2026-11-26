@@ -555,10 +555,14 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                : (use_min_dma_st || use_dump_probe) ? 3U
                                                     : cs_data->common.temps;
          const uint32_t min_vtxins = pvr_volcanic_get_min_vtxins();
+         const bool has_wgid =
+            cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U;
+         const uint32_t base_vtxins =
+            MAX2(cs_data->common.vtxins, has_wgid ? 4U : 0U);
          pipeline->compute.usc_vtxins =
             (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
                ? 0U
-               : MAX2(cs_data->common.vtxins, min_vtxins);
+               : MAX2(base_vtxins, min_vtxins);
          pipeline->compute.usc_coeffs =
             (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
                ? 0U

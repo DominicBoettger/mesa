@@ -374,14 +374,32 @@ void pvr_volcanic_emit_compute_pds(
    uint32_t pc = 0U;
 
    if (info->has_workgroup_id) {
-      /* Split workgroup_id.xyz across 4-dword Common Store groups if needed. */
+      /* Deliver workgroup_id.xyz unconditionally in the IF0 pass (no BRA !IF1).
+       * Default dest=0 (UNIFIED_STORE -> vi1..vi3 via 0x00000d0e when local_id
+       * is vi0). Allow opt-in A/B override via PVR_VOLCANIC_WGID_DEST=0|1|2|3
+       * (dest=1 -> cf0..2 via 0x10000347).
+       */
+      uint32_t wgid_dest = VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE;
+      const char *wgid_dest_env = getenv("PVR_VOLCANIC_WGID_DEST");
+      if (wgid_dest_env && wgid_dest_env[0] >= '0' && wgid_dest_env[0] <= '3' &&
+          wgid_dest_env[1] == '\0') {
+         wgid_dest = (uint32_t)(wgid_dest_env[0] - '0');
+      }
+
+      uint32_t wgid_base_reg = info->workgroup_id_reg;
+      if (wgid_dest == VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE &&
+          info->has_local_id && wgid_base_reg == info->local_id_reg) {
+         wgid_base_reg = info->local_id_reg + 1U;
+      }
+
+      /* Split workgroup_id.xyz across 4-dword groups if needed. */
       uint32_t groups[2] = { 0U, 0U };
       uint32_t wmasks[2] = { 0U, 0U };
       uint32_t swizzles[2] = { 0U, 0U };
       uint32_t wg_writes = 0U;
 
       for (uint32_t c = 0U; c < 3U; c++) {
-         const uint32_t reg = info->workgroup_id_reg + c;
+         const uint32_t reg = wgid_base_reg + c;
          const uint32_t grp = reg >> 2;
          const uint32_t lane = reg & 3U;
          /* Volcanic CDM preloaded temp64[0] components: X=0, Y=1, Z=3. */
@@ -400,32 +418,8 @@ void pvr_volcanic_emit_compute_pds(
          swizzles[slot] |= src_comp << (lane * 2U);
       }
 
-      /* Opt-in PVR_VOLCANIC_PDS_ELIDE_HALT=1 elides the redundant HALT after
-       * DOUTW(end=1) (5-dw code: dcb40002 f4001b01 f0002301 f8001002 d2800000).
-       */
-      const char *elide_halt_env = getenv("PVR_VOLCANIC_PDS_ELIDE_HALT");
-      const bool elide_halt =
-         (elide_halt_env && strcmp(elide_halt_env, "1") == 0);
-
-      /* Skip coefficient-update phase when IF1 == 0. */
-      prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_bra(
-         true,
-         PVR_VOLCANIC_PDS_PRED_IF1,
-         (int32_t)((elide_halt ? 1U : 2U) + wg_writes));
-
-      /* Default dest=1 (COMMON_STORE -> 0x90000347, silicon-proven 14/14 PASS
-       * on min_dma_st). Allow opt-in debug override via
-       * PVR_VOLCANIC_WGID_DEST=0|1|2|3.
-       */
-      uint32_t wgid_dest = VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE;
-      const char *wgid_dest_env = getenv("PVR_VOLCANIC_WGID_DEST");
-      if (wgid_dest_env && wgid_dest_env[0] >= '0' && wgid_dest_env[0] <= '3' &&
-          wgid_dest_env[1] == '\0') {
-         wgid_dest = (uint32_t)(wgid_dest_env[0] - '0');
-      }
-
       for (uint32_t i = 0U; i < wg_writes; i++) {
-         const bool is_last = (i + 1U == wg_writes);
+         const bool is_last = (!info->has_local_id && i + 1U == wg_writes);
          const uint32_t c32_idx = next_c32++;
          prog_out->data[c32_idx] = pvr_volcanic_pack_pds_doutw_src1(
             groups[i],
@@ -433,18 +427,9 @@ void pvr_volcanic_emit_compute_pds(
             swizzles[i],
             wgid_dest,
             is_last);
-         /* The final Common Store DOUTW sets end=1 terminating the IF1=1
-          * coefficient-update pass.
-          */
          prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
-            false, is_last, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
+            false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
       }
-
-      /* Terminate the IF1=1 coefficient-update pass before local_id DOUTW
-       * unless PVR_VOLCANIC_PDS_ELIDE_HALT=1 is requested.
-       */
-      if (!elide_halt)
-         prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_halt(false);
    }
 
    if (info->has_local_id) {

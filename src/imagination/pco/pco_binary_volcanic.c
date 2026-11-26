@@ -2137,14 +2137,18 @@ struct vemit_ctx {
    struct util_dynarray br_patches;
    struct util_dynarray block_offsets;
    struct util_dynarray instr_offsets;
-   uint8_t pending_wait_mask;
-   uint8_t drc_wait_fence_mask; /* bit (drc&1)=1 only when last DRC op used Wait-Fence (sf=4/5) */
-   bool pending_mov_w0_valid;   /* CS->reg ISA_MOV emitted Wait-Fence W0 (sf=4) awaiting consumer */
-   struct pco_volcanic_reg pending_mov_w0_dst;
+   /* Volcanic Two-Fence Wait-Fence Scoreboard (per basic block):
+    *   0 = no active Wait-Fence, 1 = W0 live, 2 = W1 live.
+    * Producers alternate W0 <-> W1 so no instruction ever waits and sets the
+    * same Wait-Fence simultaneously, and every TEMP/SLOT/p0 RAW dependency
+    * across INT/BIT/FOP/AF32/MOV/DMA/COND is explicitly fenced.
+    */
+   uint8_t active_wf;
+   uint8_t drc_wait_fence_mask; /* retained for DRC tracking */
    uint8_t next_scratch_slot;  /* sl12..sl15 for LIMM / uniform staging */
    uint8_t next_scratch_int;   /* i0..i1 for per-lane scratch */
    uint16_t even_temp_scratch; /* UINT16_MAX until allocated; quad-aligned TEMP pair */
-   uint8_t func_dma_st_wait_mask; /* Wait-Fence mask for CTRL.END after DMA.ST */
+   uint8_t func_dma_st_wait_mask; /* Wait-Fence (1=W0, 2=W1) for CTRL.END after DMA.ST */
    struct vssbo_addr ssbo_addr[256]; /* per-block tracked SH+off32 SSBO pairs */
    struct vsh_copy temp_from_sh[256]; /* elided mbyp r_hi, sh_hi before ADD64_32 */
    bool failed;
@@ -2157,8 +2161,8 @@ static inline uint32_t vemit_cur_dword(const struct vemit_ctx *vc)
 
 static uint8_t vemit_consume_wait(struct vemit_ctx *vc)
 {
-   uint8_t w = vc->pending_wait_mask & 0x3U;
-   vc->pending_wait_mask = 0;
+   uint8_t w = vc->active_wf;
+   vc->active_wf = 0U;
    return w;
 }
 
@@ -2173,32 +2177,42 @@ static bool vemit_append_words(struct vemit_ctx *vc, const uint32_t w[4], unsign
    return true;
 }
 
-
-static inline bool vemit_reg_eq(struct pco_volcanic_reg a, struct pco_volcanic_reg b)
+static inline enum pco_volcanic_sf vemit_wf_to_std_sf(uint8_t wf)
 {
-   return a.bank == b.bank && a.index == b.index;
+   return (wf == 2U) ? PCO_VOLCANIC_SF_ALT : PCO_VOLCANIC_SF_0;
 }
 
-static inline void vemit_flush_mov_w0(struct vemit_ctx *vc)
+static inline uint8_t vemit_wf_to_dma_sf(uint8_t wf)
 {
-   if (vc->pending_mov_w0_valid) {
-      vc->pending_mov_w0_valid = false;
-      vc->pending_wait_mask |= 1U;
+   return (wf == 2U) ? 5U : 4U;
+}
+
+static inline bool vemit_reg_needs_wf(struct pco_volcanic_reg r)
+{
+   return r.bank != PCO_VOLCANIC_BANK_NONE &&
+          r.bank != PCO_VOLCANIC_BANK_INTERNAL;
+}
+
+static inline void vemit_wf_step(struct vemit_ctx *vc,
+                                 bool produces_wf,
+                                 uint8_t *fw_out,
+                                 uint8_t *prod_wf_out)
+{
+   uint8_t prev = vc->active_wf;
+   *fw_out = prev;
+   if (produces_wf) {
+      uint8_t next = (prev == 1U) ? 2U : 1U;
+      *prod_wf_out = next;
+      vc->active_wf = next;
+   } else {
+      *prod_wf_out = 0U;
+      vc->active_wf = 0U;
    }
-}
-
-static inline void vemit_check_mov_w0_reg(struct vemit_ctx *vc,
-                                          struct pco_volcanic_reg r)
-{
-   if (vc->pending_mov_w0_valid && vemit_reg_eq(vc->pending_mov_w0_dst, r))
-      vemit_flush_mov_w0(vc);
 }
 
 static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
 {
-   if (c.op != PCO_VOLCANIC_CTRL_LIMM)
-      vemit_flush_mov_w0(vc);
-   if (c.fence_wait == 0)
+   if (c.op != PCO_VOLCANIC_CTRL_LIMM && c.fence_wait == 0)
       c.fence_wait = vemit_consume_wait(vc);
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_ctrl(&c, w);
@@ -2216,12 +2230,14 @@ static bool vemit_cond(struct vemit_ctx *vc, struct pco_volcanic_cond c)
 
 static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
 {
-   vemit_check_mov_w0_reg(vc, f.src0);
-   vemit_check_mov_w0_reg(vc, f.src1);
-   vemit_check_mov_w0_reg(vc, f.src2);
-   vemit_check_mov_w0_reg(vc, f.dst0);
+   bool prod = vemit_reg_needs_wf(f.dst0) ||
+               f.op == PCO_VOLCANIC_FOP_FCOMP ||
+               vemit_reg_needs_wf(f.dst1);
+   uint8_t fw = 0U, prod_wf = 0U;
+   vemit_wf_step(vc, prod, &fw, &prod_wf);
    if (f.fence_wait == 0)
-      f.fence_wait = vemit_consume_wait(vc);
+      f.fence_wait = fw;
+   f.sf = prod ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_fop(&f, w);
    return vemit_append_words(vc, w, len);
@@ -2229,10 +2245,12 @@ static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
 
 static bool vemit_af32(struct vemit_ctx *vc, struct pco_volcanic_af32 a)
 {
-   vemit_check_mov_w0_reg(vc, a.src);
-   vemit_check_mov_w0_reg(vc, a.dst);
+   bool prod = vemit_reg_needs_wf(a.dst);
+   uint8_t fw = 0U, prod_wf = 0U;
+   vemit_wf_step(vc, prod, &fw, &prod_wf);
    if (a.fence_wait == 0)
-      a.fence_wait = vemit_consume_wait(vc);
+      a.fence_wait = fw;
+   a.sf = prod ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_af32(&a, w);
    return vemit_append_words(vc, w, len);
@@ -2240,13 +2258,14 @@ static bool vemit_af32(struct vemit_ctx *vc, struct pco_volcanic_af32 a)
 
 static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
 {
-   vemit_check_mov_w0_reg(vc, i.src0);
-   vemit_check_mov_w0_reg(vc, i.src1);
-   vemit_check_mov_w0_reg(vc, i.src2);
-   vemit_check_mov_w0_reg(vc, i.src3);
-   vemit_check_mov_w0_reg(vc, i.dst0);
+   bool prod = vemit_reg_needs_wf(i.dst0) || i.pred_out_en ||
+               i.dst1.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST ||
+               vemit_reg_needs_wf(i.dst1);
+   uint8_t fw = 0U, prod_wf = 0U;
+   vemit_wf_step(vc, prod, &fw, &prod_wf);
    if (i.fence_wait == 0)
-      i.fence_wait = vemit_consume_wait(vc);
+      i.fence_wait = fw;
+   i.sf = prod ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_int(&i, w);
    return vemit_append_words(vc, w, len);
@@ -2254,13 +2273,14 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
 
 static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
 {
-   vemit_check_mov_w0_reg(vc, b.src0);
-   vemit_check_mov_w0_reg(vc, b.src1);
-   vemit_check_mov_w0_reg(vc, b.src2);
-   vemit_check_mov_w0_reg(vc, b.src3);
-   vemit_check_mov_w0_reg(vc, b.dst0);
+   bool prod = vemit_reg_needs_wf(b.dst0) ||
+               b.dst1.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST ||
+               vemit_reg_needs_wf(b.dst1);
+   uint8_t fw = 0U, prod_wf = 0U;
+   vemit_wf_step(vc, prod, &fw, &prod_wf);
    if (b.fence_wait == 0)
-      b.fence_wait = vemit_consume_wait(vc);
+      b.fence_wait = fw;
+   b.sf = prod ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_bit(&b, w);
    return vemit_append_words(vc, w, len);
@@ -2268,12 +2288,15 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
 
 static bool vemit_mov(struct vemit_ctx *vc, struct pco_volcanic_mov m)
 {
-   if (m.sf == 4U)
-      vemit_flush_mov_w0(vc);
-   vemit_check_mov_w0_reg(vc, m.src);
-   vemit_check_mov_w0_reg(vc, m.dst);
+   bool is_wf = (m.sf == 4U || m.sf == 5U);
+   uint8_t fw = 0U, prod_wf = 0U;
+   vemit_wf_step(vc, is_wf, &fw, &prod_wf);
    if (m.fence_wait == 0)
-      m.fence_wait = vemit_consume_wait(vc);
+      m.fence_wait = fw;
+   if (is_wf) {
+      m.sf = vemit_wf_to_dma_sf(prod_wf);
+      m.fence_set = 0U;
+   }
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_mov(&m, w);
    return vemit_append_words(vc, w, len);
@@ -2281,14 +2304,17 @@ static bool vemit_mov(struct vemit_ctx *vc, struct pco_volcanic_mov m)
 
 static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
 {
-   if (d.sf == 4U)
-      vemit_flush_mov_w0(vc);
-   vemit_check_mov_w0_reg(vc, d.data);
-   vemit_check_mov_w0_reg(vc, d.addr_base);
-   vemit_check_mov_w0_reg(vc, d.addr_off);
-   vemit_check_mov_w0_reg(vc, d.dst);
+   bool is_wf = (d.sf == 4U || d.sf == 5U);
+   uint8_t fw = 0U, prod_wf = 0U;
+   vemit_wf_step(vc, is_wf, &fw, &prod_wf);
    if (d.fence_wait == 0)
-      d.fence_wait = vemit_consume_wait(vc);
+      d.fence_wait = fw;
+   if (is_wf) {
+      d.sf = vemit_wf_to_dma_sf(prod_wf);
+      d.fence_set = 0U;
+      if (d.op == PCO_VOLCANIC_DMA_ST)
+         vc->func_dma_st_wait_mask = prod_wf;
+   }
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_dma(&d, w);
    return vemit_append_words(vc, w, len);
@@ -2296,11 +2322,10 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
 
 static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
 {
-   vemit_check_mov_w0_reg(vc, e.src0);
-   vemit_check_mov_w0_reg(vc, e.src1);
-   vemit_check_mov_w0_reg(vc, e.dst);
+   uint8_t fw = 0U, prod_wf = 0U;
+   vemit_wf_step(vc, false, &fw, &prod_wf);
    if (e.fence_wait == 0)
-      e.fence_wait = vemit_consume_wait(vc);
+      e.fence_wait = fw;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_emi(&e, w);
    return vemit_append_words(vc, w, len);
@@ -2308,9 +2333,15 @@ static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
 
 static bool vemit_itr(struct vemit_ctx *vc, struct pco_volcanic_itr it)
 {
-   vemit_check_mov_w0_reg(vc, it.dst);
+   bool prod = vemit_reg_needs_wf(it.dst);
+   uint8_t fw = 0U, prod_wf = 0U;
+   vemit_wf_step(vc, prod, &fw, &prod_wf);
    if (it.fence_wait == 0)
-      it.fence_wait = vemit_consume_wait(vc);
+      it.fence_wait = fw;
+   if (prod) {
+      it.sf = vemit_wf_to_std_sf(prod_wf);
+      it.fence_set = 0U;
+   }
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_itr(&it, w);
    return vemit_append_words(vc, w, len);
@@ -2318,9 +2349,10 @@ static bool vemit_itr(struct vemit_ctx *vc, struct pco_volcanic_itr it)
 
 static bool vemit_psb_wr(struct vemit_ctx *vc, struct pco_volcanic_psb_wr p)
 {
-   vemit_flush_mov_w0(vc);
+   uint8_t fw = 0U, prod_wf = 0U;
+   vemit_wf_step(vc, false, &fw, &prod_wf);
    if (p.fence_wait == 0)
-      p.fence_wait = vemit_consume_wait(vc);
+      p.fence_wait = fw;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_psb_wr(&p, w);
    return vemit_append_words(vc, w, len);
@@ -2464,25 +2496,27 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
 }
 
 
-/* Compute workgroup-ID bank & fence mode (default: Bank 6 CF + Wait-Fence W0):
- *  - unset / "cf" (default): Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
+/* Compute workgroup-ID bank & fence mode (default: Bank 1 VI -> vi1..vi3):
+ *  - unset / "vi" (default): Bank 1 (VI) vi1..vi3 -> INT.IADD r0 = vi1 + sc0 (sf=W0)
+ *  - "cf":                   Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
  *  - "cf_d0":                Bank 6 (CF) + Desched-Fence D0 (sf=1, fs=1) -> 0x4003a8ca 0x80000808
  *  - "cs":                   Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a
- *  - "zero":                 Diagnostic isolation -> SC0 (0x84028e0f) + IMUL fw=0
- *  - "vi":                   Bank 1 (VI) -> INT.IADD r0 = vi0 + sc0 + IMUL fw=0
+ *  - "zero":                 Diagnostic isolation -> SC0 (FOP.FMOV sf=W0)
  */
 enum pco_volcanic_wgid_mode {
-   PCO_VOLCANIC_WGID_CF_W0 = 0,
-   PCO_VOLCANIC_WGID_CF_D0 = 1,
-   PCO_VOLCANIC_WGID_CS_W0 = 2,
-   PCO_VOLCANIC_WGID_ZERO = 3,
-   PCO_VOLCANIC_WGID_VI = 4,
+   PCO_VOLCANIC_WGID_VI = 0,
+   PCO_VOLCANIC_WGID_CF_W0 = 1,
+   PCO_VOLCANIC_WGID_CF_D0 = 2,
+   PCO_VOLCANIC_WGID_CS_W0 = 3,
+   PCO_VOLCANIC_WGID_ZERO = 4,
 };
 
 static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
 {
    const char *env = getenv("PVR_VOLCANIC_WGID_BANK");
-   if (!env || !env[0] || strcmp(env, "cf") == 0)
+   if (!env || !env[0] || strcmp(env, "vi") == 0)
+      return PCO_VOLCANIC_WGID_VI;
+   if (strcmp(env, "cf") == 0)
       return PCO_VOLCANIC_WGID_CF_W0;
    if (strcmp(env, "cf_d0") == 0)
       return PCO_VOLCANIC_WGID_CF_D0;
@@ -2490,9 +2524,7 @@ static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
       return PCO_VOLCANIC_WGID_CS_W0;
    if (strcmp(env, "zero") == 0)
       return PCO_VOLCANIC_WGID_ZERO;
-   if (strcmp(env, "vi") == 0)
-      return PCO_VOLCANIC_WGID_VI;
-   return PCO_VOLCANIC_WGID_CF_W0;
+   return PCO_VOLCANIC_WGID_VI;
 }
 
 static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg *out)
@@ -2544,9 +2576,12 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
             return true;
          }
          if (wmode == PCO_VOLCANIC_WGID_VI) {
-            if (ref.val > 127)
+            /* Compute workgroup_id.xyz is delivered to Unified Store vi1..vi3
+             * (leaving vi0 for local_invocation_index).
+             */
+            if (ref.val + 1U > 127U)
                return false;
-            *out = pco_vreg(PCO_VOLCANIC_BANK_VI, (uint16_t)ref.val);
+            *out = pco_vreg(PCO_VOLCANIC_BANK_VI, (uint16_t)(ref.val + 1U));
             return true;
          }
          if (wmode == PCO_VOLCANIC_WGID_CS_W0) {
@@ -2637,13 +2672,7 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
       m.elem_size = (uint8_t)(src.index % 3U);
       m.src.index = (uint16_t)(src.index / 3U);
    }
-   if (!vemit_mov(vc, m))
-      return false;
-   if (use_w0) {
-      vc->pending_mov_w0_valid = true;
-      vc->pending_mov_w0_dst = dst;
-   }
-   return true;
+   return vemit_mov(vc, m);
 }
 
 /* Ensure a source operand is in a bank accepted by the target slot ranges. */
@@ -3741,24 +3770,20 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
 
    switch (instr->op) {
    case PCO_OP_WDF: {
-      /* Volcanic Two-Fence Scoreboard Model: only Wait-Fence producers
-       * (DMA.ST, DMA.IDF, ITR -> sf=4/5) require an explicit fence_wait bit
-       * on a subsequent instruction. Desched-Fence producers (DMA.LD,
-       * DMA.ATOM32, ISA_MOV -> sf=1..3, fence_set!=0) self-synchronize via
-       * hardware deschedule and MUST leave consumer fence_wait=0.
+      /* Wait-Fence producers (DMA.ST, DMA.IDF, ITR) already record their live
+       * Wait-Fence in vc->active_wf; the next consumer or end-of-block CTRL.NOP
+       * drains it automatically, while Desched-Fence producers (DMA.LD,
+       * DMA.ATOM32) self-synchronize with active_wf == 0.
        */
       unsigned drc = pco_ref_get_drc(instr->src[0]);
-      uint8_t bit = (uint8_t)(1U << (drc & 1U));
-      if (vc->drc_wait_fence_mask & bit) {
-         vc->pending_wait_mask |= bit;
-         vc->drc_wait_fence_mask &= (uint8_t)~bit;
-      }
+      vc->drc_wait_fence_mask &= (uint8_t)~(1U << (drc & 1U));
       return true;
    }
 
    case PCO_OP_NOP:
       if (has_end) {
-         uint8_t end_fw = vemit_consume_wait(vc) | vc->func_dma_st_wait_mask;
+         uint8_t end_fw =
+            vc->active_wf ? vemit_consume_wait(vc) : vc->func_dma_st_wait_mask;
          return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
             .op = PCO_VOLCANIC_CTRL_END,
             .fence_wait = end_fw & 0x3U,
@@ -4603,11 +4628,10 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       };
       if (!vemit_dma(vc, st))
          return false;
-      /* Volcanic DXT-48-1536 DMA.ST shaders terminate with CTRL.END fw=1
-       * (0x8000071c) on the store's Wait-Fence.
+      /* Volcanic DXT-48-1536 DMA.ST shaders terminate with CTRL.END waiting on
+       * the store's Wait-Fence (tracked inside vemit_dma -> func_dma_st_wait_mask).
        */
       vc->drc_wait_fence_mask |= (uint8_t)(1U << (drc & 1U));
-      vc->func_dma_st_wait_mask |= (uint8_t)(1U << (drc & 1U));
       break;
    }
 
@@ -4740,8 +4764,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       }
       /* Never leak a prior block's pending fence_wait onto a CNDEND/CNDEF join. */
       if (cop == PCO_VOLCANIC_COND_CNDEND || cop == PCO_VOLCANIC_COND_CNDEF) {
-         vemit_flush_mov_w0(vc);
-         if (vc->pending_wait_mask != 0U) {
+         if (vc->active_wf != 0U) {
             if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
                    .op = PCO_VOLCANIC_CTRL_NOP,
                 }))
@@ -5089,12 +5112,11 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
          if (!ok)
             break;
 
-         /* Flush any trailing WDF / MOV W0 wait mask inside its originating block via
-          * CTRL.NOP (e.g. 0x8000069c for w=1) so fence_wait never leaks across
-          * a branch join onto a subsequent block's CNDEND/CNDEF.
+         /* Flush any trailing Wait-Fence inside its originating block via
+          * CTRL.NOP so fence_wait never leaks across a branch join onto a
+          * subsequent block's CNDEND/CNDEF.
           */
-         vemit_flush_mov_w0(&vc);
-         if (vc.pending_wait_mask != 0U) {
+         if (vc.active_wf != 0U) {
             if (!vemit_ctrl(&vc, (struct pco_volcanic_ctrl){
                    .op = PCO_VOLCANIC_CTRL_NOP,
                 })) {
@@ -5119,7 +5141,8 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
          }
       }
       if (!has_term) {
-         uint8_t end_fw = vemit_consume_wait(&vc) | vc.func_dma_st_wait_mask;
+         uint8_t end_fw =
+            vc.active_wf ? vemit_consume_wait(&vc) : vc.func_dma_st_wait_mask;
          ok = vemit_ctrl(&vc, (struct pco_volcanic_ctrl){
             .op = PCO_VOLCANIC_CTRL_END,
             .fence_wait = end_fw & 0x3U,
