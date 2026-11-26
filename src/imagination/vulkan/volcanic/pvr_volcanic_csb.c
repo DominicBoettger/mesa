@@ -448,7 +448,7 @@ void pvr_volcanic_emit_compute_pds(
    prog_out->code_size_dw = pc;
    prog_out->data_size_dw = (next_c32 + 3U) & ~3U;
    prog_out->temps_used =
-      (info->has_workgroup_id || info->has_local_id) ? 2U : 0U;
+      info->has_workgroup_id ? 4U : (info->has_local_id ? 2U : 0U);
 }
 
 void pvr_volcanic_pack_tex_image_words(

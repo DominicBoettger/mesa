@@ -2136,6 +2136,7 @@ struct vemit_ctx {
    struct util_dynarray block_offsets;
    struct util_dynarray instr_offsets;
    uint8_t pending_wait_mask;
+   uint8_t drc_wait_fence_mask; /* bit (drc&1)=1 only when last DRC op used Wait-Fence (sf=4/5) */
    uint8_t next_scratch_slot;  /* sl12..sl15 for LIMM / uniform staging */
    uint8_t next_scratch_int;   /* i0..i1 for per-lane scratch */
    uint16_t even_temp_scratch; /* UINT16_MAX until allocated; quad-aligned TEMP pair */
@@ -2497,7 +2498,11 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
    }
 }
 
-/* Helper to emit an ISA_MOV copy (CS/CF <-> TEMP/SLOT/SH/VI). */
+/* Helper to emit an ISA_MOV copy (CS/CF <-> TEMP/SLOT/SH/VI).
+ * Volcanic hardware forbids SF_NONE on async ISA_MOV: tag Desched-Fence 0
+ * (sf=SF_1 -> 0x1, fence_set=1) so subsequent consumers see synchronized data
+ * with fence_wait=0.
+ */
 static bool vemit_mov_simple(struct vemit_ctx *vc,
                              enum pco_volcanic_cc cc,
                              struct pco_volcanic_reg dst,
@@ -2507,7 +2512,8 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
    struct pco_volcanic_mov m = {
       .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
       .cc = cc,
-      .sf = PCO_VOLCANIC_SF_NONE,
+      .sf = PCO_VOLCANIC_SF_1,
+      .fence_set = 1U,
       .elem_size = 0,
       .src = src,
       .dst = dst,
@@ -3458,6 +3464,57 @@ static bool vssbo_can_fold_add64(const pco_instr *instr,
 }
 
 
+/* Verify that a TEMP offset register `off_reg` stays unmodified until every
+ * consumer of a folded ADD64_32 pair (d0_idx, d1_idx) in the same block has
+ * executed, so we can reference `off_reg` directly with zero TEMP->TEMP copy.
+ */
+static bool vssbo_can_defer_off_reg(const pco_instr *instr,
+                                    uint16_t d0_idx,
+                                    uint16_t d1_idx,
+                                    uint16_t off_reg)
+{
+   if (off_reg == d0_idx)
+      return true;
+   if (!instr->parent_block)
+      return false;
+
+   bool d0_alive = true;
+   bool d1_alive = true;
+   bool off_alive = true;
+   bool past_self = false;
+
+   pco_foreach_instr_in_block (next, instr->parent_block) {
+      if (!past_self) {
+         if (next == instr)
+            past_self = true;
+         continue;
+      }
+      if (!d0_alive && !d1_alive)
+         break;
+
+      for (unsigned s = 0; s < next->num_srcs; ++s) {
+         unsigned sc = vinstr_src_chans(next, s);
+         if ((d0_alive && vref_touches_temp(next->src[s], d0_idx, sc)) ||
+             (d1_alive && vref_touches_temp(next->src[s], d1_idx, sc))) {
+            if (!off_alive)
+               return false;
+         }
+      }
+
+      for (unsigned d = 0; d < next->num_dests; ++d) {
+         unsigned dc = vinstr_dest_chans(next, d);
+         if (vref_touches_temp(next->dest[d], off_reg, dc))
+            off_alive = false;
+         if (vref_touches_temp(next->dest[d], d0_idx, dc))
+            d0_alive = false;
+         if (vref_touches_temp(next->dest[d], d1_idx, dc))
+            d1_alive = false;
+      }
+   }
+
+   return true;
+}
+
 /* Check whether an `mbyp r_hi, sh_hi` (odd sh_hi) immediately precedes a
  * foldable SH-based `add64_32 (d0, d1) = (sh_lo, r_hi) + off` that overwrites
  * r_hi — allowing us to elide the FOP.FMOV entirely (avoiding FTZ on sh_hi).
@@ -3566,8 +3623,18 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
 
    switch (instr->op) {
    case PCO_OP_WDF: {
+      /* Volcanic Two-Fence Scoreboard Model: only Wait-Fence producers
+       * (DMA.ST, DMA.IDF, ITR -> sf=4/5) require an explicit fence_wait bit
+       * on a subsequent instruction. Desched-Fence producers (DMA.LD,
+       * DMA.ATOM32, ISA_MOV -> sf=1..3, fence_set!=0) self-synchronize via
+       * hardware deschedule and MUST leave consumer fence_wait=0.
+       */
       unsigned drc = pco_ref_get_drc(instr->src[0]);
-      vc->pending_wait_mask |= (uint8_t)(1U << (drc & 1U));
+      uint8_t bit = (uint8_t)(1U << (drc & 1U));
+      if (vc->drc_wait_fence_mask & bit) {
+         vc->pending_wait_mask |= bit;
+         vc->drc_wait_fence_mask &= (uint8_t)~bit;
+      }
       return true;
    }
 
@@ -3850,7 +3917,11 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
              vc->temp_from_sh[s1.index].valid &&
              vc->temp_from_sh[s1.index].sh_idx == s0.index + 1U);
          if (s0.bank == PCO_VOLCANIC_BANK_SH && (s0.index & 1U) == 0U && s1_is_sh_hi) {
-            if (!(s2.bank == PCO_VOLCANIC_BANK_TEMP && s2.index == d0.index)) {
+            uint16_t off_idx = d0.index;
+            if (s2.bank == PCO_VOLCANIC_BANK_TEMP &&
+                vssbo_can_defer_off_reg(instr, d0.index, d1.index, s2.index)) {
+               off_idx = s2.index;
+            } else if (!(s2.bank == PCO_VOLCANIC_BANK_TEMP && s2.index == d0.index)) {
                if (!vemit_reg_copy(vc, cc, d0, s2, false, false, false))
                   return false;
             }
@@ -3858,7 +3929,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
             vc->ssbo_addr[d0.index] = (struct vssbo_addr){
                .valid = true,
                .sh_base = s0.index,
-               .off_reg = d0.index,
+               .off_reg = off_idx,
             };
             return true;
          }
@@ -4351,9 +4422,11 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       struct pco_volcanic_dma ld = {
          .op = PCO_VOLCANIC_DMA_LD,
          .cc = cc,
-         /* Volcanic SF=4/5 sets Wait-Fence 0/1; fence_set is desched-wait (0). */
-         .sf = (uint8_t)(4U + (drc & 1U)),
-         .fence_set = 0U,
+         /* Volcanic hardware forbids Wait-Fence (sf=4/5) on DMA.LD: emit
+          * Desched-Fence (sf=1/2, fence_set=1<<drc) with consumer fw=0.
+          */
+         .sf = (uint8_t)(1U + (drc & 1U)),
+         .fence_set = (uint8_t)(1U << (drc & 1U)),
          .cache_bypass = true,
          .cache_coherent = true,
          .data = pco_vreg_none(),
@@ -4368,6 +4441,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       };
       if (!vemit_dma(vc, ld))
          return false;
+      vc->drc_wait_fence_mask &= (uint8_t)~(1U << (drc & 1U));
       break;
    }
 
@@ -4414,6 +4488,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       /* Volcanic DXT-48-1536 DMA.ST shaders terminate with CTRL.END fw=1
        * (0x8000071c) on the store's Wait-Fence.
        */
+      vc->drc_wait_fence_mask |= (uint8_t)(1U << (drc & 1U));
       vc->func_dma_st_wait_mask |= (uint8_t)(1U << (drc & 1U));
       break;
    }
@@ -4437,9 +4512,11 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .op = PCO_VOLCANIC_DMA_ATOM32,
          .atomop = aop,
          .cc = cc,
-         /* Volcanic SF=4/5 sets Wait-Fence 0/1; fence_set is desched-wait (0). */
-         .sf = (uint8_t)(4U + (drc & 1U)),
-         .fence_set = 0U,
+         /* Volcanic hardware forbids Wait-Fence (sf=4/5) on DMA.ATOM32: emit
+          * Desched-Fence (sf=1/2, fence_set=1<<drc) with consumer fw=0.
+          */
+         .sf = (uint8_t)(1U + (drc & 1U)),
+         .fence_set = (uint8_t)(1U << (drc & 1U)),
          .cache_coherent = true,
          .data = data,
          .index = pco_vreg_none(),
@@ -4453,6 +4530,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       };
       if (!vemit_dma(vc, at))
          return false;
+      vc->drc_wait_fence_mask &= (uint8_t)~(1U << (drc & 1U));
       break;
    }
 
@@ -4481,6 +4559,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       };
       if (!vemit_dma(vc, idf))
          return false;
+      vc->drc_wait_fence_mask |= (uint8_t)(1U << (drc & 1U));
       break;
    }
 
@@ -4690,6 +4769,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       };
       if (!vemit_itr(vc, it))
          return false;
+      vc->drc_wait_fence_mask |= (uint8_t)(1U << (drc & 1U));
       break;
    }
 
@@ -4850,6 +4930,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
    bool ok = true;
    pco_foreach_func_in_shader (func, shader) {
       vc.func_dma_st_wait_mask = 0;
+      vc.drc_wait_fence_mask = 0;
 
       /* Align subsequent functions to 16B (4 dwords) via CTRL.NOP. */
       unsigned rem = vemit_cur_dword(&vc) & 3U;
