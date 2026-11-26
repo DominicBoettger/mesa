@@ -283,11 +283,14 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
    submit_info.flags.prevent_all_overlap = sub_cmd->uses_barrier;
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+      const enum pvr_volcanic_cdm_bisect_mode bisect =
+         pvr_volcanic_get_cdm_bisect_mode();
       fprintf(stderr,
-              "[pvr-volcanic] CDM submit job=%u cs_base=0x%" PRIx64
+              "[pvr-volcanic] CDM submit job=%u bisect=%s cs_base=0x%" PRIx64
               " ctx_state=0x%" PRIx64 " border=0x%" PRIx64
               " fw_stream_len=%u dispatches=%u shared_regs=%u\n",
               submit_info.job_num,
+              pvr_volcanic_cdm_bisect_mode_name(bisect),
               kmd_info.cdm_ctrl_stream_base.addr,
               kmd_info.cdm_context_state_base.addr,
               kmd_info.border_color_table_addr.addr,

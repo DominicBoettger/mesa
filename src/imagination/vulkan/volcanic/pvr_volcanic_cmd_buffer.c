@@ -331,10 +331,13 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
       return VK_SUCCESS;
 
    if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
-       !pvr_csb_is_empty(&sub_cmd->control_stream)) {
+       !pvr_csb_is_empty(&sub_cmd->control_stream) &&
+       !sub_cmd->cdm_terminated) {
       result = pvr_arch_csb_emit_terminate(&sub_cmd->control_stream);
       if (result != VK_SUCCESS)
          cmd_buffer->status = result;
+      else
+         sub_cmd->cdm_terminated = true;
    } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
               !pvr_csb_is_empty(&sub_cmd->control_stream)) {
       uint32_t term_ppp[3] = { 0 };
@@ -796,6 +799,62 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    if (!sub_cmd)
       return;
 
+   const enum pvr_volcanic_cdm_bisect_mode bisect =
+      pvr_volcanic_get_cdm_bisect_mode();
+
+   if (bisect == PVR_VOLCANIC_CDM_BISECT_TERM_ONLY) {
+      if (!sub_cmd->cdm_terminated) {
+         VkResult term_res =
+            pvr_arch_csb_emit_terminate(&sub_cmd->control_stream);
+         if (term_res != VK_SUCCESS)
+            cmd_buffer->status = term_res;
+         else
+            sub_cmd->cdm_terminated = true;
+      }
+      return;
+   }
+
+   if (bisect == PVR_VOLCANIC_CDM_BISECT_TERM_FW) {
+      if (!sub_cmd->cdm_terminated) {
+         const struct pvr_pds_upload *fence =
+            &cmd_buffer->device->pds_compute_fence_program;
+         const struct pvr_volcanic_cdm_kernel_info fw_term = {
+            .use_ext_block_type = true,
+            .indirect_present = false,
+            .event_object_present = true,
+            .pds_seq_dep = false,
+            .wg_mode = 0U,
+            .usc_unified_size = 0U,
+            .pds_temp_size = 0U,
+            .pds_data_size = DIV_ROUND_UP(fence->data_size, 4U),
+            .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL,
+            .pds_data_addr = PVR_DEV_ADDR(fence->data_offset),
+            .pds_code_addr = PVR_DEV_ADDR(fence->code_offset),
+            .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_PDS,
+            .usc_common_shared = true,
+            .workgroup_x = 0U,
+            .workgroup_y = 0U,
+            .workgroup_z = 0U,
+            .max_instances = 1U,
+            .event_type = 0U,
+            .usc_common_size = 0U,
+            .workgroup_size_x = 1U,
+            .workgroup_size_y = 1U,
+            .workgroup_size_z = 1U,
+         };
+         pvr_csb_set_relocation_mark(&sub_cmd->control_stream);
+         dwords = pvr_arch_csb_alloc_dwords(&sub_cmd->control_stream, 8U);
+         if (dwords) {
+            pvr_volcanic_pack_cdm_kernel(&fw_term, dwords);
+            sub_cmd->cdm_terminated = true;
+         } else {
+            cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
+         }
+         pvr_csb_clear_relocation_mark(&sub_cmd->control_stream);
+      }
+      return;
+   }
+
    const struct pvr_volcanic_pipeline *pipeline = cmd_buffer->compute_pipeline;
    const bool has_real_pds =
       pipeline && pipeline->binary_encoded &&
@@ -808,8 +867,13 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       }
    }
 
+   if (bisect == PVR_VOLCANIC_CDM_BISECT_SHLOAD_ONLY)
+      return;
+
    const uint32_t unified_dwords =
-      pipeline ? MAX2(pipeline->compute.usc_vtxins, 1U) : 1U;
+      (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
+         ? 0U
+         : (pipeline ? MAX2(pipeline->compute.usc_vtxins, 1U) : 1U);
    const uint32_t common_bytes =
       pipeline ? pipeline->compute.usc_coeffs * sizeof(uint32_t) : 0U;
    const uint32_t wg_x = pipeline ? pipeline->compute.workgroup_size[0] : 1U;

@@ -228,13 +228,20 @@ static VkResult pvr_volcanic_upload_compute_pds(
 
    (void)allocator;
 
-   if (cs_data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count > 0U) {
+   const enum pvr_volcanic_cdm_bisect_mode bisect =
+      pvr_volcanic_get_cdm_bisect_mode();
+   const bool strip_doutw = (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS);
+
+   if (!strip_doutw &&
+       cs_data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count >
+          0U) {
       pds_info.has_local_id = true;
       pds_info.local_id_reg =
          cs_data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].start;
    }
 
-   if (cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U) {
+   if (!strip_doutw &&
+       cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U) {
       pds_info.has_workgroup_id = true;
       pds_info.workgroup_id_reg =
          cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start;
@@ -384,15 +391,32 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
       }
 
       if (shader) {
+         const enum pvr_volcanic_cdm_bisect_mode bisect =
+            pvr_volcanic_get_cdm_bisect_mode();
+         const bool use_nop_usc =
+            (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC ||
+             bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS);
+         static const uint32_t volcanic_ctrl_end_usc[1] = { 0x8000031cU };
          const pco_data *cs_data = pco_shader_data(shader);
-         const unsigned bin_size = pco_shader_binary_size(shader);
-         const void *bin_data = pco_shader_binary_data(shader);
+         const unsigned bin_size = use_nop_usc
+                                      ? sizeof(volcanic_ctrl_end_usc)
+                                      : pco_shader_binary_size(shader);
+         const void *bin_data = use_nop_usc
+                                   ? (const void *)volcanic_ctrl_end_usc
+                                   : pco_shader_binary_data(shader);
 
-         pipeline->compute.usc_temps = cs_data->common.temps;
-         pipeline->compute.usc_vtxins = cs_data->common.vtxins;
-         pipeline->compute.usc_coeffs = cs_data->common.coeffs;
+         pipeline->compute.usc_temps = use_nop_usc ? 0U : cs_data->common.temps;
+         pipeline->compute.usc_vtxins =
+            (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
+               ? 0U
+               : cs_data->common.vtxins;
+         pipeline->compute.usc_coeffs =
+            (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
+               ? 0U
+               : cs_data->common.coeffs;
          pipeline->compute.usc_shareds = cs_data->common.shareds;
-         pipeline->compute.entry_offset = cs_data->common.entry_offset;
+         pipeline->compute.entry_offset =
+            use_nop_usc ? 0U : cs_data->common.entry_offset;
 
          for (unsigned s = 0; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
             if (cs_data->common.desc_sets[s].used &&

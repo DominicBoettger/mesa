@@ -9,6 +9,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 
 #include "pco/pco.h"
@@ -142,6 +144,54 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_framebuffer,
                                VkFramebuffer,
                                VK_OBJECT_TYPE_FRAMEBUFFER)
 
+enum pvr_volcanic_cdm_bisect_mode {
+   PVR_VOLCANIC_CDM_BISECT_FULL = 0,
+   PVR_VOLCANIC_CDM_BISECT_TERM_ONLY,
+   PVR_VOLCANIC_CDM_BISECT_TERM_FW,
+   PVR_VOLCANIC_CDM_BISECT_SHLOAD_ONLY,
+   PVR_VOLCANIC_CDM_BISECT_NOP_PDS,
+   PVR_VOLCANIC_CDM_BISECT_NOP_USC,
+};
+
+static inline enum pvr_volcanic_cdm_bisect_mode
+pvr_volcanic_get_cdm_bisect_mode(void)
+{
+   const char *env = getenv("PVR_VOLCANIC_CDM_BISECT");
+   if (!env || !env[0] || strcmp(env, "full") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_FULL;
+   if (strcmp(env, "term_only") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_TERM_ONLY;
+   if (strcmp(env, "term_fw") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_TERM_FW;
+   if (strcmp(env, "shload_only") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_SHLOAD_ONLY;
+   if (strcmp(env, "nop_pds") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_NOP_PDS;
+   if (strcmp(env, "nop_usc") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_NOP_USC;
+   return PVR_VOLCANIC_CDM_BISECT_FULL;
+}
+
+static inline const char *
+pvr_volcanic_cdm_bisect_mode_name(enum pvr_volcanic_cdm_bisect_mode mode)
+{
+   switch (mode) {
+   case PVR_VOLCANIC_CDM_BISECT_TERM_ONLY:
+      return "term_only";
+   case PVR_VOLCANIC_CDM_BISECT_TERM_FW:
+      return "term_fw";
+   case PVR_VOLCANIC_CDM_BISECT_SHLOAD_ONLY:
+      return "shload_only";
+   case PVR_VOLCANIC_CDM_BISECT_NOP_PDS:
+      return "nop_pds";
+   case PVR_VOLCANIC_CDM_BISECT_NOP_USC:
+      return "nop_usc";
+   case PVR_VOLCANIC_CDM_BISECT_FULL:
+   default:
+      return "full";
+   }
+}
+
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
    enum pvr_sub_cmd_type type;
@@ -150,6 +200,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t draw_count;
    uint32_t num_shared_regs;
    bool uses_barrier;
+   bool cdm_terminated;
 
    /* Volcanic graphics DCE / PPP / PBE / ISP state tracking */
    struct pvr_bo *dce_handle_bo;
