@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hwdef/volcanic_hw_defs.h"
@@ -229,7 +230,7 @@ int main(void)
    assert(cpds_prog.data[0] == (uint32_t)(doutu & 0xffffffffU));
    assert(cpds_prog.data[1] == (uint32_t)(doutu >> 32));
    assert(cpds_prog.data[2] == 0U);
-   assert(cpds_prog.data[3] == 0x90000347U); /* wg.xyz -> cf0..2 (COMMON, last=1) */
+   assert(cpds_prog.data[3] == 0x80000347U); /* wg.xyz -> cf0..2 (dest=0, last=1) */
    assert(cpds_prog.data[4] == 0x80000001U); /* local_id -> vi0 (UNIFIED, last=1) */
    assert(cpds_prog.code[0] == 0xdcb40003U); /* BRA !IF1, +3 */
    assert(cpds_prog.code[1] == 0xf4001b01U); /* DOUTW end=1 wg */
@@ -237,6 +238,24 @@ int main(void)
    assert(cpds_prog.code[3] == 0xf0002301U); /* DOUTW end=0 local */
    assert(cpds_prog.code[4] == 0xf8001002U); /* DOUTU cc=1 end=0 */
    assert(cpds_prog.code[5] == 0xd2800000U); /* HALT */
+
+   /* Verify opt-in PVR_VOLCANIC_WGID_DEST=1|2|3 override. */
+   const struct {
+      const char *val;
+      uint32_t expected_data3;
+   } wgid_dest_cases[] = {
+      { "1", 0x90000347U },
+      { "2", 0xa0000347U },
+      { "3", 0xb0000347U },
+   };
+   for (unsigned di = 0; di < ARRAY_SIZE(wgid_dest_cases); ++di) {
+      struct pvr_volcanic_compute_pds_prog dprog = { 0 };
+      assert(setenv("PVR_VOLCANIC_WGID_DEST", wgid_dest_cases[di].val, 1) == 0);
+      pvr_volcanic_emit_compute_pds(&cpds_info, &dprog);
+      assert(dprog.data[3] == wgid_dest_cases[di].expected_data3);
+      assert(dprog.data[4] == 0x80000001U);
+   }
+   assert(unsetenv("PVR_VOLCANIC_WGID_DEST") == 0);
 
    /* 3. Volcanic TEXSTATE 32K (15b w/h), raw byte VA, smpcnt[7:6], WORD3, SAMPLER_WORD1. */
    const struct pvr_volcanic_tex_image_info tinfo = {

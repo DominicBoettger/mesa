@@ -882,8 +882,8 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
          ? 0U
          : (pipeline ? MAX2(pipeline->compute.usc_vtxins, 1U) : 1U);
-   const uint32_t common_bytes =
-      pipeline ? pipeline->compute.usc_coeffs * sizeof(uint32_t) : 0U;
+   const uint32_t common_dwords =
+      pipeline ? pipeline->compute.usc_coeffs : 0U;
    const uint32_t wg_x = pipeline ? pipeline->compute.workgroup_size[0] : 1U;
    const uint32_t wg_y = pipeline ? pipeline->compute.workgroup_size[1] : 1U;
    const uint32_t wg_z = pipeline ? pipeline->compute.workgroup_size[2] : 1U;
@@ -925,7 +925,7 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       .max_instances = pipeline ? pipeline->compute.max_instances
                                 : volcanic_get_max_instances_per_task(dev_info),
       .event_type = has_real_pds ? 2U : 0U,
-      .usc_common_size = DIV_ROUND_UP(common_bytes, 16U),
+      .usc_common_size = DIV_ROUND_UP(common_dwords, 16U),
       .workgroup_size_x = wg_x,
       .workgroup_size_y = wg_y,
       .workgroup_size_z = wg_z,

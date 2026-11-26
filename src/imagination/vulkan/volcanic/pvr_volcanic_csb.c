@@ -7,6 +7,7 @@
 #include "pvr_volcanic_csb.h"
 
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hwdef/volcanic_hw_defs.h"
@@ -403,6 +404,18 @@ void pvr_volcanic_emit_compute_pds(
       prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_bra(
          true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)(2U + wg_writes));
 
+      /* During the IF1==1 coefficient-update PDS phase, Volcanic CDM routes
+       * DOUTW(dest=0) into the workgroup's Coefficient Store (cf0..2, Bank 6),
+       * emitting 0x80000347. Allow opt-in debug override via
+       * PVR_VOLCANIC_WGID_DEST=0|1|2|3.
+       */
+      uint32_t wgid_dest = 0U;
+      const char *wgid_dest_env = getenv("PVR_VOLCANIC_WGID_DEST");
+      if (wgid_dest_env && wgid_dest_env[0] >= '0' && wgid_dest_env[0] <= '3' &&
+          wgid_dest_env[1] == '\0') {
+         wgid_dest = (uint32_t)(wgid_dest_env[0] - '0');
+      }
+
       for (uint32_t i = 0U; i < wg_writes; i++) {
          const bool is_last = (i + 1U == wg_writes);
          const uint32_t c32_idx = next_c32++;
@@ -410,7 +423,7 @@ void pvr_volcanic_emit_compute_pds(
             groups[i],
             wmasks[i],
             swizzles[i],
-            VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+            wgid_dest,
             is_last);
          /* The final Common Store DOUTW sets end=1 because it is immediately
           * followed by the unconditional HALT terminating the IF1=1
