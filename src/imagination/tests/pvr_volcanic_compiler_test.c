@@ -1364,32 +1364,34 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       assert(pco_volcanic_encode_int(&imul_fw1, re) == 3U);
       assert(re[0] == 0x30102020U && re[1] == 0x03980005U && re[2] == 0x840c0e98U);
 
-      /* FOP.FADD r2 = r1 + 1.0f with fw=0 (consumer of Desched-Fence DMA.LD):
-       * W1 == def[1] == 0x00400808 elides to 1-dw 0x8441a64f (equivalent to 2-dw 0441a64f 80400808).
+      /* FOP.FADD r2 = r1 + 1.0f with fw=0, sf=W0 (consumer of Desched-Fence DMA.LD):
+       * Volcanic FOP.FADD takes (src0, src2) with src1=sc0 -> 1-dw 0x8481e64f.
        */
       struct pco_volcanic_fop fadd_fw0 = {
          .op = PCO_VOLCANIC_FOP_FADD,
          .cc = PCO_VOLCANIC_CC_EXEC_MASK,
-         .sf = PCO_VOLCANIC_SF_NONE,
+         .sf = PCO_VOLCANIC_SF_0,
          .fence_wait = 0U,
          .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
          .dst1 = pco_vreg_none(),
          .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
-         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 1),
-         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 1),
          .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
          .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
          .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
          .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
       };
       struct pco_volcanic_fop fadd_dec;
-      assert(pco_volcanic_encode_fop(&fadd_fw0, re) == 1U && re[0] == 0x8441a64fU);
-      const uint32_t fadd_2dw[2] = { 0x0441a64fU, 0x80400808U };
+      assert(pco_volcanic_encode_fop(&fadd_fw0, re) == 1U && re[0] == 0x8481e64fU);
+      const uint32_t fadd_2dw[2] = { 0x0481e64fU, 0x80400808U };
       assert(pco_volcanic_decode_fop(fadd_2dw, 2U, &fadd_dec, &dlen) && dlen == 2U);
       assert(fadd_dec.op == PCO_VOLCANIC_FOP_FADD && fadd_dec.fence_wait == 0U &&
+             fadd_dec.sf == PCO_VOLCANIC_SF_0 &&
              fadd_dec.dst0.bank == PCO_VOLCANIC_BANK_TEMP && fadd_dec.dst0.index == 2U &&
              fadd_dec.src0.bank == PCO_VOLCANIC_BANK_TEMP && fadd_dec.src0.index == 1U &&
-             fadd_dec.src1.bank == PCO_VOLCANIC_BANK_SC && fadd_dec.src1.index == 1U);
+             fadd_dec.src1.bank == PCO_VOLCANIC_BANK_SC && fadd_dec.src1.index == 0U &&
+             fadd_dec.src2.bank == PCO_VOLCANIC_BANK_SC && fadd_dec.src2.index == 1U);
    }
 
    /* 6. Shipping DXT-48-1536 DMA LD & ST vectors + all 11 ATOM32 ops + SH alignment. */
@@ -2255,6 +2257,55 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                 bw[0] == 0x0003b81cU && bw[1] == 0x80000000U);
          assert(pco_volcanic_encode_ctrl(&br_fma, bw) == 2U &&
                 bw[0] == 0x0003f81cU && bw[1] == 0x80000000U);
+      }
+
+      /* Regression: NIR FADD + FMIN + FMAX must emit FOP.FADD and FOP.FCOMP
+       * with src1 == sc0 and the second operand in src2.
+       */
+      {
+         nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_fop_src2_check");
+         fb.shader->info.internal = false;
+         fb.shader->info.workgroup_size[0] = 64;
+         fb.shader->info.workgroup_size[1] = 1;
+         fb.shader->info.workgroup_size[2] = 1;
+
+         nir_def *tid = nir_load_local_invocation_index(&fb);
+         nir_def *off = nir_ishl_imm(&fb, tid, 2);
+         nir_def *base = nir_vec2(&fb, nir_iadd_imm(&fb, off, 0x48000), nir_imm_int(&fb, 0));
+         nir_def *x = nir_load_global_2x32(&fb, 1, 32, base, .align_mul = 4);
+         nir_def *added = nir_fadd_imm(&fb, x, 1.0);
+         nir_def *clamped = nir_fmax(&fb, nir_fmin(&fb, added, nir_imm_float(&fb, 2.0f)),
+                                     nir_imm_float(&fb, 0.0f));
+         nir_store_global_2x32(&fb, clamped, base, .write_mask = 1, .align_mul = 4);
+
+         pco_data fdata = { 0 };
+         pco_shader *fsh = compile_compute_end_to_end(volcanic_ctx, fb.shader, &fdata, mem_ctx);
+         assert(pco_shader_encode_status(fsh) == PCO_ENCODE_STATUS_OK);
+         const uint32_t *fw = pco_shader_binary_data(fsh);
+         const unsigned fdw = pco_shader_binary_size(fsh) / sizeof(uint32_t);
+         validate_volcanic_binary_stream(fw, fdw, NULL, NULL, NULL, NULL, NULL);
+         bool saw_fadd = false, saw_fcomp = false;
+         for (unsigned off_w = 0; off_w < fdw; ) {
+            enum pco_volcanic_family fam = pco_volcanic_classify_w0(fw[off_w]);
+            unsigned len = pco_volcanic_packet_len(fw + off_w, fdw - off_w);
+            if (fam == PCO_VOLCANIC_FAM_FOP) {
+               struct pco_volcanic_fop f;
+               assert(pco_volcanic_decode_fop(fw + off_w, fdw - off_w, &f, NULL));
+               if (f.op == PCO_VOLCANIC_FOP_FADD) {
+                  assert(f.src1.bank == PCO_VOLCANIC_BANK_SC && f.src1.index == 0U);
+                  assert(!(f.src2.bank == PCO_VOLCANIC_BANK_SC && f.src2.index == 0U));
+                  saw_fadd = true;
+               } else if (f.op == PCO_VOLCANIC_FOP_FCOMP) {
+                  assert(f.src1.bank == PCO_VOLCANIC_BANK_SC && f.src1.index == 0U);
+                  saw_fcomp = true;
+               }
+            }
+            off_w += len;
+         }
+         assert(saw_fadd && saw_fcomp);
+         ralloc_free(fb.shader);
       }
    }
 

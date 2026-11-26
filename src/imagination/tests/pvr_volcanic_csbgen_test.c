@@ -273,6 +273,19 @@ int main(void)
       assert(unsetenv("PVR_VOLCANIC_PDS_IF1_BRA") == 0);
    }
 
+   /* Verify opt-in PVR_VOLCANIC_PDS_REF_IF1=1 reference 5-dw IF1 hook (DEST=0, DOUTU end=1). */
+   {
+      struct pvr_volcanic_compute_pds_prog rprog = { 0 };
+      assert(setenv("PVR_VOLCANIC_PDS_REF_IF1", "1", 1) == 0);
+      pvr_volcanic_emit_compute_pds(&cpds_info, &rprog);
+      assert(rprog.code_size_dw == 5U);
+      assert(rprog.code[0] == 0xdcb40002U && rprog.code[1] == 0xf4001b01U &&
+             rprog.code[2] == 0xf0002301U && rprog.code[3] == 0xfc001002U &&
+             rprog.code[4] == 0xd2800000U);
+      assert(rprog.data[3] == 0x80000347U && rprog.data[4] == 0x80000001U);
+      assert(unsetenv("PVR_VOLCANIC_PDS_REF_IF1") == 0);
+   }
+
    /* 3. Volcanic TEXSTATE 32K (15b w/h), raw byte VA, smpcnt[7:6], WORD3, SAMPLER_WORD1. */
    const struct pvr_volcanic_tex_image_info tinfo = {
       .width = 32768U, /* proves 15-bit width [41:27] */

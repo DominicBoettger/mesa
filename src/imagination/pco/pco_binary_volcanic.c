@@ -3220,15 +3220,10 @@ static bool vemit_compare_to_p0(struct vemit_ctx *vc,
       uint8_t ftst;
       if (!vmap_fop_cmp_tst(tst_op, &ftst))
          return false;
-      if (s1_neg || s1_abs) {
-         struct pco_volcanic_reg tmp = vemit_alloc_int(vc);
-         if (!vemit_reg_copy(vc, cc, tmp, s1, s1_neg, s1_abs, false))
-            return false;
-         s1 = tmp;
-      }
       if (!vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &s0) ||
           !vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &s1))
          return false;
+      /* Volcanic FOP.FCOMP compares (src0, src2) with src1=sc0. */
       struct pco_volcanic_fop f = {
          .op = PCO_VOLCANIC_FOP_FCOMP,
          .cc = cc,
@@ -3237,14 +3232,16 @@ static bool vemit_compare_to_p0(struct vemit_ctx *vc,
          .dst0 = pco_vreg_none(),
          .dst1 = pco_vreg_none(),
          .src0 = s0,
-         .src1 = s1,
-         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = s1,
          .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
          .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
          .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
          .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
          .src0_neg = s0_neg,
          .src0_abs = s0_abs,
+         .src2_neg = s1_neg,
+         .src2_abs = s1_abs,
       };
       return vemit_fop(vc, f);
    }
@@ -3931,11 +3928,29 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       if (instr->op == PCO_OP_FMAD && !vmap_ref(vc, instr->src[2], &s2))
          return false;
 
-      if (instr->src[1].neg || instr->src[1].abs) {
-         struct pco_volcanic_reg tmp = vemit_alloc_int(vc);
-         if (!vemit_reg_copy(vc, cc, tmp, s1, instr->src[1].neg, instr->src[1].abs, false))
-            return false;
-         s1 = tmp;
+      bool s2_neg = false, s2_abs = false, s2_flr = false;
+      if (instr->op == PCO_OP_FADD) {
+         /* Volcanic FOP.FADD computes dst0 = src0 + src2 with src1=sc0
+          * (matching the FMA datapath where only src0 and src2 carry
+          * neg/abs/flr modifiers).
+          */
+         s2 = s1;
+         s1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+         s2_neg = instr->src[1].neg;
+         s2_abs = instr->src[1].abs;
+         s2_flr = instr->src[1].flr;
+      } else {
+         if (instr->src[1].neg || instr->src[1].abs) {
+            struct pco_volcanic_reg tmp = vemit_alloc_int(vc);
+            if (!vemit_reg_copy(vc, cc, tmp, s1, instr->src[1].neg, instr->src[1].abs, false))
+               return false;
+            s1 = tmp;
+         }
+         if (instr->op == PCO_OP_FMAD) {
+            s2_neg = instr->src[2].neg;
+            s2_abs = instr->src[2].abs;
+            s2_flr = instr->src[2].flr;
+         }
       }
       if (!vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &s0) ||
           !vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &s1) ||
@@ -3959,9 +3974,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .src0_neg = instr->src[0].neg,
          .src0_abs = instr->src[0].abs,
          .src0_flr = instr->src[0].flr,
-         .src2_neg = instr->op == PCO_OP_FMAD ? instr->src[2].neg : false,
-         .src2_abs = instr->op == PCO_OP_FMAD ? instr->src[2].abs : false,
-         .src2_flr = instr->op == PCO_OP_FMAD ? instr->src[2].flr : false,
+         .src2_neg = s2_neg,
+         .src2_abs = s2_abs,
+         .src2_flr = s2_flr,
       };
       if (!vemit_fop(vc, f))
          return false;
