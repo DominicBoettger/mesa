@@ -6,11 +6,14 @@
 
 #include "pvr_descriptor_set.h"
 
+#include <inttypes.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
 
 #include "pvr_buffer.h"
+#include "pvr_debug.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_image.h"
@@ -97,6 +100,19 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                                             binfo->offset,
                                             binfo->range);
                desc.offset = 0U;
+               if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+                  fprintf(stderr,
+                          "[pvr-volcanic] UpdateDescriptorSets binding=%u elem=%u "
+                          "type=%d buf_dev_addr=0x%" PRIx64 " binfo_off=0x%" PRIx64
+                          " desc_addr=0x%" PRIx64 " desc_size=%u\n",
+                          write->dstBinding,
+                          elem,
+                          (int)write->descriptorType,
+                          buf->dev_addr.addr,
+                          (uint64_t)binfo->offset,
+                          desc.addr,
+                          desc.size);
+               }
             }
 
             if (write->descriptorType ==
