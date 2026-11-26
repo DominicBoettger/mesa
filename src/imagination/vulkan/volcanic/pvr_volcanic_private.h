@@ -148,9 +148,11 @@ enum pvr_volcanic_cdm_bisect_mode {
    PVR_VOLCANIC_CDM_BISECT_FULL = 0,
    PVR_VOLCANIC_CDM_BISECT_TERM_ONLY,
    PVR_VOLCANIC_CDM_BISECT_TERM_FW,
+   PVR_VOLCANIC_CDM_BISECT_TERM_8000,
    PVR_VOLCANIC_CDM_BISECT_SHLOAD_ONLY,
    PVR_VOLCANIC_CDM_BISECT_NOP_PDS,
    PVR_VOLCANIC_CDM_BISECT_NOP_USC,
+   PVR_VOLCANIC_CDM_BISECT_FULL_8000,
 };
 
 static inline enum pvr_volcanic_cdm_bisect_mode
@@ -163,12 +165,16 @@ pvr_volcanic_get_cdm_bisect_mode(void)
       return PVR_VOLCANIC_CDM_BISECT_TERM_ONLY;
    if (strcmp(env, "term_fw") == 0)
       return PVR_VOLCANIC_CDM_BISECT_TERM_FW;
+   if (strcmp(env, "term_8000") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_TERM_8000;
    if (strcmp(env, "shload_only") == 0)
       return PVR_VOLCANIC_CDM_BISECT_SHLOAD_ONLY;
    if (strcmp(env, "nop_pds") == 0)
       return PVR_VOLCANIC_CDM_BISECT_NOP_PDS;
    if (strcmp(env, "nop_usc") == 0)
       return PVR_VOLCANIC_CDM_BISECT_NOP_USC;
+   if (strcmp(env, "full_8000") == 0)
+      return PVR_VOLCANIC_CDM_BISECT_FULL_8000;
    return PVR_VOLCANIC_CDM_BISECT_FULL;
 }
 
@@ -180,12 +186,16 @@ pvr_volcanic_cdm_bisect_mode_name(enum pvr_volcanic_cdm_bisect_mode mode)
       return "term_only";
    case PVR_VOLCANIC_CDM_BISECT_TERM_FW:
       return "term_fw";
+   case PVR_VOLCANIC_CDM_BISECT_TERM_8000:
+      return "term_8000";
    case PVR_VOLCANIC_CDM_BISECT_SHLOAD_ONLY:
       return "shload_only";
    case PVR_VOLCANIC_CDM_BISECT_NOP_PDS:
       return "nop_pds";
    case PVR_VOLCANIC_CDM_BISECT_NOP_USC:
       return "nop_usc";
+   case PVR_VOLCANIC_CDM_BISECT_FULL_8000:
+      return "full_8000";
    case PVR_VOLCANIC_CDM_BISECT_FULL:
    default:
       return "full";

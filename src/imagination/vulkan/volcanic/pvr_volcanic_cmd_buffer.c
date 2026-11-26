@@ -192,9 +192,14 @@ VkResult PVR_PER_ARCH(csb_emit_terminate)(struct pvr_csb *csb)
       const pvr_dev_addr_t fence_data = PVR_DEV_ADDR(fence->data_offset);
       const pvr_dev_addr_t fence_code = PVR_DEV_ADDR(fence->code_offset);
       const uint32_t fence_data_chunks = DIV_ROUND_UP(fence->data_size, 4U);
+      const enum pvr_volcanic_cdm_bisect_mode bisect =
+         pvr_volcanic_get_cdm_bisect_mode();
+      const bool append_8000 =
+         (bisect == PVR_VOLCANIC_CDM_BISECT_TERM_8000 ||
+          bisect == PVR_VOLCANIC_CDM_BISECT_FULL_8000);
 
       pvr_csb_set_relocation_mark(csb);
-      uint32_t *dwords = pvr_arch_csb_alloc_dwords(csb, 16U);
+      uint32_t *dwords = pvr_arch_csb_alloc_dwords(csb, append_8000 ? 17U : 16U);
       if (dwords) {
          pvr_volcanic_pack_cdm_fence_kernel(fence_data,
                                             fence_code,
@@ -204,6 +209,8 @@ VkResult PVR_PER_ARCH(csb_emit_terminate)(struct pvr_csb *csb)
                                                 fence_code,
                                                 fence_data_chunks,
                                                 dwords + 8U);
+         if (append_8000)
+            dwords[16] = pvr_volcanic_pack_cdm_terminate();
       }
       pvr_csb_clear_relocation_mark(csb);
       return pvr_csb_get_status(csb);
@@ -802,7 +809,8 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    const enum pvr_volcanic_cdm_bisect_mode bisect =
       pvr_volcanic_get_cdm_bisect_mode();
 
-   if (bisect == PVR_VOLCANIC_CDM_BISECT_TERM_ONLY) {
+   if (bisect == PVR_VOLCANIC_CDM_BISECT_TERM_ONLY ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_TERM_8000) {
       if (!sub_cmd->cdm_terminated) {
          VkResult term_res =
             pvr_arch_csb_emit_terminate(&sub_cmd->control_stream);
