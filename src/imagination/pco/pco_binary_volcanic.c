@@ -2511,17 +2511,17 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
 }
 
 
-/* Compute workgroup-ID bank & fence mode (default: Bank 6 CF -> cf0..cf2):
- *  - unset / "cf" (default): Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
+/* Compute workgroup-ID bank & fence mode (default: Bank 5 VI -> vi1..vi3):
+ *  - unset / "vi" (default): Bank 5 (VI) vi1..vi3 -> INT.IADD r0 = vi1 + sc0 (sf=W0)
+ *  - "cf":                   Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
  *  - "cf_d0":                Bank 6 (CF) + Desched-Fence D0 (sf=1, fs=1) -> 0x4003a8ca 0x80000808
- *  - "vi":                   Bank 1 (VI) vi1..vi3 -> INT.IADD r0 = vi1 + sc0 (sf=W0)
  *  - "cs":                   Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a
  *  - "zero":                 Diagnostic isolation -> SC0 (FOP.FMOV sf=W0)
  */
 enum pco_volcanic_wgid_mode {
-   PCO_VOLCANIC_WGID_CF_W0 = 0,
-   PCO_VOLCANIC_WGID_CF_D0 = 1,
-   PCO_VOLCANIC_WGID_VI = 2,
+   PCO_VOLCANIC_WGID_VI = 0,
+   PCO_VOLCANIC_WGID_CF_W0 = 1,
+   PCO_VOLCANIC_WGID_CF_D0 = 2,
    PCO_VOLCANIC_WGID_CS_W0 = 3,
    PCO_VOLCANIC_WGID_ZERO = 4,
 };
@@ -2529,17 +2529,17 @@ enum pco_volcanic_wgid_mode {
 static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
 {
    const char *env = getenv("PVR_VOLCANIC_WGID_BANK");
-   if (!env || !env[0] || strcmp(env, "cf") == 0)
+   if (!env || !env[0] || strcmp(env, "vi") == 0)
+      return PCO_VOLCANIC_WGID_VI;
+   if (strcmp(env, "cf") == 0)
       return PCO_VOLCANIC_WGID_CF_W0;
    if (strcmp(env, "cf_d0") == 0)
       return PCO_VOLCANIC_WGID_CF_D0;
-   if (strcmp(env, "vi") == 0)
-      return PCO_VOLCANIC_WGID_VI;
    if (strcmp(env, "cs") == 0)
       return PCO_VOLCANIC_WGID_CS_W0;
    if (strcmp(env, "zero") == 0)
       return PCO_VOLCANIC_WGID_ZERO;
-   return PCO_VOLCANIC_WGID_CF_W0;
+   return PCO_VOLCANIC_WGID_VI;
 }
 
 static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg *out)

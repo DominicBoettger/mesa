@@ -373,38 +373,20 @@ void pvr_volcanic_emit_compute_pds(
    uint32_t next_c32 = 3U;
    uint32_t pc = 0U;
 
-   const char *ref_if1_env = getenv("PVR_VOLCANIC_PDS_REF_IF1");
-   const bool use_ref_if1 = (ref_if1_env && strcmp(ref_if1_env, "1") == 0);
-
    if (info->has_workgroup_id) {
-      /* Default (silicon-proven Retest #36 4-dw unconditional IF0 PDS):
-       *   code: f0001b01 f0002301 f8001002 d2800000
-       *   data[3]=0x00000d0e (dest=0 UNIFIED_STORE -> vi1..vi3, last=0).
-       * Opt-in PVR_VOLCANIC_PDS_REF_IF1=1 (reference 5-dw IF1 compute PDS):
-       *   code: dcb40002 f4001b01 f0002301 fc001002 d2800000
-       *   data[3]=0x80000347 (dest=0, last=1, end=1), DOUTU cc=1 end=1.
-       * Opt-in diagnostic hook PVR_VOLCANIC_PDS_IF1_BRA=<hex>:
-       *   emits 5-dw <bra> f4001b01 f0002301 f8001002 d2800000 with
-       *   data[3]=0x90000347 (dest=1 COMMON_STORE, last=1, end=1).
-       * Opt-in PVR_VOLCANIC_WGID_DEST=0|1|2|3 overrides dest in any mode.
+      /* Default (vendor-exact Volcanic 5-dw IF1 compute primary PDS):
+       *   code[0]: 0xdcb40002 (BRA !IF1, +(1 + wg_writes))
+       *   code[1]: 0xf4001b01 (DOUTW end=1, temp64[0] -> vi1..vi3 via data[3])
+       *   code[2]: 0xf0002301 (DOUTW end=0, temp64[0] -> vi0 via data[4])
+       *   code[3]: 0xfc001002 (DOUTU cc=1, end=1)
+       *   code[4]: 0xd2800000 (HALT)
+       *   data[3]: 0x80000d0e (DEST=0 UNIFIED_STORE, LAST=1, swiz=0xd0, wmask=0xe)
+       *   data[4]: 0x80000001 (DEST=0 UNIFIED_STORE, LAST=1, wmask=0x1)
+       * Opt-in diagnostic hooks:
+       *   PVR_VOLCANIC_PDS_IF1_BRA=<hex>: override code[0] branch word
+       *   PVR_VOLCANIC_WGID_DEST=0|1|2|3: override DOUTW dest field
        */
-      bool use_if1_bra = use_ref_if1;
-      uint32_t if1_bra_word = 0U;
-      if (!use_ref_if1) {
-         const char *bra_env = getenv("PVR_VOLCANIC_PDS_IF1_BRA");
-         if (bra_env && bra_env[0] != '\0') {
-            char *endp = NULL;
-            unsigned long parsed = strtoul(bra_env, &endp, 16);
-            if (endp && *endp == '\0' && parsed != 0UL && parsed <= 0xffffffffUL) {
-               use_if1_bra = true;
-               if1_bra_word = (uint32_t)parsed;
-            }
-         }
-      }
-
-      uint32_t wgid_dest = (use_if1_bra && !use_ref_if1)
-                              ? VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE
-                              : VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE;
+      uint32_t wgid_dest = VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE;
       const char *wgid_dest_env = getenv("PVR_VOLCANIC_WGID_DEST");
       if (wgid_dest_env && wgid_dest_env[0] >= '0' && wgid_dest_env[0] <= '3' &&
           wgid_dest_env[1] == '\0') {
@@ -412,8 +394,7 @@ void pvr_volcanic_emit_compute_pds(
       }
 
       uint32_t wgid_base_reg = info->workgroup_id_reg;
-      if (!use_ref_if1 &&
-          wgid_dest == VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE &&
+      if (wgid_dest == VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE &&
           info->has_local_id && wgid_base_reg == info->local_id_reg) {
          wgid_base_reg = info->local_id_reg + 1U;
       }
@@ -444,19 +425,19 @@ void pvr_volcanic_emit_compute_pds(
          swizzles[slot] |= src_comp << (lane * 2U);
       }
 
-      if (use_if1_bra) {
-         prog_out->code[pc++] =
-            use_ref_if1
-               ? pvr_volcanic_pack_pds_inst_bra(
-                    true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)(1U + wg_writes))
-               : if1_bra_word;
+      uint32_t bra_word = pvr_volcanic_pack_pds_inst_bra(
+         true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)(1U + wg_writes));
+      const char *bra_env = getenv("PVR_VOLCANIC_PDS_IF1_BRA");
+      if (bra_env && bra_env[0] != '\0') {
+         char *endp = NULL;
+         unsigned long parsed = strtoul(bra_env, &endp, 16);
+         if (endp && *endp == '\0' && parsed != 0UL && parsed <= 0xffffffffUL)
+            bra_word = (uint32_t)parsed;
       }
+      prog_out->code[pc++] = bra_word;
 
       for (uint32_t i = 0U; i < wg_writes; i++) {
-         const bool is_last =
-            use_if1_bra ? (i + 1U == wg_writes)
-                        : (!info->has_local_id && i + 1U == wg_writes);
-         const bool end_bit = use_if1_bra && is_last;
+         const bool is_last = (i + 1U == wg_writes);
          const uint32_t c32_idx = next_c32++;
          prog_out->data[c32_idx] = pvr_volcanic_pack_pds_doutw_src1(
             groups[i],
@@ -465,7 +446,7 @@ void pvr_volcanic_emit_compute_pds(
             wgid_dest,
             is_last);
          prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
-            false, end_bit, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
+            false, is_last, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
       }
    }
 
@@ -484,11 +465,12 @@ void pvr_volcanic_emit_compute_pds(
          false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
    }
 
-   /* Predicated on IF0 (cc=1); default end=0 (0xf8001002), or end=1
-    * (0xfc001002) under opt-in PVR_VOLCANIC_PDS_REF_IF1=1, followed by HALT.
+   /* Vendor-exact compute primary DOUTU (cc=1 IF0, end=1 -> 0xfc001002 when
+    * workgroup_id IF1 pass is present; end=0 -> 0xf8001002 otherwise),
+    * followed by unconditional HALT.
     */
-   prog_out->code[pc++] =
-      pvr_volcanic_pack_pds_inst_doutu(true, use_ref_if1, 0U, 2U);
+   prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutu(
+      true, info->has_workgroup_id, 0U, 2U);
    prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_halt(false);
 
    prog_out->code_size_dw = pc;

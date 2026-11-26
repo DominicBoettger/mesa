@@ -885,8 +885,8 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
          : (pipeline ? MAX2(pipeline->compute.usc_vtxins, 1U) : 1U);
    if (bisect != PVR_VOLCANIC_CDM_BISECT_NOP_PDS && min_vtxins > unified_dwords)
       unified_dwords = min_vtxins;
-   const uint32_t common_dwords =
-      pipeline ? pipeline->compute.usc_coeffs : 0U;
+   const uint32_t local_mem_bytes =
+      pipeline ? pipeline->compute.shared_size : 0U;
    const uint32_t wg_x = pipeline ? pipeline->compute.workgroup_size[0] : 1U;
    const uint32_t wg_y = pipeline ? pipeline->compute.workgroup_size[1] : 1U;
    const uint32_t wg_z = pipeline ? pipeline->compute.workgroup_size[2] : 1U;
@@ -928,7 +928,11 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       .max_instances = pipeline ? pipeline->compute.max_instances
                                 : volcanic_get_max_instances_per_task(dev_info),
       .event_type = has_real_pds ? 2U : 0U,
-      .usc_common_size = DIV_ROUND_UP(common_dwords, 16U),
+      /* Volcanic CDMCTRL_KERNEL8.usc_common_size allocates compute workgroup
+       * shared/local memory in 512-dword (2048-byte) blocks (0 when unused;
+       * gl_WorkGroupID lives in Unified Store vi1..vi3, not Common Store).
+       */
+      .usc_common_size = DIV_ROUND_UP(local_mem_bytes, 2048U),
       .workgroup_size_x = wg_x,
       .workgroup_size_y = wg_y,
       .workgroup_size_z = wg_z,
