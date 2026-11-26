@@ -750,7 +750,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       .workgroup_z = 0U,
       .max_instances = 1U,
       .event_type = 0U,
-      .usc_common_size = DIV_ROUND_UP(pipeline->compute.usc_shareds * 4U, 16U),
+      .usc_common_size = DIV_ROUND_UP(pipeline->compute.usc_shareds, 16U),
       .workgroup_size_x = 1U,
       .workgroup_size_y = 1U,
       .workgroup_size_z = 1U,

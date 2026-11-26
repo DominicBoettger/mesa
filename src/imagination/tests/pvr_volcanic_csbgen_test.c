@@ -139,13 +139,15 @@ int main(void)
    assert(term.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_TERMINATE);
 
    /* 2a. Volcanic primary CDM dealloc-fence-and-terminate block (block_type=3
-    * + BIT(28)) and DOUTC fence PDS program (0xf4001003, 0xd2800000).
+    * + BIT(28)) and DOUTC fence PDS program (BRA !IF1 +2, HALT, DOUTC, HALT).
     */
-   uint32_t fence_code[2] = { 0 };
+   uint32_t fence_code[4] = { 0 };
    uint32_t fence_data[4] = { 0 };
    pvr_volcanic_emit_compute_fence_pds(fence_code, fence_data);
-   assert(fence_code[0] == 0xf4001003U);
+   assert(fence_code[0] == 0xdcb40002U);
    assert(fence_code[1] == 0xd2800000U);
+   assert(fence_code[2] == 0xf4001003U);
+   assert(fence_code[3] == 0xd2800000U);
    assert(fence_data[0] == 1U && fence_data[1] == 0U &&
           fence_data[2] == 0U && fence_data[3] == 0U);
 

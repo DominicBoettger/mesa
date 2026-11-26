@@ -333,16 +333,20 @@ uint32_t pvr_volcanic_pack_pds_inst_halt(bool cc)
    return 0xd2800000U | ((uint32_t)cc << 27);
 }
 
-void pvr_volcanic_emit_compute_fence_pds(uint32_t code_out[static 2],
+void pvr_volcanic_emit_compute_fence_pds(uint32_t code_out[static 4],
                                          uint32_t data_out[static 4])
 {
    /* Pure Volcanic CDM dealloc-fence/terminate PDS program:
-    *   code[0]: DOUTC end=1, src1=const32[2], src0=const64[0] (0xf4001003)
+    *   code[0]: BRA !IF1, +2 (0xdcb40002) - skip coeff-update pass
     *   code[1]: HALT (0xd2800000)
+    *   code[2]: DOUTC end=1, src1=const32[2], src0=const64[0] (0xf4001003)
+    *   code[3]: HALT (0xd2800000)
     *   data[0..3]: const64[0]=1, const32[2]=0, pad=0 (1x 16-byte chunk)
     */
-   code_out[0] = pvr_volcanic_pack_pds_inst_doutc(false, true, 0U, 2U);
+   code_out[0] = pvr_volcanic_pack_pds_inst_bra(true, PVR_VOLCANIC_PDS_PRED_IF1, 2);
    code_out[1] = pvr_volcanic_pack_pds_inst_halt(false);
+   code_out[2] = pvr_volcanic_pack_pds_inst_doutc(false, true, 0U, 2U);
+   code_out[3] = pvr_volcanic_pack_pds_inst_halt(false);
 
    data_out[0] = 1U;
    data_out[1] = 0U;

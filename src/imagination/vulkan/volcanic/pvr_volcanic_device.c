@@ -67,7 +67,7 @@ static VkResult pvr_volcanic_init_null_pages(struct pvr_device *device)
 
 static VkResult pvr_volcanic_init_compute_fence_pds(struct pvr_device *device)
 {
-   uint32_t fence_code[2];
+   uint32_t fence_code[4];
    uint32_t fence_data[4];
    VkResult result;
 
@@ -88,7 +88,7 @@ static VkResult pvr_volcanic_init_compute_fence_pds(struct pvr_device *device)
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
       fprintf(stderr,
               "[pvr-volcanic] compute fence PDS: pds_data_off=0x%" PRIx32
-              "(%udw) pds_code_off=0x%" PRIx32 "(%udw) code=%08x %08x "
+              "(%udw) pds_code_off=0x%" PRIx32 "(%udw) code=%08x %08x %08x %08x "
               "data=%08x %08x\n",
               device->pds_compute_fence_program.data_offset,
               device->pds_compute_fence_program.data_size,
@@ -96,6 +96,8 @@ static VkResult pvr_volcanic_init_compute_fence_pds(struct pvr_device *device)
               device->pds_compute_fence_program.code_size,
               fence_code[0],
               fence_code[1],
+              fence_code[2],
+              fence_code[3],
               fence_data[0],
               fence_data[1]);
    }

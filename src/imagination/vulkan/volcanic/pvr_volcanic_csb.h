@@ -294,7 +294,7 @@ uint32_t pvr_volcanic_pack_pds_inst_bra(bool neg,
 
 uint32_t pvr_volcanic_pack_pds_inst_halt(bool cc);
 
-void pvr_volcanic_emit_compute_fence_pds(uint32_t code_out[static 2],
+void pvr_volcanic_emit_compute_fence_pds(uint32_t code_out[static 4],
                                          uint32_t data_out[static 4]);
 
 void pvr_volcanic_emit_compute_pds(
