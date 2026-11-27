@@ -26,6 +26,7 @@
 #include "pvr_winsys.h"
 #include "util/macros.h"
 #include "vk_alloc.h"
+#include "vk_common_entrypoints.h"
 #include "vk_log.h"
 #include "vk_queue.h"
 #include "vk_sync.h"
@@ -332,6 +333,18 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
    if (result != VK_SUCCESS)
       return result;
 
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM) &&
+       device->compute_local_mem_spill_bo &&
+       device->compute_local_mem_spill_bo->bo &&
+       device->compute_local_mem_spill_bo->bo->map) {
+      memset(device->compute_local_mem_spill_bo->bo->map,
+             0,
+             4U * 1024U * 1024U);
+      __atomic_store_n(&device->compute_spill_debug_pending,
+                       true,
+                       __ATOMIC_RELEASE);
+   }
+
    result = device->ws->ops->compute_submit(compute_ctx->ws_ctx,
                                             &submit_info,
                                             dev_info,
@@ -540,6 +553,75 @@ void pvr_volcanic_queues_destroy(struct pvr_device *device)
    vk_free(&device->vk.alloc, device->queues);
    device->queues = NULL;
    device->queue_count = 0U;
+}
+
+static void pvr_volcanic_dump_compute_spill_bo(struct pvr_device *device)
+{
+   if (!device ||
+       !__atomic_exchange_n(&device->compute_spill_debug_pending,
+                            false,
+                            __ATOMIC_ACQ_REL)) {
+      return;
+   }
+
+   if (!device->compute_local_mem_spill_bo ||
+       !device->compute_local_mem_spill_bo->bo ||
+       !device->compute_local_mem_spill_bo->bo->map) {
+      return;
+   }
+
+   const uint8_t *base =
+      (const uint8_t *)device->compute_local_mem_spill_bo->bo->map;
+   uint32_t nonzero_slots = 0U;
+   uint32_t printed = 0U;
+
+   for (uint32_t slot = 0U; slot < 2048U; slot++) {
+      const uint32_t off = slot * 0x800U;
+      const uint32_t *w = (const uint32_t *)(base + off);
+      if (w[0] != 0U || w[1] != 0U || w[2] != 0U) {
+         nonzero_slots++;
+         if (printed < 16U) {
+            fprintf(stderr,
+                    "[pvr-volcanic] spill[slot=%u sr9=%u sr56=%u off=0x%x]: "
+                    "%08x %08x %08x\n",
+                    slot,
+                    slot >> 7,
+                    slot & 127U,
+                    off,
+                    w[0],
+                    w[1],
+                    w[2]);
+            printed++;
+         }
+      }
+   }
+
+   fprintf(stderr,
+           "[pvr-volcanic] spill scan: nonzero_slots=%u / 2048\n",
+           nonzero_slots);
+}
+
+VkResult PVR_PER_ARCH(WaitForFences)(VkDevice _device,
+                                     uint32_t fenceCount,
+                                     const VkFence *pFences,
+                                     VkBool32 waitAll,
+                                     uint64_t timeout)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VkResult result =
+      vk_common_WaitForFences(_device, fenceCount, pFences, waitAll, timeout);
+   if (result == VK_SUCCESS && PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
+      pvr_volcanic_dump_compute_spill_bo(device);
+   return result;
+}
+
+VkResult PVR_PER_ARCH(QueueWaitIdle)(VkQueue _queue)
+{
+   VK_FROM_HANDLE(pvr_queue, queue, _queue);
+   VkResult result = vk_common_QueueWaitIdle(_queue);
+   if (result == VK_SUCCESS && PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
+      pvr_volcanic_dump_compute_spill_bo(queue->device);
+   return result;
 }
 
 VkResult PVR_PER_ARCH(QueueBindSparse)(VkQueue _queue,

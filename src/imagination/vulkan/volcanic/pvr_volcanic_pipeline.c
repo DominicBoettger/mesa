@@ -267,8 +267,21 @@ static VkResult pvr_volcanic_upload_compute_pds(
        device->heaps.usc_heap->base_addr.addr) +
       pipeline->compute.entry_offset);
 
+   /* Shipping Volcanic compute shaders set DOUTU_SRC0 bit 30 (mode=1) only when
+    * the shader uses workgroup barriers; non-barrier shaders default to mode=0.
+    * Opt-in PVR_VOLCANIC_MAIN_DOUTU_MODE=0|1 overrides for A/B testing.
+    */
+   bool main_doutu_mode = cs_data->common.uses.barriers;
+   const char *doutu_mode_env = getenv("PVR_VOLCANIC_MAIN_DOUTU_MODE");
+   if (doutu_mode_env && doutu_mode_env[1] == '\0') {
+      if (doutu_mode_env[0] == '0')
+         main_doutu_mode = false;
+      else if (doutu_mode_env[0] == '1')
+         main_doutu_mode = true;
+   }
+
    pds_info.doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
-      usc_exec_offset, pipeline->compute.usc_temps, true, false, false);
+      usc_exec_offset, pipeline->compute.usc_temps, main_doutu_mode, false, false);
 
    pvr_volcanic_emit_compute_pds(&pds_info, &pds_prog);
 

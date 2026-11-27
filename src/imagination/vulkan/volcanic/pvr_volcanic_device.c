@@ -141,24 +141,45 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
     * PVR_VOLCANIC_COEFF_USC_MODE env selector:
     *   - unset / "dma_spill" (default): 12-dw verbatim shipping sr9/sr56 DMA.ST into
     *                                    4 MiB ComputeLocalMemorySpillBuffer at sh4:sh5
-    *                                    (stride sh6=0x800, stores vi0..vi2 12B, ZERO ISA_MOV)
+    *                                    (stride sh6=0x800, stores vi0..vi2 12B or vi0 4B
+    *                                    when PVR_VOLCANIC_WGID_1COMP=1, ZERO ISA_MOV)
+    *   - "dma_spill_const1":            16-dw spill canary storing constant 1 (4B) via
+    *                                    sr9/sr56 DMA.ST (no vi0 read, ZERO ISA_MOV)
     *   - "none":                        Shipping 5-dw IF1 PDS (no coeff_usc; DOUTW end=1)
     *   - "stmov_flat_vi" / "stmov_flat_const1": Legacy W2[7]=1 flat-local diagnostic stubs
     *   - "iidxwrite_vi" / "iidxwrite_const1": Legacy W2[7]=0 Bank 9 CS diagnostic stubs
     *   - "stmov" / "stmov_const1" / "stmov_always" / "stmov_d0": Legacy untagged W2[7]=1 stubs
     *   - "cs_bst3" / "cs_3x1" / "cf_bst3":  Legacy direct Bank 9 CS / Bank 6 CF stubs
     *
-    * Optional env: PVR_VOLCANIC_SPILL_UNCACHED=1 switches DMA.ST W3 from
-    * 0x83000004 (default cached) to 0x8f000004 (cache_bypass + cache_coherent).
+    * Optional env:
+    *   - PVR_VOLCANIC_SPILL_UNCACHED=1 switches DMA.ST W3 from 0x83000004 (default cached)
+    *     to 0x8f000004 (cache_bypass + cache_coherent).
+    *   - PVR_VOLCANIC_WGID_1COMP=1 switches dma_spill DMA.ST W2 from 0x018003f0 (12B)
+    *     to 0x008003f0 (4B, vi0 only).
     */
    const char *uncached_env = getenv("PVR_VOLCANIC_SPILL_UNCACHED");
    const bool spill_uncached =
       (uncached_env && uncached_env[0] == '1' && uncached_env[1] == '\0');
+   const char *wgid_1comp_env = getenv("PVR_VOLCANIC_WGID_1COMP");
+   const bool wgid_1comp =
+      (wgid_1comp_env && wgid_1comp_env[0] == '1' && wgid_1comp_env[1] == '\0');
+   const uint32_t spill_dma_w3 = spill_uncached ? 0x8f000004U : 0x83000004U;
    const uint32_t volcanic_wgid_coeff_dma_spill[12] = {
       0x500042f0U, 0x01d0a50dU, 0x040c0c98U, 0x80000080U, /* sl0 = 128*sr9 + sr56 (sf=W0) */
       0x201f2c20U, 0x01982005U, 0x840c0a99U,              /* r1  = sh6 * sl0      (fw=1 W0, sf=W1) */
-      0x0004844eU, 0x0010121cU, 0x018003f0U,              /* DMA.ST [sh4:sh5 + r1] <- vi0..vi2 (12B, sf=W0, fw=2 W1) */
-      spill_uncached ? 0x8f000004U : 0x83000004U,
+      0x0004844eU, 0x0010121cU,                           /* DMA.ST [sh4:sh5 + r1] <- vi0[..vi2] (sf=W0, fw=2 W1) */
+      wgid_1comp ? 0x008003f0U : 0x018003f0U,             /* 4B (1comp) vs 12B (3comp) */
+      spill_dma_w3,
+      0x8000071cU,                                        /* CTRL.END fw=1 (wait W0) */
+   };
+   const uint32_t volcanic_wgid_coeff_dma_spill_const1[16] = {
+      0x8001019cU,                                        /* CTRL.LIMM sl0, #1 */
+      0x11104020U, 0x81902000U,                           /* INT.IADD r0, sl0, sc0 (sf=W0) */
+      0x8000069cU,                                        /* CTRL.NOP fw=1 (drain r0) */
+      0x500042f0U, 0x01d0a50dU, 0x040c0c98U, 0x80000080U, /* sl0 = 128*sr9 + sr56 (sf=W0) */
+      0x201f2c20U, 0x01982005U, 0x840c0a99U,              /* r1  = sh6 * sl0      (fw=1 W0, sf=W1) */
+      0x0004844eU, 0x00101218U, 0x008003f0U,              /* DMA.ST [sh4:sh5 + r1] <- r0 (4B, sf=W0, fw=2 W1) */
+      spill_dma_w3,
       0x8000071cU,                                        /* CTRL.END fw=1 (wait W0) */
    };
    static const uint32_t volcanic_wgid_coeff_stmov_flat_vi[8] = {
@@ -262,6 +283,10 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
          mode_name = "dma_spill";
          words = volcanic_wgid_coeff_dma_spill;
          num_words = ARRAY_SIZE(volcanic_wgid_coeff_dma_spill);
+      } else if (strcmp(mode_env, "dma_spill_const1") == 0) {
+         mode_name = "dma_spill_const1";
+         words = volcanic_wgid_coeff_dma_spill_const1;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_dma_spill_const1);
       } else if (strcmp(mode_env, "stmov_flat_vi") == 0) {
          mode_name = "stmov_flat_vi";
          words = volcanic_wgid_coeff_stmov_flat_vi;

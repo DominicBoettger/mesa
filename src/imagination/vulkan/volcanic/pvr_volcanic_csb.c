@@ -377,22 +377,24 @@ void pvr_volcanic_emit_compute_pds(
 
    if (info->has_workgroup_id) {
       /* Volcanic IF1 compute primary PDS:
-       *  - Default (has_coeff_update == false, shipping 5-dw IF1 PDS):
+       *  - 5-dw shipping IF1 PDS (has_coeff_update == false):
        *      code[0]: 0xdcb40002 (BRA !IF1, +(1 + wg_writes))
        *      code[1]: 0xf4001b01 (DOUTW end=1, temp64[0] -> data[3]=0x80000347)
        *      code[2]: 0xf0002301 (DOUTW end=0, temp64[0] -> data[4]=0x80000001)
-       *      code[3]: 0xfc001002 (DOUTU cc=1(IF0), end=1, c64[0]=doutu_src0, c32[2]=0)
+       *      code[3]: 0xf8001002 (DOUTU cc=1(IF0), end=0, c64[0]=doutu_src0, c32[2]=0)
        *      code[4]: 0xd2800000 (HALT)
-       *  - Opt-in 2-stage (has_coeff_update == true, 6-dw IF1 PDS):
+       *  - 6-dw 2-stage IF1 PDS (has_coeff_update == true):
        *      code[0]: 0xdcb40003 (BRA !IF1, +(2 + wg_writes))
        *      code[1]: 0xf0001b01 (DOUTW end=0, temp64[0] -> data[3]=0x80000347)
        *      code[2]: 0xf4001012 (DOUTU cc=0, end=1, c64[2]=coeff_doutu_src0, c32[2]=0)
        *      code[3]: 0xf0003301 (DOUTW end=0, temp64[0] -> data[6]=0x80000001)
-       *      code[4]: 0xfc001002 (DOUTU cc=1(IF0), end=1, c64[0]=doutu_src0, c32[2]=0)
+       *      code[4]: 0xf8001002 (DOUTU cc=1(IF0), end=0, c64[0]=doutu_src0, c32[2]=0)
        *      code[5]: 0xd2800000 (HALT)
        * Opt-in diagnostic hooks:
-       *   PVR_VOLCANIC_PDS_IF1_BRA=<hex>: override code[0] branch word
-       *   PVR_VOLCANIC_WGID_DEST=0|1|2|3: override DOUTW dest field
+       *   PVR_VOLCANIC_PDS_IF1_BRA=<hex>:   override code[0] branch word
+       *   PVR_VOLCANIC_WGID_DEST=0|1|2|3:   override DOUTW dest field
+       *   PVR_VOLCANIC_WGID_1COMP=1:        emit 1-component WGID.x (0x80000001)
+       *   PVR_VOLCANIC_WGID_SRC0_TEMP1=1:   use temp64[1] (0x61 -> 0xf0001b09)
        */
       uint32_t wgid_dest = VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE;
       const char *wgid_dest_env = getenv("PVR_VOLCANIC_WGID_DEST");
@@ -408,13 +410,27 @@ void pvr_volcanic_emit_compute_pds(
          wgid_base_reg = 1U; /* non-overlapping vi1..vi3 -> data[3]=0x80000d0e */
       }
 
-      /* Split workgroup_id.xyz across 4-dword groups if needed. */
+      const char *wgid_1comp_env = getenv("PVR_VOLCANIC_WGID_1COMP");
+      const uint32_t wgid_num_comps =
+         (wgid_1comp_env && wgid_1comp_env[0] == '1' &&
+          wgid_1comp_env[1] == '\0')
+            ? 1U
+            : 3U;
+
+      const char *wgid_temp1_env = getenv("PVR_VOLCANIC_WGID_SRC0_TEMP1");
+      const uint32_t wgid_src0_reg64 =
+         (wgid_temp1_env && wgid_temp1_env[0] == '1' &&
+          wgid_temp1_env[1] == '\0')
+            ? (PVR_VOLCANIC_PDS_REG64_TEMP_BASE + 1U)
+            : PVR_VOLCANIC_PDS_REG64_TEMP_BASE;
+
+      /* Split workgroup_id across 4-dword groups if needed. */
       uint32_t groups[2] = { 0U, 0U };
       uint32_t wmasks[2] = { 0U, 0U };
       uint32_t swizzles[2] = { 0U, 0U };
       uint32_t wg_writes = 0U;
 
-      for (uint32_t c = 0U; c < 3U; c++) {
+      for (uint32_t c = 0U; c < wgid_num_comps; c++) {
          const uint32_t reg = wgid_base_reg + c;
          const uint32_t grp = reg >> 2;
          const uint32_t lane = reg & 3U;
@@ -459,7 +475,7 @@ void pvr_volcanic_emit_compute_pds(
          prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
             false,
             !info->has_coeff_update && is_last,
-            PVR_VOLCANIC_PDS_REG64_TEMP_BASE,
+            wgid_src0_reg64,
             c32_idx);
       }
 
@@ -490,12 +506,12 @@ void pvr_volcanic_emit_compute_pds(
          false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
    }
 
-   /* Vendor-exact compute primary DOUTU (cc=1 IF0, end=1 -> 0xfc001002 when
-    * workgroup_id IF1 pass is present; end=0 -> 0xf8001002 otherwise),
-    * followed by unconditional HALT.
+   /* Shipping Volcanic compute primary DOUTU: never fold HALT (end=1) into a
+    * predicated DOUTU (cc=1 IF0) when HALT is unpredicated (cc=0); always emit
+    * 0xf8001002 (cc=1, end=0) followed by unconditional HALT (0xd2800000).
     */
    prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutu(
-      true, info->has_workgroup_id, 0U, 2U);
+      true, false, 0U, 2U);
    prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_halt(false);
 
    prog_out->code_size_dw = pc;

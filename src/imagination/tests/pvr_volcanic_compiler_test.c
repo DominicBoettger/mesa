@@ -1484,6 +1484,25 @@ static void test_volcanic_isa_roundtrip_vectors(void)
              re[0] == 0x0004844eU && re[1] == 0x0010121cU &&
              re[2] == 0x018003f0U && re[3] == 0x83000004U);
 
+      /* Retest #47 WGID_1COMP=1 4B DMA.ST [sh4:sh5 + r1] <- vi0 (W2=0x008003f0). */
+      struct pco_volcanic_dma spill_st_1comp = spill_st;
+      spill_st_1comp.burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4);
+      assert(pco_volcanic_encode_dma(&spill_st_1comp, re) == 4U &&
+             re[0] == 0x0004844eU && re[1] == 0x0010121cU &&
+             re[2] == 0x008003f0U && re[3] == 0x83000004U);
+
+      /* Retest #47 dma_spill_const1 16-dw canary: DMA.ST [sh4:sh5 + r1] <- r0 (4B). */
+      struct pco_volcanic_dma spill_st_const1 = spill_st_1comp;
+      spill_st_const1.data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0);
+      assert(pco_volcanic_encode_dma(&spill_st_const1, re) == 4U &&
+             re[0] == 0x0004844eU && re[1] == 0x00101218U &&
+             re[2] == 0x008003f0U && re[3] == 0x83000004U);
+      spill_st_const1.cache_bypass = true;
+      spill_st_const1.cache_coherent = true;
+      assert(pco_volcanic_encode_dma(&spill_st_const1, re) == 4U &&
+             re[0] == 0x0004844eU && re[1] == 0x00101218U &&
+             re[2] == 0x008003f0U && re[3] == 0x8f000004U);
+
       struct pco_volcanic_dma spill_ld = {
          .op = PCO_VOLCANIC_DMA_LD,
          .cc = PCO_VOLCANIC_CC_EXEC_MASK,
