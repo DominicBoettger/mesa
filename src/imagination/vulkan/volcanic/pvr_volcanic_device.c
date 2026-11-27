@@ -105,8 +105,58 @@ static VkResult pvr_volcanic_init_compute_fence_pds(struct pvr_device *device)
    return VK_SUCCESS;
 }
 
+static VkResult
+pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
+{
+   /* Production Volcanic 3-dword (12-byte) compute Coeff-Update USC stub
+    * launched by the IF1 == 1 pass of the compute primary PDS program:
+    *   dw[0..1]: ISA_MOV cf0..cf2 <- vi0..vi2 (bst_len=3, e=0, sf=W0, cc=EXEC_MASK)
+    *   dw[2]:    CTRL.END (fw=1, wait W0)
+    * Copies WorkGroupID.xyz from the Coeff-Update task's Unified Store
+    * (vi0..vi2) into Common Store (cf0..cf2) for the Main compute task.
+    */
+   static const uint32_t volcanic_wgid_coeff_update_usc[3] = {
+      0x400b80caU,
+      0x82080820U,
+      0x8000071cU,
+   };
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   VkResult result;
+
+   result = pvr_gpu_upload_usc(device,
+                               volcanic_wgid_coeff_update_usc,
+                               sizeof(volcanic_wgid_coeff_update_usc),
+                               cache_line_size,
+                               &device->usc_compute_wgid_coeff_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+      const uint64_t coeff_usc_va =
+         device->usc_compute_wgid_coeff_bo->dev_addr.addr;
+      const uint64_t coeff_usc_exec_off =
+         coeff_usc_va - device->heaps.usc_heap->base_addr.addr;
+      fprintf(stderr,
+              "[pvr-volcanic] compute wgid coeff-update USC: "
+              "coeff_usc_va=0x%" PRIx64 " coeff_usc_exec_off=0x%" PRIx64
+              " words=%08x %08x %08x\n",
+              coeff_usc_va,
+              coeff_usc_exec_off,
+              volcanic_wgid_coeff_update_usc[0],
+              volcanic_wgid_coeff_update_usc[1],
+              volcanic_wgid_coeff_update_usc[2]);
+   }
+
+   return VK_SUCCESS;
+}
+
 static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
 {
+   if (device->usc_compute_wgid_coeff_bo) {
+      pvr_bo_suballoc_free(device->usc_compute_wgid_coeff_bo);
+      device->usc_compute_wgid_coeff_bo = NULL;
+   }
    if (device->pds_compute_fence_program.pvr_bo) {
       pvr_bo_suballoc_free(device->pds_compute_fence_program.pvr_bo);
       device->pds_compute_fence_program.pvr_bo = NULL;
@@ -215,6 +265,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
       goto err_dec_device_count;
 
    result = pvr_volcanic_init_compute_fence_pds(device);
+   if (result != VK_SUCCESS)
+      goto err_finish_null_pages;
+
+   result = pvr_volcanic_init_compute_wgid_coeff_usc(device);
    if (result != VK_SUCCESS)
       goto err_finish_null_pages;
 

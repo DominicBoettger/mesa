@@ -241,11 +241,20 @@ static VkResult pvr_volcanic_upload_compute_pds(
          cs_data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].start;
    }
 
+   uint64_t coeff_usc_va = 0U;
+   pvr_dev_addr_t coeff_usc_exec_offset = PVR_DEV_ADDR(0U);
+
    if (!strip_doutw &&
        cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U) {
+      assert(device->usc_compute_wgid_coeff_bo != NULL);
       pds_info.has_workgroup_id = true;
       pds_info.workgroup_id_reg =
          cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start;
+      coeff_usc_va = device->usc_compute_wgid_coeff_bo->dev_addr.addr;
+      coeff_usc_exec_offset = PVR_DEV_ADDR(
+         coeff_usc_va - device->heaps.usc_heap->base_addr.addr);
+      pds_info.coeff_doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
+         coeff_usc_exec_offset, 0U, false, false, false);
    }
 
    const pvr_dev_addr_t usc_exec_offset = PVR_DEV_ADDR(
@@ -276,11 +285,14 @@ static VkResult pvr_volcanic_upload_compute_pds(
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
       fprintf(stderr,
               "[pvr-volcanic] compute PDS: usc_va=0x%" PRIx64
-              " usc_exec_off=0x%" PRIx64 " temps=%u vtxins=%u coeffs=%u "
+              " usc_exec_off=0x%" PRIx64 " coeff_usc_va=0x%" PRIx64
+              " coeff_usc_exec_off=0x%" PRIx64 " temps=%u vtxins=%u coeffs=%u "
               "shareds=%u pds_data_off=0x%" PRIx32 "(%udw) pds_code_off=0x%"
               PRIx32 "(%udw)\n",
               pipeline->compute.shader_bo->dev_addr.addr,
               usc_exec_offset.addr,
+              coeff_usc_va,
+              coeff_usc_exec_offset.addr,
               pipeline->compute.usc_temps,
               pipeline->compute.usc_vtxins,
               pipeline->compute.usc_coeffs,
@@ -568,6 +580,8 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                ? 0U
                : cs_data->common.coeffs;
          pipeline->compute.usc_shareds = cs_data->common.shareds;
+         pipeline->compute.has_workgroup_id =
+            (bisect != PVR_VOLCANIC_CDM_BISECT_NOP_PDS) && has_wgid;
          pipeline->compute.entry_offset =
             (use_nop_usc || use_min_dma_st || use_dump_probe)
                ? 0U

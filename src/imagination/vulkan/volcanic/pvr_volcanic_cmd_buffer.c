@@ -929,10 +929,13 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                                 : volcanic_get_max_instances_per_task(dev_info),
       .event_type = has_real_pds ? 2U : 0U,
       /* Volcanic CDMCTRL_KERNEL8.usc_common_size allocates compute workgroup
-       * shared/local memory in 512-dword (2048-byte) blocks (0 when unused;
-       * gl_WorkGroupID lives in Unified Store vi1..vi3, not Common Store).
+       * Common Store in 512-dword (2048-byte) blocks. Non-zero usc_common_size
+       * (>= 1) is ALSO required to trigger the CDM IF1 == 1 Coeff-Update pass
+       * that copies WorkGroupID.xyz (vi0..vi2 -> cf0..cf2) before the Main task.
        */
-      .usc_common_size = DIV_ROUND_UP(local_mem_bytes, 2048U),
+      .usc_common_size = MAX2(
+         DIV_ROUND_UP(local_mem_bytes, 2048U),
+         (pipeline && pipeline->compute.has_workgroup_id) ? 1U : 0U),
       .workgroup_size_x = wg_x,
       .workgroup_size_y = wg_y,
       .workgroup_size_z = wg_z,

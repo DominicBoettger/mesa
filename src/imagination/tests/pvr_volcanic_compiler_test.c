@@ -1306,6 +1306,38 @@ static void test_volcanic_isa_roundtrip_vectors(void)
              dec.dst.bank == PCO_VOLCANIC_BANK_TEMP && dec.dst.index == 0U &&
              dec.src.bank == PCO_VOLCANIC_BANK_CF && dec.src.index == 0U);
 
+      /* Production 3-dw Coeff-Update USC stub:
+       *   dw[0..1] = 0x400b80ca 0x82080820 (ISA_MOV cf0..cf2 <- vi0..vi2, idx_mod=3, sf=W0)
+       *   dw[2]    = 0x8000071c            (CTRL.END fw=1)
+       */
+      struct pco_volcanic_mov m_coeff_stub = {
+         .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = 4U,
+         .fence_set = 0U,
+         .fence_wait = 0U,
+         .elem_size = 0U,
+         .dst = pco_vreg(PCO_VOLCANIC_BANK_CF, 0),
+         .src = pco_vreg(PCO_VOLCANIC_BANK_VI, 0),
+         .bst_len = pco_vreg_none(),
+         .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+         .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+         .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 3),
+      };
+      assert(pco_volcanic_encode_mov(&m_coeff_stub, re) == 2U &&
+             re[0] == 0x400b80caU && re[1] == 0x82080820U);
+      assert(pco_volcanic_decode_mov(re, 2U, &dec, &dlen) && dlen == 2U);
+      assert(dec.dst.bank == PCO_VOLCANIC_BANK_CF && dec.dst.index == 0U &&
+             dec.src.bank == PCO_VOLCANIC_BANK_VI && dec.src.index == 0U &&
+             dec.bst_len.bank == PCO_VOLCANIC_BANK_NONE &&
+             dec.idx_mod.bank == PCO_VOLCANIC_BANK_IMM && dec.idx_mod.index == 3U &&
+             dec.sf == 4U && dec.fence_set == 0U && dec.fence_wait == 0U);
+      struct pco_volcanic_ctrl end_coeff = {
+         .op = PCO_VOLCANIC_CTRL_END,
+         .fence_wait = 1U,
+      };
+      assert(pco_volcanic_encode_ctrl(&end_coeff, re) == 1U && re[0] == 0x8000071cU);
+
       /* Desched-Fence D0 ISA_MOV r0 = cf0 (sf=1, fs=1, fw=0): exact 2-dw 0x4003a8ca 0x80000808. */
       struct pco_volcanic_mov m_cf_d0 = m_cf_w0;
       m_cf_d0.sf = 1U;
@@ -1838,7 +1870,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
        *    on every TEMP/SLOT/p0 producer; consumer waits via fw=1/2, never
        *    waiting & setting the same fence; DMA.LD uses Desched-Fence sf=1,fs=1
        *    with post-LD FOP fw=0; DMA.ST uses Wait-Fence sf=4/5 + CTRL.END fw=1/2),
-       *  - default workgroup_id read from Bank 5 VI1 (INT.IADD r0 = vi1 + sc0),
+       *  - default workgroup_id read from Bank 6 CF0 (ISA_MOV r0 = cf0, sf=W0, 0xc00ba0ca),
        *  - never put SH in src0 of 32-bit ISA_INT (commute to src1 or stage),
        *  - never emit unshipped BIT_LUT16 TEMP->i0 or IADD rN=rM+sc0 copies,
        *  - never read INTERNAL (i0..i1) in ICMP (pred_out_en=1),
@@ -1848,7 +1880,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
        *  - emit zero unshipped BIT06 (0x06).
        */
       bool saw_folded_dma_ld = false, saw_folded_dma_st = false, saw_end_fw = false;
-      bool saw_wg_vi1 = false, saw_after_ld_fw0 = false;
+      bool saw_wg_cf0 = false, saw_after_ld_fw0 = false;
       bool prev_was_dma_ld = false;
       for (unsigned off = 0; off < ssbo_dw; ) {
          enum pco_volcanic_family fam = pco_volcanic_classify_w0(ssbo_words[off]);
@@ -1871,6 +1903,12 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             assert(mv.dst.bank != PCO_VOLCANIC_BANK_CS &&
                    mv.dst.bank != PCO_VOLCANIC_BANK_CF);
             assert(mv.sf != 0U);
+            if (mv.dst.bank == PCO_VOLCANIC_BANK_TEMP && mv.dst.index == 0U &&
+                mv.src.bank == PCO_VOLCANIC_BANK_CF && mv.src.index == 0U) {
+               assert(len == 1U && ssbo_words[off] == 0xc00ba0caU);
+               assert(mv.sf == 4U && mv.fence_set == 0U);
+               saw_wg_cf0 = true;
+            }
             prev_was_dma_ld = false;
          } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
             struct pco_volcanic_ctrl ct;
@@ -1914,11 +1952,6 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                assert(i.fence_wait == 0U);
                saw_after_ld_fw0 = true;
             }
-            if (i.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
-                i.dst0.bank == PCO_VOLCANIC_BANK_TEMP && i.dst0.index == 0U &&
-                i.src0.bank == PCO_VOLCANIC_BANK_VI && i.src0.index == 1U &&
-                i.src1.bank == PCO_VOLCANIC_BANK_SC && i.src1.index == 0U)
-               saw_wg_vi1 = true;
             assert(i.dst_fmt != PCO_VOLCANIC_INT_FMT_U64);
             assert(i.dst0.bank != PCO_VOLCANIC_BANK_INTERNAL &&
                    i.src0.bank != PCO_VOLCANIC_BANK_INTERNAL &&
@@ -1954,14 +1987,14 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
          }
          off += len;
       }
-      assert(saw_wg_vi1 && saw_after_ld_fw0 &&
+      assert(saw_wg_cf0 && saw_after_ld_fw0 &&
              saw_folded_dma_ld && saw_folded_dma_st && saw_end_fw);
 
-      /* Verify PVR_VOLCANIC_WGID_BANK A/B modes ("cf" -> 0xc00ba0ca W0,
+      /* Verify PVR_VOLCANIC_WGID_BANK A/B modes ("vi" -> INT.IADD r0=vi1+sc0,
        * "cf_d0" -> 0x4003a8ca 0x80000808 D0, "cs" -> 0xc00b804a W0,
        * "zero" -> FOP.FMOV r0=sc0 sf=W0) re-encoding the same IR.
        */
-      const char *modes[4] = { "cf", "cf_d0", "cs", "zero" };
+      const char *modes[4] = { "vi", "cf_d0", "cs", "zero" };
       for (unsigned mi = 0; mi < 4U; ++mi) {
          assert(setenv("PVR_VOLCANIC_WGID_BANK", modes[mi], 1) == 0);
          pco_shader *mshader = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
@@ -1981,11 +2014,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                struct pco_volcanic_mov mv;
                assert(pco_volcanic_decode_mov(mw + off, mdw - off, &mv, NULL));
                if (mv.dst.bank == PCO_VOLCANIC_BANK_TEMP && mv.dst.index == 0U) {
-                  if (mi == 0U && mv.src.bank == PCO_VOLCANIC_BANK_CF && mv.src.index == 0U) {
-                     assert(len == 1U && mw[off] == 0xc00ba0caU);
-                     assert(mv.sf == 4U && mv.fence_set == 0U);
-                     saw_wg = true;
-                  } else if (mi == 1U && mv.src.bank == PCO_VOLCANIC_BANK_CF && mv.src.index == 0U) {
+                  if (mi == 1U && mv.src.bank == PCO_VOLCANIC_BANK_CF && mv.src.index == 0U) {
                      assert(len == 2U && mw[off] == 0x4003a8caU && mw[off + 1] == 0x80000808U);
                      assert(mv.sf == 1U && mv.fence_set == 1U);
                      saw_wg = true;
@@ -1994,6 +2023,15 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                      assert(mv.sf == 4U && mv.fence_set == 0U);
                      saw_wg = true;
                   }
+               }
+            } else if (fam == PCO_VOLCANIC_FAM_INT && mi == 0U) {
+               struct pco_volcanic_int iv;
+               assert(pco_volcanic_decode_int(mw + off, mdw - off, &iv, NULL));
+               if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+                   iv.dst0.bank == PCO_VOLCANIC_BANK_TEMP && iv.dst0.index == 0U &&
+                   iv.src0.bank == PCO_VOLCANIC_BANK_VI && iv.src0.index == 1U &&
+                   iv.src1.bank == PCO_VOLCANIC_BANK_SC && iv.src1.index == 0U) {
+                  saw_wg = true;
                }
             } else if (fam == PCO_VOLCANIC_FAM_FOP && mi == 3U) {
                struct pco_volcanic_fop fv;
@@ -2008,7 +2046,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             off += len;
          }
          assert(saw_wg);
-         if (mi == 3U)
+         if (mi == 0U || mi == 3U)
             assert(!saw_any_mov);
       }
       assert(unsetenv("PVR_VOLCANIC_WGID_BANK") == 0);

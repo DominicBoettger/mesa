@@ -45,6 +45,7 @@ struct pvr_volcanic_cdm_kernel_info {
 
 struct pvr_volcanic_compute_pds_info {
    uint64_t doutu_src0;
+   uint64_t coeff_doutu_src0;
    bool has_local_id;
    uint32_t local_id_reg;
    bool has_workgroup_id;

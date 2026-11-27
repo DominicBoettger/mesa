@@ -362,9 +362,11 @@ void pvr_volcanic_emit_compute_pds(
    memset(prog_out, 0, sizeof(*prog_out));
 
    /* Constant data segment layout:
-    *   data[0..1] (const64[0]): DOUTU SRC0 (USC exe_addr + temps)
-    *   data[2]    (const32[2]): DOUTU SRC1 (0)
-    *   data[3..]  (const32[3..]): DOUTW SRC1 words for workgroup & local IDs
+    *   data[0..1] (const64[0]): Main Compute USC DOUTU SRC0 (exe_addr + temps)
+    *   data[2]    (const32[2]): Shared DOUTU SRC1 (0)
+    *   data[3..]  (const32[3..]): WorkGroupID DOUTW SRC1 word(s), aligned
+    *              Coeff-Update USC DOUTU SRC0 (const64[2] at data[4..5]),
+    *              and LocalID DOUTW SRC1 word (const32[6] at data[6]).
     */
    prog_out->data[0] = (uint32_t)(info->doutu_src0 & 0xffffffffU);
    prog_out->data[1] = (uint32_t)(info->doutu_src0 >> 32);
@@ -374,14 +376,19 @@ void pvr_volcanic_emit_compute_pds(
    uint32_t pc = 0U;
 
    if (info->has_workgroup_id) {
-      /* Default (vendor-exact Volcanic 5-dw IF1 compute primary PDS):
-       *   code[0]: 0xdcb40002 (BRA !IF1, +(1 + wg_writes))
-       *   code[1]: 0xf4001b01 (DOUTW end=1, temp64[0] -> vi1..vi3 via data[3])
-       *   code[2]: 0xf0002301 (DOUTW end=0, temp64[0] -> vi0 via data[4])
-       *   code[3]: 0xfc001002 (DOUTU cc=1, end=1)
-       *   code[4]: 0xd2800000 (HALT)
-       *   data[3]: 0x80000d0e (DEST=0 UNIFIED_STORE, LAST=1, swiz=0xd0, wmask=0xe)
-       *   data[4]: 0x80000001 (DEST=0 UNIFIED_STORE, LAST=1, wmask=0x1)
+      /* Production Volcanic 6-dw 2-stage IF1 compute primary PDS:
+       *   IF1 == 1 (Coeff-Update task, requires KERNEL8.usc_common_size >= 1):
+       *     code[0]: 0xdcb40003 (BRA !IF1, +(2 + wg_writes))
+       *     code[1]: 0xf0001b01 (DOUTW end=0, temp64[0] -> Coeff task vi0..vi2 via data[3])
+       *     code[2]: 0xf4001012 (DOUTU cc=0, end=1, c64[2]=coeff_doutu_src0, c32[2]=0)
+       *              -> launches 3-dw Coeff-Update USC (MOV cf0..cf2 <- vi0..vi2; END)
+       *   IF1 == 0 (Main Compute task):
+       *     code[3]: 0xf0003301 (DOUTW end=0, temp64[0] -> Main task vi0 via data[6])
+       *     code[4]: 0xfc001002 (DOUTU cc=1(IF0), end=1, c64[0]=doutu_src0, c32[2]=0)
+       *     code[5]: 0xd2800000 (HALT)
+       *   data[3]:    0x80000347 (DEST=0 UNIFIED_STORE, LAST=1, swiz=0x34, wmask=0x7)
+       *   data[4..5]: coeff_doutu_src0 (temps=0, mode=false)
+       *   data[6]:    0x80000001 (DEST=0 UNIFIED_STORE, LAST=1, wmask=0x1)
        * Opt-in diagnostic hooks:
        *   PVR_VOLCANIC_PDS_IF1_BRA=<hex>: override code[0] branch word
        *   PVR_VOLCANIC_WGID_DEST=0|1|2|3: override DOUTW dest field
@@ -393,11 +400,10 @@ void pvr_volcanic_emit_compute_pds(
          wgid_dest = (uint32_t)(wgid_dest_env[0] - '0');
       }
 
-      uint32_t wgid_base_reg = info->workgroup_id_reg;
-      if (wgid_dest == VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE &&
-          info->has_local_id && wgid_base_reg == info->local_id_reg) {
-         wgid_base_reg = info->local_id_reg + 1U;
-      }
+      /* Coeff-Update task has its own Unified Store vi0..vi2, independent of
+       * the Main Compute task's vi0 (LocalID).
+       */
+      const uint32_t wgid_base_reg = info->workgroup_id_reg;
 
       /* Split workgroup_id.xyz across 4-dword groups if needed. */
       uint32_t groups[2] = { 0U, 0U };
@@ -426,7 +432,7 @@ void pvr_volcanic_emit_compute_pds(
       }
 
       uint32_t bra_word = pvr_volcanic_pack_pds_inst_bra(
-         true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)(1U + wg_writes));
+         true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)(2U + wg_writes));
       const char *bra_env = getenv("PVR_VOLCANIC_PDS_IF1_BRA");
       if (bra_env && bra_env[0] != '\0') {
          char *endp = NULL;
@@ -446,8 +452,17 @@ void pvr_volcanic_emit_compute_pds(
             wgid_dest,
             is_last);
          prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
-            false, is_last, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
+            false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, c32_idx);
       }
+
+      if (next_c32 & 1U)
+         next_c32++;
+      const uint32_t coeff_c64_idx = next_c32 >> 1;
+      prog_out->data[next_c32++] =
+         (uint32_t)(info->coeff_doutu_src0 & 0xffffffffU);
+      prog_out->data[next_c32++] = (uint32_t)(info->coeff_doutu_src0 >> 32);
+      prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutu(
+         false, true, coeff_c64_idx, 2U);
    }
 
    if (info->has_local_id) {

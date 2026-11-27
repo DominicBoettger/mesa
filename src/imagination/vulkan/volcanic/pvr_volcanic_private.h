@@ -75,6 +75,7 @@ struct pvr_volcanic_pipeline {
          uint32_t usc_coeffs;
          uint32_t usc_shareds;
          uint32_t entry_offset;
+         bool has_workgroup_id;
 
          uint32_t desc_set_used_mask;
          pco_range desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];

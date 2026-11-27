@@ -79,6 +79,7 @@ struct pvr_device {
 
    struct pvr_pds_upload pds_compute_fence_program;
    struct pvr_pds_upload pds_compute_empty_program;
+   struct pvr_suballoc_bo *usc_compute_wgid_coeff_bo;
 
    /* Compute shaders for queries. */
    struct pvr_compute_query_shader availability_shader;

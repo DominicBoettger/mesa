@@ -122,6 +122,17 @@ int main(void)
    assert(wg128_dwords[6] == 0x00001000U);
    assert(wg128_dwords[7] == 0x07f00000U);
 
+   /* 1d. 128-invocation WG with WorkGroupID (usc_unified_size=2, usc_common_size=1
+    *     to trigger CDM IF1 == 1 Coeff-Update pass): KERNEL0=0x00102085, KERNEL8=0x00001001.
+    */
+   struct pvr_volcanic_cdm_kernel_info wg128_coeff_info = wg128_info;
+   wg128_coeff_info.usc_unified_size = 2U;
+   wg128_coeff_info.usc_common_size = 1U;
+   pvr_volcanic_pack_cdm_kernel(&wg128_coeff_info, wg128_dwords);
+   assert(wg128_dwords[0] == 0x00102085U);
+   assert(wg128_dwords[6] == 0x00001001U);
+   assert(wg128_dwords[7] == 0x07f00000U);
+
    /* 2. Volcanic CDM stream link & terminate round-trip (40-bit VA). */
    const pvr_dev_addr_t link_addr = PVR_DEV_ADDR(UINT64_C(0x8000012340));
    uint32_t link_dwords[2] = { 0 };
@@ -213,11 +224,19 @@ int main(void)
    uint32_t doutd_inst = pvr_volcanic_pack_pds_inst_doutd(false, true, 0U, 2U);
    assert(doutd_inst == (0xf0000000U | (1U << 26) | (2U << 11) | (0U << 3)));
 
-   /* 2c. Pure Volcanic compute primary PDS emitter (default vendor-exact 5-dw IF1:
-    *     BRA !IF1 +2, DOUTW end=1 wg->vi1..3, DOUTW local->vi0, DOUTU cc=1 end=1, HALT).
+   /* 2c. Pure Volcanic compute primary PDS emitter (production 6-dw 2-stage IF1:
+    *     BRA !IF1 +3, DOUTW end=0 wg->vi0..2, DOUTU end=1 coeff_usc,
+    *     DOUTW end=0 local->vi0, DOUTU cc=1 end=1 main_usc, HALT).
     */
+   const uint64_t coeff_doutu = pvr_volcanic_pack_pds_doutu_src0(
+      PVR_DEV_ADDR(UINT64_C(0x40)), 0U, false, false, false);
+   assert((coeff_doutu & 0x3fffffffULL) == (UINT64_C(0x40) >> 2));
+   assert(((coeff_doutu >> 30) & 1ULL) == 0ULL); /* mode=false */
+   assert(((coeff_doutu >> 33) & 0x7fULL) == 0ULL); /* temps=0 */
+
    const struct pvr_volcanic_compute_pds_info cpds_info = {
       .doutu_src0 = doutu,
+      .coeff_doutu_src0 = coeff_doutu,
       .has_local_id = true,
       .local_id_reg = 0U,
       .has_workgroup_id = true,
@@ -225,22 +244,42 @@ int main(void)
    };
    struct pvr_volcanic_compute_pds_prog cpds_prog = { 0 };
    pvr_volcanic_emit_compute_pds(&cpds_info, &cpds_prog);
-   assert(cpds_prog.code_size_dw == 5U);
+   assert(cpds_prog.code_size_dw == 6U);
    assert(cpds_prog.data_size_dw == 8U);
    assert(cpds_prog.temps_used == 4U);
    assert(DIV_ROUND_UP(cpds_prog.temps_used, 4U) == 1U);
    assert(cpds_prog.data[0] == (uint32_t)(doutu & 0xffffffffU));
    assert(cpds_prog.data[1] == (uint32_t)(doutu >> 32));
    assert(cpds_prog.data[2] == 0U);
-   assert(cpds_prog.data[3] == 0x80000d0eU); /* wg.xyz -> vi1..3 (dest=0 UNIFIED, last=1) */
-   assert(cpds_prog.data[4] == 0x80000001U); /* local_id -> vi0 (UNIFIED, last=1) */
-   assert(cpds_prog.code[0] == 0xdcb40002U); /* BRA !IF1, +2 */
-   assert(cpds_prog.code[1] == 0xf4001b01U); /* DOUTW end=1 wg */
-   assert(cpds_prog.code[2] == 0xf0002301U); /* DOUTW end=0 local */
-   assert(cpds_prog.code[3] == 0xfc001002U); /* DOUTU cc=1 end=1 */
-   assert(cpds_prog.code[4] == 0xd2800000U); /* HALT */
+   assert(cpds_prog.data[3] == 0x80000347U); /* wg.xyz -> Coeff task vi0..2 (dest=0 UNIFIED, last=1) */
+   assert(cpds_prog.data[4] == (uint32_t)(coeff_doutu & 0xffffffffU));
+   assert(cpds_prog.data[5] == (uint32_t)(coeff_doutu >> 32));
+   assert(cpds_prog.data[6] == 0x80000001U); /* local_id -> Main task vi0 (UNIFIED, last=1) */
+   assert(cpds_prog.data[7] == 0U);
+   assert(cpds_prog.code[0] == 0xdcb40003U); /* BRA !IF1, +3 */
+   assert(cpds_prog.code[1] == 0xf0001b01U); /* DOUTW cc=0 end=0 wg -> vi0..2 */
+   assert(cpds_prog.code[2] == 0xf4001012U); /* DOUTU cc=0 end=1 c64[2] coeff USC */
+   assert(cpds_prog.code[3] == 0xf0003301U); /* DOUTW cc=0 end=0 local -> vi0 */
+   assert(cpds_prog.code[4] == 0xfc001002U); /* DOUTU cc=1 end=1 c64[0] main USC */
+   assert(cpds_prog.code[5] == 0xd2800000U); /* HALT */
 
-   /* Verify opt-in PVR_VOLCANIC_WGID_DEST=1|2|3 override (5-dw IF1, last=1). */
+   /* Coeff-Update USC at exec_offset=0 (coeff_doutu_src0 == 0ULL) must also emit 6-dw PDS. */
+   {
+      struct pvr_volcanic_compute_pds_info cpds_zero = cpds_info;
+      cpds_zero.coeff_doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
+         PVR_DEV_ADDR(UINT64_C(0)), 0U, false, false, false);
+      assert(cpds_zero.coeff_doutu_src0 == 0ULL);
+      struct pvr_volcanic_compute_pds_prog zprog = { 0 };
+      pvr_volcanic_emit_compute_pds(&cpds_zero, &zprog);
+      assert(zprog.code_size_dw == 6U && zprog.data_size_dw == 8U);
+      assert(zprog.code[0] == 0xdcb40003U && zprog.code[1] == 0xf0001b01U &&
+             zprog.code[2] == 0xf4001012U && zprog.code[3] == 0xf0003301U &&
+             zprog.code[4] == 0xfc001002U && zprog.code[5] == 0xd2800000U);
+      assert(zprog.data[3] == 0x80000347U && zprog.data[4] == 0U &&
+             zprog.data[5] == 0U && zprog.data[6] == 0x80000001U);
+   }
+
+   /* Verify opt-in PVR_VOLCANIC_WGID_DEST=1|2|3 override (6-dw IF1, last=1). */
    const struct {
       const char *val;
       uint32_t expected_data3;
@@ -253,25 +292,25 @@ int main(void)
       struct pvr_volcanic_compute_pds_prog dprog = { 0 };
       assert(setenv("PVR_VOLCANIC_WGID_DEST", wgid_dest_cases[di].val, 1) == 0);
       pvr_volcanic_emit_compute_pds(&cpds_info, &dprog);
-      assert(dprog.code_size_dw == 5U);
-      assert(dprog.code[0] == 0xdcb40002U && dprog.code[1] == 0xf4001b01U &&
-             dprog.code[2] == 0xf0002301U && dprog.code[3] == 0xfc001002U &&
-             dprog.code[4] == 0xd2800000U);
+      assert(dprog.code_size_dw == 6U);
+      assert(dprog.code[0] == 0xdcb40003U && dprog.code[1] == 0xf0001b01U &&
+             dprog.code[2] == 0xf4001012U && dprog.code[3] == 0xf0003301U &&
+             dprog.code[4] == 0xfc001002U && dprog.code[5] == 0xd2800000U);
       assert(dprog.data[3] == wgid_dest_cases[di].expected_data3);
-      assert(dprog.data[4] == 0x80000001U);
+      assert(dprog.data[6] == 0x80000001U);
    }
    assert(unsetenv("PVR_VOLCANIC_WGID_DEST") == 0);
 
    /* Verify opt-in PVR_VOLCANIC_PDS_IF1_BRA=<hex> branch word override. */
    {
       struct pvr_volcanic_compute_pds_prog bprog = { 0 };
-      assert(setenv("PVR_VOLCANIC_PDS_IF1_BRA", "d4b40002", 1) == 0);
+      assert(setenv("PVR_VOLCANIC_PDS_IF1_BRA", "d4b40003", 1) == 0);
       pvr_volcanic_emit_compute_pds(&cpds_info, &bprog);
-      assert(bprog.code_size_dw == 5U);
-      assert(bprog.code[0] == 0xd4b40002U && bprog.code[1] == 0xf4001b01U &&
-             bprog.code[2] == 0xf0002301U && bprog.code[3] == 0xfc001002U &&
-             bprog.code[4] == 0xd2800000U);
-      assert(bprog.data[3] == 0x80000d0eU && bprog.data[4] == 0x80000001U);
+      assert(bprog.code_size_dw == 6U);
+      assert(bprog.code[0] == 0xd4b40003U && bprog.code[1] == 0xf0001b01U &&
+             bprog.code[2] == 0xf4001012U && bprog.code[3] == 0xf0003301U &&
+             bprog.code[4] == 0xfc001002U && bprog.code[5] == 0xd2800000U);
+      assert(bprog.data[3] == 0x80000347U && bprog.data[6] == 0x80000001U);
       assert(unsetenv("PVR_VOLCANIC_PDS_IF1_BRA") == 0);
    }
 
