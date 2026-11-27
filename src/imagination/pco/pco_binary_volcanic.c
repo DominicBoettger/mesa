@@ -1461,6 +1461,7 @@ unsigned pco_volcanic_encode_mov(const struct pco_volcanic_mov *in,
    vbits_put(w, mov_fwait_bits, 2, in->fence_wait);
    vbits_put(w, mov_elemsz_bits, 2, cc_encode_swapped((enum pco_volcanic_cc)in->elem_size));
    vbits_put(w, mov_mode_bits, 2, in->mov_mode);
+   vbit_set(w, 2, 7, in->cs_mem_en ? 1U : 0U);
    vbit_set(w, 3, 0, in->pck_dir ? 1U : 0U);
    vbits_put(w, mov_tstop_bits, 4, in->tst_op);
 
@@ -1494,6 +1495,7 @@ bool pco_volcanic_decode_mov(const uint32_t *words,
    out->fence_wait = vbits_get(w, mov_fwait_bits, 2);
    out->elem_size = (uint8_t)cc_decode_swapped(vbits_get(w, mov_elemsz_bits, 2));
    out->mov_mode = (enum pco_volcanic_mov_mode)vbits_get(w, mov_mode_bits, 2);
+   out->cs_mem_en = vbit_get(w, 2, 7) != 0;
    out->pck_dir = vbit_get(w, 3, 0) != 0;
    out->tst_op = vbits_get(w, mov_tstop_bits, 4);
 
@@ -2511,36 +2513,40 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
 }
 
 
-/* Compute workgroup-ID bank & fence mode (default: Bank 6 CF -> cf0..cf2,
- * populated by the CDM IF1 == 1 Coeff-Update USC stub copying vi0..vi2 -> cf0..cf2):
- *  - unset / "cf" (default): Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
+/* Compute workgroup-ID bank & fence mode (default: Bank 9 CS -> cs0..cs2,
+ * populated by the CDM IF1 == 1 Coeff-Update USC stub copying vi0..vi2 -> cs0..cs2):
+ *  - unset / "cs" (default): Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a
+ *  - "ldmov":                Indexed CS LDMOV r0 <- [cs+4*c] (mov_mode=1, W2[7]=1, sf=W0)
+ *  - "cf":                   Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
  *  - "vi":                   Bank 5 (VI) vi1..vi3 -> INT.IADD r0 = vi1 + sc0 (sf=W0)
  *  - "cf_d0":                Bank 6 (CF) + Desched-Fence D0 (sf=1, fs=1) -> 0x4003a8ca 0x80000808
- *  - "cs":                   Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a
  *  - "zero":                 Diagnostic isolation -> SC0 (FOP.FMOV sf=W0)
  */
 enum pco_volcanic_wgid_mode {
-   PCO_VOLCANIC_WGID_CF_W0 = 0,
-   PCO_VOLCANIC_WGID_VI = 1,
-   PCO_VOLCANIC_WGID_CF_D0 = 2,
-   PCO_VOLCANIC_WGID_CS_W0 = 3,
-   PCO_VOLCANIC_WGID_ZERO = 4,
+   PCO_VOLCANIC_WGID_CS_W0 = 0,
+   PCO_VOLCANIC_WGID_LDMOV = 1,
+   PCO_VOLCANIC_WGID_CF_W0 = 2,
+   PCO_VOLCANIC_WGID_VI = 3,
+   PCO_VOLCANIC_WGID_CF_D0 = 4,
+   PCO_VOLCANIC_WGID_ZERO = 5,
 };
 
 static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
 {
    const char *env = getenv("PVR_VOLCANIC_WGID_BANK");
-   if (!env || !env[0] || strcmp(env, "cf") == 0)
+   if (!env || !env[0] || strcmp(env, "cs") == 0)
+      return PCO_VOLCANIC_WGID_CS_W0;
+   if (strcmp(env, "ldmov") == 0)
+      return PCO_VOLCANIC_WGID_LDMOV;
+   if (strcmp(env, "cf") == 0)
       return PCO_VOLCANIC_WGID_CF_W0;
    if (strcmp(env, "vi") == 0)
       return PCO_VOLCANIC_WGID_VI;
    if (strcmp(env, "cf_d0") == 0)
       return PCO_VOLCANIC_WGID_CF_D0;
-   if (strcmp(env, "cs") == 0)
-      return PCO_VOLCANIC_WGID_CS_W0;
    if (strcmp(env, "zero") == 0)
       return PCO_VOLCANIC_WGID_ZERO;
-   return PCO_VOLCANIC_WGID_CF_W0;
+   return PCO_VOLCANIC_WGID_CS_W0;
 }
 
 static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg *out)
@@ -2600,7 +2606,8 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
             *out = pco_vreg(PCO_VOLCANIC_BANK_VI, (uint16_t)(ref.val + 1U));
             return true;
          }
-         if (wmode == PCO_VOLCANIC_WGID_CS_W0) {
+         if (wmode == PCO_VOLCANIC_WGID_CS_W0 ||
+             wmode == PCO_VOLCANIC_WGID_LDMOV) {
             if (ref.val > 1023)
                return false;
             *out = pco_vreg(PCO_VOLCANIC_BANK_CS, (uint16_t)ref.val);
@@ -2666,6 +2673,26 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
                              struct pco_volcanic_reg src,
                              uint16_t conv_fmt_imm)
 {
+   if (src.bank == PCO_VOLCANIC_BANK_CS &&
+       vc->shader->stage == MESA_SHADER_COMPUTE &&
+       vget_wgid_mode() == PCO_VOLCANIC_WGID_LDMOV) {
+      struct pco_volcanic_mov m = {
+         .mov_mode = PCO_VOLCANIC_MOV_LDMOV,
+         .cc = cc,
+         .sf = 4U,
+         .fence_set = 0U,
+         .elem_size = 0U,
+         .cs_mem_en = true,
+         .dst = dst,
+         .src = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0),
+         .bst_len = pco_vreg(PCO_VOLCANIC_BANK_IMM, (uint16_t)(src.index * 4U)),
+         .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, conv_fmt_imm),
+         .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+         .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+      };
+      return vemit_mov(vc, m);
+   }
+
    const bool use_w0 =
       (src.bank == PCO_VOLCANIC_BANK_CS) ||
       (src.bank == PCO_VOLCANIC_BANK_CF &&

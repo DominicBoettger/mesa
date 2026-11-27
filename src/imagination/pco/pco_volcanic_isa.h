@@ -402,6 +402,7 @@ struct pco_volcanic_mov {
    uint8_t fence_wait;
    uint8_t fence_set;
    uint8_t elem_size; /* 0..2 */
+   bool cs_mem_en;    /* W2[7]: indexed Common Store memory enable (LDMOV/STMOV) */
    bool pck_dir;
    uint8_t tst_op;    /* 0..11 */
    struct pco_volcanic_reg dst;      /* 11-bit slot (+0x20: CS/TEMP/VI/EMC/CF/SLOT/NONE) */

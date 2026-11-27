@@ -108,25 +108,68 @@ static VkResult pvr_volcanic_init_compute_fence_pds(struct pvr_device *device)
 static VkResult
 pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
 {
-   /* Production Volcanic 3-dword (12-byte) compute Coeff-Update USC stub
-    * launched by the IF1 == 1 pass of the compute primary PDS program:
-    *   dw[0..1]: ISA_MOV cf0..cf2 <- vi0..vi2 (bst_len=3, e=0, sf=W0, cc=EXEC_MASK)
-    *   dw[2]:    CTRL.END (fw=1, wait W0)
-    * Copies WorkGroupID.xyz from the Coeff-Update task's Unified Store
-    * (vi0..vi2) into Common Store (cf0..cf2) for the Main compute task.
+   /* Production Volcanic compute Coeff-Update USC stubs launched by the
+    * IF1 == 1 pass of the 6-dw compute primary PDS program to copy
+    * WorkGroupID.xyz from the Coeff-Update task's Unified Store (vi0..vi2)
+    * into per-workgroup Compute Common Store (Bank 9 CS, cs0..cs2).
+    *
+    * Opt-in PVR_VOLCANIC_COEFF_USC_MODE env selector:
+    *   - unset / "cs_bst3" (default): Bank 9 CS MOV cs0..cs2 <- vi0..vi2, bst=3, sf=W0; END fw=1
+    *   - "stmov":                     STMOV [cs+0] <- vi0..vi2, bst=3, sf=W0, W2[7]=1; END fw=1
+    *   - "cs_3x1":                    3x single-dw MOV cs{0,1,2} <- vi{0,1,2}, sf=W0; END fw=1
+    *   - "cf_bst3":                   Legacy Bank 6 CF MOV cf0..cf2 <- vi0..vi2 (regression)
     */
-   static const uint32_t volcanic_wgid_coeff_update_usc[3] = {
+   static const uint32_t volcanic_wgid_coeff_cs_bst3[3] = {
+      0x000b80caU,
+      0x82080800U,
+      0x8000071cU,
+   };
+   static const uint32_t volcanic_wgid_coeff_stmov[4] = {
+      0x4008008aU,
+      0x02080c00U,
+      0x804000b0U,
+      0x8000071cU,
+   };
+   static const uint32_t volcanic_wgid_coeff_cs_3x1[7] = {
+      0x000b80caU, 0x80080800U,
+      0x000f82caU, 0x80080800U,
+      0x004b84caU, 0x80080800U,
+      0x8000071cU,
+   };
+   static const uint32_t volcanic_wgid_coeff_cf_bst3[3] = {
       0x400b80caU,
       0x82080820U,
       0x8000071cU,
    };
+
+   const char *mode_env = getenv("PVR_VOLCANIC_COEFF_USC_MODE");
+   const char *mode_name = "cs_bst3";
+   const uint32_t *words = volcanic_wgid_coeff_cs_bst3;
+   uint32_t num_words = ARRAY_SIZE(volcanic_wgid_coeff_cs_bst3);
+
+   if (mode_env && mode_env[0] != '\0') {
+      if (strcmp(mode_env, "stmov") == 0) {
+         mode_name = "stmov";
+         words = volcanic_wgid_coeff_stmov;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov);
+      } else if (strcmp(mode_env, "cs_3x1") == 0) {
+         mode_name = "cs_3x1";
+         words = volcanic_wgid_coeff_cs_3x1;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_cs_3x1);
+      } else if (strcmp(mode_env, "cf_bst3") == 0) {
+         mode_name = "cf_bst3";
+         words = volcanic_wgid_coeff_cf_bst3;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_cf_bst3);
+      }
+   }
+
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    VkResult result;
 
    result = pvr_gpu_upload_usc(device,
-                               volcanic_wgid_coeff_update_usc,
-                               sizeof(volcanic_wgid_coeff_update_usc),
+                               words,
+                               num_words * sizeof(uint32_t),
                                cache_line_size,
                                &device->usc_compute_wgid_coeff_bo);
    if (result != VK_SUCCESS)
@@ -138,14 +181,15 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
       const uint64_t coeff_usc_exec_off =
          coeff_usc_va - device->heaps.usc_heap->base_addr.addr;
       fprintf(stderr,
-              "[pvr-volcanic] compute wgid coeff-update USC: "
+              "[pvr-volcanic] compute wgid coeff-update USC: mode=%s "
               "coeff_usc_va=0x%" PRIx64 " coeff_usc_exec_off=0x%" PRIx64
-              " words=%08x %08x %08x\n",
+              " words=",
+              mode_name,
               coeff_usc_va,
-              coeff_usc_exec_off,
-              volcanic_wgid_coeff_update_usc[0],
-              volcanic_wgid_coeff_update_usc[1],
-              volcanic_wgid_coeff_update_usc[2]);
+              coeff_usc_exec_off);
+      for (uint32_t i = 0U; i < num_words; i++)
+         fprintf(stderr, "%s%08x", i ? " " : "", words[i]);
+      fprintf(stderr, "\n");
    }
 
    return VK_SUCCESS;
