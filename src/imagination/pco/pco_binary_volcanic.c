@@ -2303,9 +2303,33 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
    return vemit_append_words(vc, w, len);
 }
 
+/* Volcanic Non-ISA restriction (Error 395 / USC_DESCHED_FENCE_SELF_WAIT):
+ * A Desched-Fence instruction (sf in {1=D0, 2=D1, 3=D2}, sf_num = sf - 1)
+ * MUST NOT wait on its own fence (((fence_wait >> sf_num) & 1) != 0).
+ * When active_wf collides with sf_num, drain active_wf via CTRL.NOP fw first
+ * so the Desched-Fence instruction emits with fw=0 and zero RAW hazard.
+ */
+static bool vemit_drain_desched_conflict(struct vemit_ctx *vc, uint8_t sf)
+{
+   if (sf >= 1U && sf <= 3U && vc->active_wf != 0U) {
+      const uint8_t sf_num = sf - 1U;
+      if (((vc->active_wf >> sf_num) & 1U) != 0U) {
+         struct pco_volcanic_ctrl nop = {
+            .op = PCO_VOLCANIC_CTRL_NOP,
+            .fence_wait = vc->active_wf,
+         };
+         vc->active_wf = 0U;
+         return vemit_ctrl(vc, nop);
+      }
+   }
+   return true;
+}
+
 static bool vemit_mov(struct vemit_ctx *vc, struct pco_volcanic_mov m)
 {
    bool is_wf = (m.sf == 4U || m.sf == 5U);
+   if (!is_wf && !vemit_drain_desched_conflict(vc, m.sf))
+      return false;
    uint8_t fw = 0U, prod_wf = 0U;
    vemit_wf_step(vc, is_wf, &fw, &prod_wf);
    if (m.fence_wait == 0)
@@ -2322,6 +2346,8 @@ static bool vemit_mov(struct vemit_ctx *vc, struct pco_volcanic_mov m)
 static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
 {
    bool is_wf = (d.sf == 4U || d.sf == 5U);
+   if (!is_wf && !vemit_drain_desched_conflict(vc, d.sf))
+      return false;
    uint8_t fw = 0U, prod_wf = 0U;
    vemit_wf_step(vc, is_wf, &fw, &prod_wf);
    if (d.fence_wait == 0)

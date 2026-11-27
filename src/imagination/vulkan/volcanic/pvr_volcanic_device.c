@@ -111,35 +111,38 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
    /* Volcanic compute Coeff-Update USC stubs launched by the IF1 == 1 pass.
     *
     * PVR_VOLCANIC_COEFF_USC_MODE env selector:
-    *   - unset / "stmov_flat_vi" (default): 7-dw W2[7]=1 STMOV [r1=0x00010000] <- vi0..vi2
-    *                                        (FLAT_ADDR_SPACE_LOCAL tag + Two-Fence ping-pong:
+    *   - unset / "stmov_flat_vi" (default): 8-dw W2[7]=1 STMOV [r1=0x00010000] <- vi0..vi2
+    *                                        (FLAT_ADDR_SPACE_LOCAL tag + NOP fw=1 drain:
     *                                        LIMM sl0,#0x10000; IADD r1,sl0,sc0 sf=W0;
-    *                                        STMOV fw=1,sf=W1,fset=1; END fw=2)
-    *   - "stmov_flat_const1":               10-dw flat-local canary writing literal 1 -> [r1=0x00010000]
-    *                                        (Two-Fence ping-pong: r0 sf=W0 -> r1 fw=1,sf=W1 ->
-    *                                        STMOV fw=2,sf=W0,fset=1 -> END fw=1)
+    *                                        NOP fw=1; STMOV fw=0,sf=W0,fset=1; END fw=1)
+    *   - "stmov_flat_const1":               12-dw flat-local canary writing literal 1 -> [r1=0x00010000]
+    *                                        (r0=1 sf=W0 -> NOP fw=1 -> r1=0x10000 sf=W0 ->
+    *                                        NOP fw=1 -> STMOV fw=0,sf=W0,fset=1 -> END fw=1)
     *   - "none":                            Shipping 5-dw IF1 PDS (no coeff_usc; DOUTW end=1)
     *   - "iidxwrite_vi" / "iidxwrite_const1": Legacy W2[7]=0 Bank 9 CS diagnostic stubs
     *   - "stmov" / "stmov_const1" / "stmov_always" / "stmov_d0": Legacy untagged W2[7]=1 stubs
     *   - "cs_bst3" / "cs_3x1" / "cf_bst3":  Legacy direct Bank 9 CS / Bank 6 CF stubs
     */
-   static const uint32_t volcanic_wgid_coeff_stmov_flat_vi[7] = {
+   static const uint32_t volcanic_wgid_coeff_stmov_flat_vi[8] = {
       0xc000019cU, /* CTRL.LIMM sl0, #0x00010000 (FLAT_ADDR_SPACE_LOCAL, bcc=0 ALWAYS) */
       0x11184020U, /* ISA_INT IADD r1, sl0, sc0 (u32, sf=W0, cc=EXEC_MASK) */
       0x81902000U,
-      0x481b888aU, /* ISA_MOV STMOV [r1] <- vi0..vi2 (mov_mode=2, W2[7]=1, bst=3, fw=1, sf=W1, fset=1) */
+      0x8000069cU, /* CTRL.NOP fw=1 (drain W0 before STMOV) */
+      0x480b808aU, /* ISA_MOV STMOV [r1] <- vi0..vi2 (mov_mode=2, W2[7]=1, bst=3, fw=0, sf=W0, fset=1) */
       0x02080c08U,
       0x804000b0U,
-      0x80000b1cU, /* CTRL.END fw=2 (wait W1) */
+      0x8000071cU, /* CTRL.END fw=1 (wait W0) */
    };
-   static const uint32_t volcanic_wgid_coeff_stmov_flat_const1[10] = {
+   static const uint32_t volcanic_wgid_coeff_stmov_flat_const1[12] = {
       0x8001019cU, /* CTRL.LIMM sl0, #1 (bcc=0 ALWAYS) */
       0x11104020U, /* ISA_INT IADD r0, sl0, sc0 (u32, sf=W0, cc=EXEC_MASK) */
       0x81902000U,
+      0x8000069cU, /* CTRL.NOP fw=1 (drain W0) */
       0xc000019cU, /* CTRL.LIMM sl0, #0x00010000 (FLAT_ADDR_SPACE_LOCAL, bcc=0 ALWAYS) */
-      0x311c4020U, /* ISA_INT IADD r1, sl0, sc0 (u32, fw=1 [wait W0], sf=W1 [ALT], cc=EXEC_MASK) */
+      0x11184020U, /* ISA_INT IADD r1, sl0, sc0 (u32, sf=W0, cc=EXEC_MASK) */
       0x81902000U,
-      0x680b808aU, /* ISA_MOV STMOV [r1] <- r0 (mov_mode=2, W2[7]=1, bst=1, fw=2 [wait W1], sf=W0, fset=1) */
+      0x8000069cU, /* CTRL.NOP fw=1 (drain W0 before STMOV) */
+      0x480b808aU, /* ISA_MOV STMOV [r1] <- r0 (mov_mode=2, W2[7]=1, bst=1, fw=0, sf=W0, fset=1) */
       0x00000c08U,
       0x804000b0U,
       0x8000071cU, /* CTRL.END fw=1 (wait W0) */
