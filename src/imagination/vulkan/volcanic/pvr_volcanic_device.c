@@ -108,20 +108,42 @@ static VkResult pvr_volcanic_init_compute_fence_pds(struct pvr_device *device)
 static VkResult
 pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
 {
-   /* Opt-in Volcanic compute Coeff-Update USC stubs launched by the IF1 == 1
-    * pass when PVR_VOLCANIC_COEFF_USC_MODE is explicitly set.
+   /* Volcanic compute Coeff-Update USC stubs launched by the IF1 == 1 pass.
     *
-    * Opt-in PVR_VOLCANIC_COEFF_USC_MODE env selector:
-    *   - unset / "none" (default):  Shipping 5-dw IF1 PDS (no coeff_usc; DOUTW end=1)
-    *   - "iidxwrite_vi":            IIDXWRITE cs[0+#0] <- vi0..vi2, bst=3, cc=EXEC_MASK, sf=W0, fset=1, W2[7]=0; END fw=1
-    *   - "iidxwrite_const1":        6-dw canary writing literal 1 into cs[0+#0] (W2[7]=0, Two-Fence ping-pong:
-    *                                LIMM sl0,#1; IADD r0,sl0,sc0 sf=W0; IIDXWRITE fw=1,sf=W1,fset=1; END fw=2)
-    *   - "stmov":                   Legacy flat-local STMOV [r0+0] <- vi0..vi2, bst=3, cc=EXEC_MASK, sf=W0, W2[7]=1; END fw=1
-    *   - "stmov_const1":            Legacy 7-dw flat-local canary (W2[7]=1, Two-Fence ping-pong)
-    *   - "stmov_always":            Legacy flat-local STMOV [r0+0] <- vi0..vi2, bst=3, cc=ALWAYS, sf=W0, W2[7]=1; END fw=1
-    *   - "stmov_d0":                Legacy flat-local STMOV [r0+0] <- vi0..vi2, bst=3, cc=EXEC_MASK, sf=D0 (fs=1), W2[7]=1; END fw=0
-    *   - "cs_bst3" / "cs_3x1" / "cf_bst3": legacy diagnostic/regression stubs
+    * PVR_VOLCANIC_COEFF_USC_MODE env selector:
+    *   - unset / "stmov_flat_vi" (default): 7-dw W2[7]=1 STMOV [r1=0x00010000] <- vi0..vi2
+    *                                        (FLAT_ADDR_SPACE_LOCAL tag + Two-Fence ping-pong:
+    *                                        LIMM sl0,#0x10000; IADD r1,sl0,sc0 sf=W0;
+    *                                        STMOV fw=1,sf=W1,fset=1; END fw=2)
+    *   - "stmov_flat_const1":               10-dw flat-local canary writing literal 1 -> [r1=0x00010000]
+    *                                        (Two-Fence ping-pong: r0 sf=W0 -> r1 fw=1,sf=W1 ->
+    *                                        STMOV fw=2,sf=W0,fset=1 -> END fw=1)
+    *   - "none":                            Shipping 5-dw IF1 PDS (no coeff_usc; DOUTW end=1)
+    *   - "iidxwrite_vi" / "iidxwrite_const1": Legacy W2[7]=0 Bank 9 CS diagnostic stubs
+    *   - "stmov" / "stmov_const1" / "stmov_always" / "stmov_d0": Legacy untagged W2[7]=1 stubs
+    *   - "cs_bst3" / "cs_3x1" / "cf_bst3":  Legacy direct Bank 9 CS / Bank 6 CF stubs
     */
+   static const uint32_t volcanic_wgid_coeff_stmov_flat_vi[7] = {
+      0xc000019cU, /* CTRL.LIMM sl0, #0x00010000 (FLAT_ADDR_SPACE_LOCAL, bcc=0 ALWAYS) */
+      0x11184020U, /* ISA_INT IADD r1, sl0, sc0 (u32, sf=W0, cc=EXEC_MASK) */
+      0x81902000U,
+      0x481b888aU, /* ISA_MOV STMOV [r1] <- vi0..vi2 (mov_mode=2, W2[7]=1, bst=3, fw=1, sf=W1, fset=1) */
+      0x02080c08U,
+      0x804000b0U,
+      0x80000b1cU, /* CTRL.END fw=2 (wait W1) */
+   };
+   static const uint32_t volcanic_wgid_coeff_stmov_flat_const1[10] = {
+      0x8001019cU, /* CTRL.LIMM sl0, #1 (bcc=0 ALWAYS) */
+      0x11104020U, /* ISA_INT IADD r0, sl0, sc0 (u32, sf=W0, cc=EXEC_MASK) */
+      0x81902000U,
+      0xc000019cU, /* CTRL.LIMM sl0, #0x00010000 (FLAT_ADDR_SPACE_LOCAL, bcc=0 ALWAYS) */
+      0x311c4020U, /* ISA_INT IADD r1, sl0, sc0 (u32, fw=1 [wait W0], sf=W1 [ALT], cc=EXEC_MASK) */
+      0x81902000U,
+      0x680b808aU, /* ISA_MOV STMOV [r1] <- r0 (mov_mode=2, W2[7]=1, bst=1, fw=2 [wait W1], sf=W0, fset=1) */
+      0x00000c08U,
+      0x804000b0U,
+      0x8000071cU, /* CTRL.END fw=1 (wait W0) */
+   };
    static const uint32_t volcanic_wgid_coeff_iidxwrite_vi[3] = {
       0x0008008aU, /* ISA_MOV IIDXWRITE cs[0+#0] <- vi0..vi2 (mov_mode=2, W2[7]=0, bst=3, sf=W0, fset=1) */
       0x82080c08U,
@@ -180,7 +202,7 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
    };
 
    const char *mode_env = getenv("PVR_VOLCANIC_COEFF_USC_MODE");
-   if (!mode_env || !mode_env[0] || strcmp(mode_env, "none") == 0) {
+   if (mode_env && strcmp(mode_env, "none") == 0) {
       device->usc_compute_wgid_coeff_bo = NULL;
       if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
          fprintf(stderr,
@@ -190,46 +212,56 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
       return VK_SUCCESS;
    }
 
-   const char *mode_name = "iidxwrite_vi";
-   const uint32_t *words = volcanic_wgid_coeff_iidxwrite_vi;
-   uint32_t num_words = ARRAY_SIZE(volcanic_wgid_coeff_iidxwrite_vi);
+   const char *mode_name = "stmov_flat_vi";
+   const uint32_t *words = volcanic_wgid_coeff_stmov_flat_vi;
+   uint32_t num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_flat_vi);
 
-   if (strcmp(mode_env, "iidxwrite_vi") == 0) {
-      mode_name = "iidxwrite_vi";
-      words = volcanic_wgid_coeff_iidxwrite_vi;
-      num_words = ARRAY_SIZE(volcanic_wgid_coeff_iidxwrite_vi);
-   } else if (strcmp(mode_env, "iidxwrite_const1") == 0) {
-      mode_name = "iidxwrite_const1";
-      words = volcanic_wgid_coeff_iidxwrite_const1;
-      num_words = ARRAY_SIZE(volcanic_wgid_coeff_iidxwrite_const1);
-   } else if (strcmp(mode_env, "stmov") == 0) {
-      mode_name = "stmov";
-      words = volcanic_wgid_coeff_stmov;
-      num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov);
-   } else if (strcmp(mode_env, "stmov_const1") == 0) {
-      mode_name = "stmov_const1";
-      words = volcanic_wgid_coeff_stmov_const1;
-      num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_const1);
-   } else if (strcmp(mode_env, "stmov_always") == 0) {
-      mode_name = "stmov_always";
-      words = volcanic_wgid_coeff_stmov_always;
-      num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_always);
-   } else if (strcmp(mode_env, "stmov_d0") == 0) {
-      mode_name = "stmov_d0";
-      words = volcanic_wgid_coeff_stmov_d0;
-      num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_d0);
-   } else if (strcmp(mode_env, "cs_bst3") == 0) {
-      mode_name = "cs_bst3";
-      words = volcanic_wgid_coeff_cs_bst3;
-      num_words = ARRAY_SIZE(volcanic_wgid_coeff_cs_bst3);
-   } else if (strcmp(mode_env, "cs_3x1") == 0) {
-      mode_name = "cs_3x1";
-      words = volcanic_wgid_coeff_cs_3x1;
-      num_words = ARRAY_SIZE(volcanic_wgid_coeff_cs_3x1);
-   } else if (strcmp(mode_env, "cf_bst3") == 0) {
-      mode_name = "cf_bst3";
-      words = volcanic_wgid_coeff_cf_bst3;
-      num_words = ARRAY_SIZE(volcanic_wgid_coeff_cf_bst3);
+   if (mode_env && mode_env[0]) {
+      if (strcmp(mode_env, "stmov_flat_vi") == 0) {
+         mode_name = "stmov_flat_vi";
+         words = volcanic_wgid_coeff_stmov_flat_vi;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_flat_vi);
+      } else if (strcmp(mode_env, "stmov_flat_const1") == 0) {
+         mode_name = "stmov_flat_const1";
+         words = volcanic_wgid_coeff_stmov_flat_const1;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_flat_const1);
+      } else if (strcmp(mode_env, "iidxwrite_vi") == 0) {
+         mode_name = "iidxwrite_vi";
+         words = volcanic_wgid_coeff_iidxwrite_vi;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_iidxwrite_vi);
+      } else if (strcmp(mode_env, "iidxwrite_const1") == 0) {
+         mode_name = "iidxwrite_const1";
+         words = volcanic_wgid_coeff_iidxwrite_const1;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_iidxwrite_const1);
+      } else if (strcmp(mode_env, "stmov") == 0) {
+         mode_name = "stmov";
+         words = volcanic_wgid_coeff_stmov;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov);
+      } else if (strcmp(mode_env, "stmov_const1") == 0) {
+         mode_name = "stmov_const1";
+         words = volcanic_wgid_coeff_stmov_const1;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_const1);
+      } else if (strcmp(mode_env, "stmov_always") == 0) {
+         mode_name = "stmov_always";
+         words = volcanic_wgid_coeff_stmov_always;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_always);
+      } else if (strcmp(mode_env, "stmov_d0") == 0) {
+         mode_name = "stmov_d0";
+         words = volcanic_wgid_coeff_stmov_d0;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_d0);
+      } else if (strcmp(mode_env, "cs_bst3") == 0) {
+         mode_name = "cs_bst3";
+         words = volcanic_wgid_coeff_cs_bst3;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_cs_bst3);
+      } else if (strcmp(mode_env, "cs_3x1") == 0) {
+         mode_name = "cs_3x1";
+         words = volcanic_wgid_coeff_cs_3x1;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_cs_3x1);
+      } else if (strcmp(mode_env, "cf_bst3") == 0) {
+         mode_name = "cf_bst3";
+         words = volcanic_wgid_coeff_cf_bst3;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_cf_bst3);
+      }
    }
 
    const uint32_t cache_line_size =

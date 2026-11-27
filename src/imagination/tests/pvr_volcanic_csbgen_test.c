@@ -340,6 +340,19 @@ int main(void)
    }
    assert(unsetenv("PVR_VOLCANIC_WGID_DEST") == 0);
 
+   /* Verify opt-in PVR_VOLCANIC_WGID_VI_DIRECT=1 (5-dw PDS data[3]=0x80000d0e). */
+   {
+      struct pvr_volcanic_compute_pds_prog vprog = { 0 };
+      assert(setenv("PVR_VOLCANIC_WGID_VI_DIRECT", "1", 1) == 0);
+      pvr_volcanic_emit_compute_pds(&cpds_ship_info, &vprog);
+      assert(vprog.code_size_dw == 5U && vprog.data_size_dw == 8U);
+      assert(vprog.code[0] == 0xdcb40002U && vprog.code[1] == 0xf4001b01U &&
+             vprog.code[2] == 0xf0002301U && vprog.code[3] == 0xfc001002U &&
+             vprog.code[4] == 0xd2800000U);
+      assert(vprog.data[3] == 0x80000d0eU && vprog.data[4] == 0x80000001U);
+      assert(unsetenv("PVR_VOLCANIC_WGID_VI_DIRECT") == 0);
+   }
+
    /* Verify opt-in PVR_VOLCANIC_PDS_IF1_BRA=<hex> branch word override. */
    {
       struct pvr_volcanic_compute_pds_prog bprog = { 0 };

@@ -401,7 +401,12 @@ void pvr_volcanic_emit_compute_pds(
          wgid_dest = (uint32_t)(wgid_dest_env[0] - '0');
       }
 
-      const uint32_t wgid_base_reg = info->workgroup_id_reg;
+      uint32_t wgid_base_reg = info->workgroup_id_reg;
+      const char *wgid_vi_direct = getenv("PVR_VOLCANIC_WGID_VI_DIRECT");
+      if (!info->has_coeff_update && wgid_vi_direct &&
+          wgid_vi_direct[0] == '1' && wgid_vi_direct[1] == '\0') {
+         wgid_base_reg = 1U; /* non-overlapping vi1..vi3 -> data[3]=0x80000d0e */
+      }
 
       /* Split workgroup_id.xyz across 4-dword groups if needed. */
       uint32_t groups[2] = { 0U, 0U };
