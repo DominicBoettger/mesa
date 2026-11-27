@@ -2513,30 +2513,38 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
 }
 
 
-/* Compute workgroup-ID bank & fence mode (default: indexed Common Store LDMOV
- * with Desched-Fence D0, populated by the CDM IF1 == 1 STMOV Coeff-Update USC):
- *  - unset / "ldmov" (default): LDMOV r0 <- [cs+4*c] (mov_mode=1, W2[7]=1, D0 sf=1,fs=1, consumer fw=0)
- *  - "ldmov_w0":                Diagnostic LDMOV with Wait-Fence W0 (sf=4, fs=0)
- *  - "zero":                    Diagnostic isolation -> SC0 (FOP.FMOV sf=W0)
- *  - "vi":                      Bank 5 (VI) vi1..vi3 -> INT.IADD r0 = vi1 + sc0 (sf=W0)
- *  - "cf":                      Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
- *  - "cf_d0":                   Bank 6 (CF) + Desched-Fence D0 (sf=1, fs=1) -> 0x4003a8ca 0x80000808
- *  - "cs":                      Direct Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a (illegal on silicon)
+/* Compute workgroup-ID bank & fence mode (default: indexed Common Store
+ * IIDXREAD with W2[7]=0 and Desched-Fence D0):
+ *  - unset / "iidxread" (default): IIDXREAD rN <- cs[c+#0] (mov_mode=1, W2[7]=0, D0 sf=1,fs=1, consumer fw=0)
+ *  - "iidxread_w0":                IIDXREAD rN <- cs[c+#0] with Wait-Fence W0 (sf=4, fs=0 -> 1-dw 0xc008100a)
+ *  - "ldmov":                      Legacy flat-local LDMOV rN <- [r0+4*c] (mov_mode=1, W2[7]=1, D0 sf=1,fs=1)
+ *  - "ldmov_w0":                   Legacy flat-local LDMOV with Wait-Fence W0 (sf=4, fs=0)
+ *  - "zero":                       Diagnostic isolation -> SC0 (FOP.FMOV sf=W0)
+ *  - "vi":                         Bank 5 (VI) vi1..vi3 -> INT.IADD r0 = vi1 + sc0 (sf=W0)
+ *  - "cf":                         Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
+ *  - "cf_d0":                      Bank 6 (CF) + Desched-Fence D0 (sf=1, fs=1) -> 0x4003a8ca 0x80000808
+ *  - "cs":                         Direct Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a (illegal on silicon)
  */
 enum pco_volcanic_wgid_mode {
-   PCO_VOLCANIC_WGID_LDMOV = 0,
-   PCO_VOLCANIC_WGID_LDMOV_W0 = 1,
-   PCO_VOLCANIC_WGID_ZERO = 2,
-   PCO_VOLCANIC_WGID_VI = 3,
-   PCO_VOLCANIC_WGID_CF_W0 = 4,
-   PCO_VOLCANIC_WGID_CF_D0 = 5,
-   PCO_VOLCANIC_WGID_CS_W0 = 6,
+   PCO_VOLCANIC_WGID_IIDXREAD = 0,
+   PCO_VOLCANIC_WGID_IIDXREAD_W0 = 1,
+   PCO_VOLCANIC_WGID_LDMOV = 2,
+   PCO_VOLCANIC_WGID_LDMOV_W0 = 3,
+   PCO_VOLCANIC_WGID_ZERO = 4,
+   PCO_VOLCANIC_WGID_VI = 5,
+   PCO_VOLCANIC_WGID_CF_W0 = 6,
+   PCO_VOLCANIC_WGID_CF_D0 = 7,
+   PCO_VOLCANIC_WGID_CS_W0 = 8,
 };
 
 static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
 {
    const char *env = getenv("PVR_VOLCANIC_WGID_BANK");
-   if (!env || !env[0] || strcmp(env, "ldmov") == 0)
+   if (!env || !env[0] || strcmp(env, "iidxread") == 0)
+      return PCO_VOLCANIC_WGID_IIDXREAD;
+   if (strcmp(env, "iidxread_w0") == 0)
+      return PCO_VOLCANIC_WGID_IIDXREAD_W0;
+   if (strcmp(env, "ldmov") == 0)
       return PCO_VOLCANIC_WGID_LDMOV;
    if (strcmp(env, "ldmov_w0") == 0)
       return PCO_VOLCANIC_WGID_LDMOV_W0;
@@ -2550,7 +2558,7 @@ static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
       return PCO_VOLCANIC_WGID_CF_D0;
    if (strcmp(env, "cs") == 0)
       return PCO_VOLCANIC_WGID_CS_W0;
-   return PCO_VOLCANIC_WGID_LDMOV;
+   return PCO_VOLCANIC_WGID_IIDXREAD;
 }
 
 static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg *out)
@@ -2610,7 +2618,9 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
             *out = pco_vreg(PCO_VOLCANIC_BANK_VI, (uint16_t)(ref.val + 1U));
             return true;
          }
-         if (wmode == PCO_VOLCANIC_WGID_LDMOV ||
+         if (wmode == PCO_VOLCANIC_WGID_IIDXREAD ||
+             wmode == PCO_VOLCANIC_WGID_IIDXREAD_W0 ||
+             wmode == PCO_VOLCANIC_WGID_LDMOV ||
              wmode == PCO_VOLCANIC_WGID_LDMOV_W0 ||
              wmode == PCO_VOLCANIC_WGID_CS_W0) {
             if (ref.val > 1023)
@@ -2681,15 +2691,36 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
    if (src.bank == PCO_VOLCANIC_BANK_CS &&
        vc->shader->stage == MESA_SHADER_COMPUTE) {
       const enum pco_volcanic_wgid_mode wmode = vget_wgid_mode();
+      if (wmode == PCO_VOLCANIC_WGID_IIDXREAD ||
+          wmode == PCO_VOLCANIC_WGID_IIDXREAD_W0) {
+         const bool use_d0 = (wmode == PCO_VOLCANIC_WGID_IIDXREAD);
+         struct pco_volcanic_mov m = {
+            .mov_mode = PCO_VOLCANIC_MOV_LDMOV, /* mov_mode=1, W2[7]=0 -> IIDXREAD */
+            .cc = cc,
+            /* Indexed Common Store IIDXREAD (W2[7]=0, Bank 9 CS) defaults to
+             * Desched-Fence D0 (sf=1, fence_set=1) with consumer fw=0; opt-in
+             * "iidxread_w0" uses Wait-Fence W0 (sf=4, fence_set=0 -> 1-dw elided).
+             */
+            .sf = use_d0 ? 1U : 4U,
+            .fence_set = use_d0 ? 1U : 0U,
+            .elem_size = 0U,
+            .cs_mem_en = false,
+            .dst = dst,
+            .src = src,
+            .bst_len = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0), /* HW IDX_ADDR = #0 */
+            .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, conv_fmt_imm), /* HW IDX_MOD = #0 */
+            .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0), /* HW CONV_FMT = 0 (32b) */
+            .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1), /* HW BST_LEN = 1 */
+         };
+         return vemit_mov(vc, m);
+      }
       if (wmode == PCO_VOLCANIC_WGID_LDMOV ||
           wmode == PCO_VOLCANIC_WGID_LDMOV_W0) {
          const bool use_d0 = (wmode == PCO_VOLCANIC_WGID_LDMOV);
          struct pco_volcanic_mov m = {
             .mov_mode = PCO_VOLCANIC_MOV_LDMOV,
             .cc = cc,
-            /* Indexed Common Store LDMOV requires Desched-Fence D0 (sf=1,
-             * fence_set=1) with consumer fw=0 (same silicon rule as DMA.LD).
-             */
+            /* Legacy flat-local LDMOV (W2[7]=1) kept for A/B diagnostics. */
             .sf = use_d0 ? 1U : 4U,
             .fence_set = use_d0 ? 1U : 0U,
             .elem_size = 0U,

@@ -113,13 +113,28 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
     *
     * Opt-in PVR_VOLCANIC_COEFF_USC_MODE env selector:
     *   - unset / "none" (default):  Shipping 5-dw IF1 PDS (no coeff_usc; DOUTW end=1)
-    *   - "stmov":                   STMOV [cs+0] <- vi0..vi2, bst=3, cc=EXEC_MASK, sf=W0, W2[7]=1; END fw=1
-    *   - "stmov_const1":            7-dw canary writing literal 1 into [cs+0] (Two-Fence ping-pong:
-    *                                LIMM sl0,#1; IADD r0,sl0,sc0 sf=W0; STMOV fw=1,sf=W1; END fw=2)
-    *   - "stmov_always":            STMOV [cs+0] <- vi0..vi2, bst=3, cc=ALWAYS, sf=W0, W2[7]=1; END fw=1
-    *   - "stmov_d0":                STMOV [cs+0] <- vi0..vi2, bst=3, cc=EXEC_MASK, sf=D0 (fs=1), W2[7]=1; END fw=0
+    *   - "iidxwrite_vi":            IIDXWRITE cs[0+#0] <- vi0..vi2, bst=3, cc=EXEC_MASK, sf=W0, fset=1, W2[7]=0; END fw=1
+    *   - "iidxwrite_const1":        6-dw canary writing literal 1 into cs[0+#0] (W2[7]=0, Two-Fence ping-pong:
+    *                                LIMM sl0,#1; IADD r0,sl0,sc0 sf=W0; IIDXWRITE fw=1,sf=W1,fset=1; END fw=2)
+    *   - "stmov":                   Legacy flat-local STMOV [r0+0] <- vi0..vi2, bst=3, cc=EXEC_MASK, sf=W0, W2[7]=1; END fw=1
+    *   - "stmov_const1":            Legacy 7-dw flat-local canary (W2[7]=1, Two-Fence ping-pong)
+    *   - "stmov_always":            Legacy flat-local STMOV [r0+0] <- vi0..vi2, bst=3, cc=ALWAYS, sf=W0, W2[7]=1; END fw=1
+    *   - "stmov_d0":                Legacy flat-local STMOV [r0+0] <- vi0..vi2, bst=3, cc=EXEC_MASK, sf=D0 (fs=1), W2[7]=1; END fw=0
     *   - "cs_bst3" / "cs_3x1" / "cf_bst3": legacy diagnostic/regression stubs
     */
+   static const uint32_t volcanic_wgid_coeff_iidxwrite_vi[3] = {
+      0x0008008aU, /* ISA_MOV IIDXWRITE cs[0+#0] <- vi0..vi2 (mov_mode=2, W2[7]=0, bst=3, sf=W0, fset=1) */
+      0x82080c08U,
+      0x8000071cU, /* CTRL.END fw=1 (wait W0) */
+   };
+   static const uint32_t volcanic_wgid_coeff_iidxwrite_const1[6] = {
+      0x8001019cU, /* CTRL.LIMM sl0, #1 (bcc=0 ALWAYS) */
+      0x11104020U, /* ISA_INT IADD r0, sl0, sc0 (u32, sf=W0, cc=EXEC_MASK) */
+      0x81902000U,
+      0x0018088aU, /* ISA_MOV IIDXWRITE cs[0+#0] <- r0 (mov_mode=2, W2[7]=0, bst=1, fw=1, sf=W1, fset=1) */
+      0x80000c08U,
+      0x80000b1cU, /* CTRL.END fw=2 (wait W1) */
+   };
    static const uint32_t volcanic_wgid_coeff_stmov[4] = {
       0x4008008aU,
       0x02080c00U,
@@ -175,11 +190,23 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
       return VK_SUCCESS;
    }
 
-   const char *mode_name = "stmov";
-   const uint32_t *words = volcanic_wgid_coeff_stmov;
-   uint32_t num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov);
+   const char *mode_name = "iidxwrite_vi";
+   const uint32_t *words = volcanic_wgid_coeff_iidxwrite_vi;
+   uint32_t num_words = ARRAY_SIZE(volcanic_wgid_coeff_iidxwrite_vi);
 
-   if (strcmp(mode_env, "stmov_const1") == 0) {
+   if (strcmp(mode_env, "iidxwrite_vi") == 0) {
+      mode_name = "iidxwrite_vi";
+      words = volcanic_wgid_coeff_iidxwrite_vi;
+      num_words = ARRAY_SIZE(volcanic_wgid_coeff_iidxwrite_vi);
+   } else if (strcmp(mode_env, "iidxwrite_const1") == 0) {
+      mode_name = "iidxwrite_const1";
+      words = volcanic_wgid_coeff_iidxwrite_const1;
+      num_words = ARRAY_SIZE(volcanic_wgid_coeff_iidxwrite_const1);
+   } else if (strcmp(mode_env, "stmov") == 0) {
+      mode_name = "stmov";
+      words = volcanic_wgid_coeff_stmov;
+      num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov);
+   } else if (strcmp(mode_env, "stmov_const1") == 0) {
       mode_name = "stmov_const1";
       words = volcanic_wgid_coeff_stmov_const1;
       num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_const1);
