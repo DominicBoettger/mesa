@@ -111,23 +111,36 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
    /* Production Volcanic compute Coeff-Update USC stubs launched by the
     * IF1 == 1 pass of the 6-dw compute primary PDS program to copy
     * WorkGroupID.xyz from the Coeff-Update task's Unified Store (vi0..vi2)
-    * into per-workgroup Compute Common Store (Bank 9 CS, cs0..cs2).
+    * into per-workgroup Compute Common Store via indexed STMOV (mov_mode=2,
+    * W2[7]=1).
     *
     * Opt-in PVR_VOLCANIC_COEFF_USC_MODE env selector:
-    *   - unset / "cs_bst3" (default): Bank 9 CS MOV cs0..cs2 <- vi0..vi2, bst=3, sf=W0; END fw=1
-    *   - "stmov":                     STMOV [cs+0] <- vi0..vi2, bst=3, sf=W0, W2[7]=1; END fw=1
-    *   - "cs_3x1":                    3x single-dw MOV cs{0,1,2} <- vi{0,1,2}, sf=W0; END fw=1
-    *   - "cf_bst3":                   Legacy Bank 6 CF MOV cf0..cf2 <- vi0..vi2 (regression)
+    *   - unset / "stmov" (default): STMOV [cs+0] <- vi0..vi2, bst=3, cc=EXEC_MASK, sf=W0, W2[7]=1; END fw=1
+    *   - "stmov_always":            STMOV [cs+0] <- vi0..vi2, bst=3, cc=ALWAYS, sf=W0, W2[7]=1; END fw=1
+    *   - "stmov_d0":                STMOV [cs+0] <- vi0..vi2, bst=3, cc=EXEC_MASK, sf=D0 (fs=1), W2[7]=1; END fw=0
+    *   - "cs_bst3" / "cs_3x1" / "cf_bst3": legacy diagnostic/regression stubs
     */
-   static const uint32_t volcanic_wgid_coeff_cs_bst3[3] = {
-      0x000b80caU,
-      0x82080800U,
-      0x8000071cU,
-   };
    static const uint32_t volcanic_wgid_coeff_stmov[4] = {
       0x4008008aU,
       0x02080c00U,
       0x804000b0U,
+      0x8000071cU,
+   };
+   static const uint32_t volcanic_wgid_coeff_stmov_always[4] = {
+      0x4008008aU,
+      0x02080c00U,
+      0x804000a0U,
+      0x8000071cU,
+   };
+   static const uint32_t volcanic_wgid_coeff_stmov_d0[4] = {
+      0x4000088aU,
+      0x02080c08U,
+      0x804000b0U,
+      0x8000031cU,
+   };
+   static const uint32_t volcanic_wgid_coeff_cs_bst3[3] = {
+      0x000b80caU,
+      0x82080800U,
       0x8000071cU,
    };
    static const uint32_t volcanic_wgid_coeff_cs_3x1[7] = {
@@ -143,15 +156,23 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
    };
 
    const char *mode_env = getenv("PVR_VOLCANIC_COEFF_USC_MODE");
-   const char *mode_name = "cs_bst3";
-   const uint32_t *words = volcanic_wgid_coeff_cs_bst3;
-   uint32_t num_words = ARRAY_SIZE(volcanic_wgid_coeff_cs_bst3);
+   const char *mode_name = "stmov";
+   const uint32_t *words = volcanic_wgid_coeff_stmov;
+   uint32_t num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov);
 
    if (mode_env && mode_env[0] != '\0') {
-      if (strcmp(mode_env, "stmov") == 0) {
-         mode_name = "stmov";
-         words = volcanic_wgid_coeff_stmov;
-         num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov);
+      if (strcmp(mode_env, "stmov_always") == 0) {
+         mode_name = "stmov_always";
+         words = volcanic_wgid_coeff_stmov_always;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_always);
+      } else if (strcmp(mode_env, "stmov_d0") == 0) {
+         mode_name = "stmov_d0";
+         words = volcanic_wgid_coeff_stmov_d0;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_d0);
+      } else if (strcmp(mode_env, "cs_bst3") == 0) {
+         mode_name = "cs_bst3";
+         words = volcanic_wgid_coeff_cs_bst3;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_cs_bst3);
       } else if (strcmp(mode_env, "cs_3x1") == 0) {
          mode_name = "cs_3x1";
          words = volcanic_wgid_coeff_cs_3x1;

@@ -261,6 +261,11 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
    if (pvr_csb_is_empty(&sub_cmd->control_stream))
       return VK_SUCCESS;
 
+   bool force_linear_morton = true;
+   const char *cdm_item_env = getenv("PVR_VOLCANIC_CDM_ITEM");
+   if (cdm_item_env && strcmp(cdm_item_env, "0") == 0)
+      force_linear_morton = false;
+
    struct pvr_volcanic_kmd_compute_stream_info kmd_info = {
       .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
       .cdm_ctrl_stream_base =
@@ -269,7 +274,7 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
          compute_ctx->context_state_bo->vma->dev_addr,
       .cdm_resume_pds1 = 0U,
       .compute_cluster_mask = 0U,
-      .force_linear_morton = true,
+      .force_linear_morton = force_linear_morton,
    };
 
    submit_info.frame_num = device->global_queue_present_count;

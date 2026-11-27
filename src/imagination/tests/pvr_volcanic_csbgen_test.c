@@ -225,14 +225,14 @@ int main(void)
    assert(doutd_inst == (0xf0000000U | (1U << 26) | (2U << 11) | (0U << 3)));
 
    /* 2c. Pure Volcanic compute primary PDS emitter (production 6-dw 2-stage IF1:
-    *     BRA !IF1 +3, DOUTW end=0 wg->vi0..2, DOUTU end=1 coeff_usc,
+    *     BRA !IF1 +3, DOUTW end=0 wg->vi0..2, DOUTU end=1 coeff_usc (temps=2, mode=0),
     *     DOUTW end=0 local->vi0, DOUTU cc=1 end=1 main_usc, HALT).
     */
    const uint64_t coeff_doutu = pvr_volcanic_pack_pds_doutu_src0(
-      PVR_DEV_ADDR(UINT64_C(0x40)), 0U, false, false, false);
+      PVR_DEV_ADDR(UINT64_C(0x40)), 2U, false, false, false);
    assert((coeff_doutu & 0x3fffffffULL) == (UINT64_C(0x40) >> 2));
    assert(((coeff_doutu >> 30) & 1ULL) == 0ULL); /* mode=false */
-   assert(((coeff_doutu >> 33) & 0x7fULL) == 0ULL); /* temps=0 */
+   assert(((coeff_doutu >> 33) & 0x7fULL) == 1ULL); /* temps=2 -> temps_2reg=1 */
 
    const struct pvr_volcanic_compute_pds_info cpds_info = {
       .doutu_src0 = doutu,
@@ -777,6 +777,31 @@ int main(void)
       pvr_csb_unpack((uint64_t *)&kmd_buf[16], CR_CDM_CTRL_STREAM_BASE);
    struct VOLCANIC_CR_CDM_CONTEXT_STATE_BASE ctx_base =
       pvr_csb_unpack((uint64_t *)&kmd_buf[24], CR_CDM_CONTEXT_STATE_BASE);
+
+   /* Verify force_linear_morton=false (PVR_VOLCANIC_CDM_ITEM=0 -> 2D_MORTON)
+    * encodes VOLCANIC_CR_CDM_ITEM_MODE_2D_MORTON when compute_morton_capable.
+    */
+   struct pvr_device_info dev_morton = dev_info;
+   dev_morton.features.has_compute_morton_capable = true;
+   struct pvr_volcanic_kmd_compute_stream_info kmd_morton0 = kmd_info;
+   kmd_morton0.force_linear_morton = false;
+   uint8_t kmd_buf_lin[128] = { 0 };
+   uint8_t kmd_buf0[128] = { 0 };
+   uint32_t kmd_len_lin = pvr_volcanic_pack_kmd_compute_stream(&dev_morton,
+                                                               &kmd_info,
+                                                               kmd_buf_lin,
+                                                               sizeof(kmd_buf_lin));
+   uint32_t kmd_len0 = pvr_volcanic_pack_kmd_compute_stream(&dev_morton,
+                                                            &kmd_morton0,
+                                                            kmd_buf0,
+                                                            sizeof(kmd_buf0));
+   assert(kmd_len_lin == kmd_len0 && kmd_len0 >= 40U);
+   struct VOLCANIC_CR_CDM_ITEM item_lin =
+      pvr_csb_unpack((uint32_t *)&kmd_buf_lin[36], CR_CDM_ITEM);
+   struct VOLCANIC_CR_CDM_ITEM item_2d =
+      pvr_csb_unpack((uint32_t *)&kmd_buf0[36], CR_CDM_ITEM);
+   assert(item_lin.mode == VOLCANIC_CR_CDM_ITEM_MODE_FORCE_LINEAR);
+   assert(item_2d.mode == VOLCANIC_CR_CDM_ITEM_MODE_2D_MORTON);
 
    assert(hdr.length == kmd_len);
    assert(bct.border_colour_table_address.addr == UINT64_C(0x8000001000));
