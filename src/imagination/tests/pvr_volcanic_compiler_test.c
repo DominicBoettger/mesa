@@ -1385,6 +1385,50 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       };
       assert(pco_volcanic_encode_ctrl(&end_d0, re) == 1U && re[0] == 0x8000031cU);
 
+      /* Opt-in 7-dw stmov_const1 canary (Two-Fence ping-pong fenced:
+       * LIMM sl0,#1 -> IADD r0,sl0,sc0 sf=W0 -> STMOV [cs+0]<-r0 fw=1,sf=W1 -> END fw=2).
+       */
+      struct pco_volcanic_ctrl limm_1 = {
+         .op = PCO_VOLCANIC_CTRL_LIMM,
+         .bcc = 0U,
+         .dst = 0U,
+         .imm = 1U,
+      };
+      assert(pco_volcanic_encode_ctrl(&limm_1, re) == 1U && re[0] == 0x8001019cU);
+      struct pco_volcanic_int iadd_c1 = {
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_0,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      };
+      assert(pco_volcanic_encode_int(&iadd_c1, re) == 2U &&
+             re[0] == 0x11104020U && re[1] == 0x81902000U);
+      struct pco_volcanic_mov m_stmov_c1 = m_stmov;
+      m_stmov_c1.sf = 5U;
+      m_stmov_c1.fence_wait = 1U;
+      m_stmov_c1.src = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0);
+      m_stmov_c1.idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1);
+      assert(pco_volcanic_encode_mov(&m_stmov_c1, re) == 3U &&
+             re[0] == 0x4018088aU && re[1] == 0x00000c00U && re[2] == 0x804000b0U);
+      struct pco_volcanic_ctrl end_w1 = {
+         .op = PCO_VOLCANIC_CTRL_END,
+         .fence_wait = 2U,
+      };
+      assert(pco_volcanic_encode_ctrl(&end_w1, re) == 1U && re[0] == 0x80000b1cU);
+
       /* Default Indexed Common Store LDMOV D0 rN <- [cs+4*c] (.x/.y/.z, sf=1, fs=1, W2[7]=1). */
       const struct {
          uint16_t dst_r;

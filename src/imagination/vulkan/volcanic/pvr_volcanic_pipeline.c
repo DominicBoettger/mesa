@@ -246,18 +246,20 @@ static VkResult pvr_volcanic_upload_compute_pds(
 
    if (!strip_doutw &&
        cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U) {
-      assert(device->usc_compute_wgid_coeff_bo != NULL);
       pds_info.has_workgroup_id = true;
       pds_info.workgroup_id_reg =
          cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start;
-      coeff_usc_va = device->usc_compute_wgid_coeff_bo->dev_addr.addr;
-      coeff_usc_exec_offset = PVR_DEV_ADDR(
-         coeff_usc_va - device->heaps.usc_heap->base_addr.addr);
-      /* Allocate 2 temp regs (temps_2reg=1) so r0 is legally allocated for
-       * STMOV's DST_REG = TEMP[0].
-       */
-      pds_info.coeff_doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
-         coeff_usc_exec_offset, 2U, false, false, false);
+      if (device->usc_compute_wgid_coeff_bo != NULL) {
+         pds_info.has_coeff_update = true;
+         coeff_usc_va = device->usc_compute_wgid_coeff_bo->dev_addr.addr;
+         coeff_usc_exec_offset = PVR_DEV_ADDR(
+            coeff_usc_va - device->heaps.usc_heap->base_addr.addr);
+         /* Allocate 2 temp regs (temps_2reg=1) so r0 is legally allocated for
+          * STMOV's DST_REG = TEMP[0].
+          */
+         pds_info.coeff_doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
+            coeff_usc_exec_offset, 2U, false, false, false);
+      }
    }
 
    const pvr_dev_addr_t usc_exec_offset = PVR_DEV_ADDR(
