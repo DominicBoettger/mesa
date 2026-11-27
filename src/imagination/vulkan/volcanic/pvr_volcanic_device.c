@@ -33,6 +33,34 @@
 #define PVR_VOLCANIC_GLOBAL_FREE_LIST_GROW_THRESHOLD 13U
 
 #define PVR_VOLCANIC_SUBALLOCATOR_SIZE (128U * 1024U)
+#define PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE (4U * 1024U * 1024U)
+
+static VkResult
+pvr_volcanic_init_compute_local_mem_spill_bo(struct pvr_device *device)
+{
+   VkResult result = pvr_bo_alloc(device,
+                                  device->heaps.general_heap,
+                                  PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE,
+                                  128U,
+                                  PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                                  &device->compute_local_mem_spill_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   memset(device->compute_local_mem_spill_bo->bo->map,
+          0,
+          PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE);
+
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+      fprintf(stderr,
+              "[pvr-volcanic] compute local-mem spill BO: spill_bo_va=0x%" PRIx64
+              " size=%u bytes\n",
+              device->compute_local_mem_spill_bo->vma->dev_addr.addr,
+              PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE);
+   }
+
+   return VK_SUCCESS;
+}
 
 static VkResult pvr_volcanic_init_null_pages(struct pvr_device *device)
 {
@@ -111,18 +139,28 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
    /* Volcanic compute Coeff-Update USC stubs launched by the IF1 == 1 pass.
     *
     * PVR_VOLCANIC_COEFF_USC_MODE env selector:
-    *   - unset / "stmov_flat_vi" (default): 8-dw W2[7]=1 STMOV [r1=0x00010000] <- vi0..vi2
-    *                                        (FLAT_ADDR_SPACE_LOCAL tag + NOP fw=1 drain:
-    *                                        LIMM sl0,#0x10000; IADD r1,sl0,sc0 sf=W0;
-    *                                        NOP fw=1; STMOV fw=0,sf=W0,fset=1; END fw=1)
-    *   - "stmov_flat_const1":               12-dw flat-local canary writing literal 1 -> [r1=0x00010000]
-    *                                        (r0=1 sf=W0 -> NOP fw=1 -> r1=0x10000 sf=W0 ->
-    *                                        NOP fw=1 -> STMOV fw=0,sf=W0,fset=1 -> END fw=1)
-    *   - "none":                            Shipping 5-dw IF1 PDS (no coeff_usc; DOUTW end=1)
+    *   - unset / "dma_spill" (default): 12-dw verbatim shipping sr9/sr56 DMA.ST into
+    *                                    4 MiB ComputeLocalMemorySpillBuffer at sh4:sh5
+    *                                    (stride sh6=0x800, stores vi0..vi2 12B, ZERO ISA_MOV)
+    *   - "none":                        Shipping 5-dw IF1 PDS (no coeff_usc; DOUTW end=1)
+    *   - "stmov_flat_vi" / "stmov_flat_const1": Legacy W2[7]=1 flat-local diagnostic stubs
     *   - "iidxwrite_vi" / "iidxwrite_const1": Legacy W2[7]=0 Bank 9 CS diagnostic stubs
     *   - "stmov" / "stmov_const1" / "stmov_always" / "stmov_d0": Legacy untagged W2[7]=1 stubs
     *   - "cs_bst3" / "cs_3x1" / "cf_bst3":  Legacy direct Bank 9 CS / Bank 6 CF stubs
+    *
+    * Optional env: PVR_VOLCANIC_SPILL_UNCACHED=1 switches DMA.ST W3 from
+    * 0x83000004 (default cached) to 0x8f000004 (cache_bypass + cache_coherent).
     */
+   const char *uncached_env = getenv("PVR_VOLCANIC_SPILL_UNCACHED");
+   const bool spill_uncached =
+      (uncached_env && uncached_env[0] == '1' && uncached_env[1] == '\0');
+   const uint32_t volcanic_wgid_coeff_dma_spill[12] = {
+      0x500042f0U, 0x01d0a50dU, 0x040c0c98U, 0x80000080U, /* sl0 = 128*sr9 + sr56 (sf=W0) */
+      0x201f2c20U, 0x01982005U, 0x840c0a99U,              /* r1  = sh6 * sl0      (fw=1 W0, sf=W1) */
+      0x0004844eU, 0x0010121cU, 0x018003f0U,              /* DMA.ST [sh4:sh5 + r1] <- vi0..vi2 (12B, sf=W0, fw=2 W1) */
+      spill_uncached ? 0x8f000004U : 0x83000004U,
+      0x8000071cU,                                        /* CTRL.END fw=1 (wait W0) */
+   };
    static const uint32_t volcanic_wgid_coeff_stmov_flat_vi[8] = {
       0xc000019cU, /* CTRL.LIMM sl0, #0x00010000 (FLAT_ADDR_SPACE_LOCAL, bcc=0 ALWAYS) */
       0x11184020U, /* ISA_INT IADD r1, sl0, sc0 (u32, sf=W0, cc=EXEC_MASK) */
@@ -215,12 +253,16 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
       return VK_SUCCESS;
    }
 
-   const char *mode_name = "stmov_flat_vi";
-   const uint32_t *words = volcanic_wgid_coeff_stmov_flat_vi;
-   uint32_t num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_flat_vi);
+   const char *mode_name = "dma_spill";
+   const uint32_t *words = volcanic_wgid_coeff_dma_spill;
+   uint32_t num_words = ARRAY_SIZE(volcanic_wgid_coeff_dma_spill);
 
    if (mode_env && mode_env[0]) {
-      if (strcmp(mode_env, "stmov_flat_vi") == 0) {
+      if (strcmp(mode_env, "dma_spill") == 0) {
+         mode_name = "dma_spill";
+         words = volcanic_wgid_coeff_dma_spill;
+         num_words = ARRAY_SIZE(volcanic_wgid_coeff_dma_spill);
+      } else if (strcmp(mode_env, "stmov_flat_vi") == 0) {
          mode_name = "stmov_flat_vi";
          words = volcanic_wgid_coeff_stmov_flat_vi;
          num_words = ARRAY_SIZE(volcanic_wgid_coeff_stmov_flat_vi);
@@ -301,6 +343,10 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
 
 static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
 {
+   if (device->compute_local_mem_spill_bo) {
+      pvr_bo_free(device, device->compute_local_mem_spill_bo);
+      device->compute_local_mem_spill_bo = NULL;
+   }
    if (device->usc_compute_wgid_coeff_bo) {
       pvr_bo_suballoc_free(device->usc_compute_wgid_coeff_bo);
       device->usc_compute_wgid_coeff_bo = NULL;
@@ -413,6 +459,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
       goto err_dec_device_count;
 
    result = pvr_volcanic_init_compute_fence_pds(device);
+   if (result != VK_SUCCESS)
+      goto err_finish_null_pages;
+
+   result = pvr_volcanic_init_compute_local_mem_spill_bo(device);
    if (result != VK_SUCCESS)
       goto err_finish_null_pages;
 

@@ -584,9 +584,11 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
             (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
                ? 0U
                : cs_data->common.coeffs;
-         pipeline->compute.usc_shareds = cs_data->common.shareds;
          pipeline->compute.has_workgroup_id =
             (bisect != PVR_VOLCANIC_CDM_BISECT_NOP_PDS) && has_wgid;
+         pipeline->compute.usc_shareds =
+            MAX2(cs_data->common.shareds,
+                 pipeline->compute.has_workgroup_id ? 8U : 0U);
          pipeline->compute.entry_offset =
             (use_nop_usc || use_min_dma_st || use_dump_probe)
                ? 0U

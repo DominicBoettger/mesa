@@ -220,6 +220,16 @@ int main(void)
    assert(doutd_src0 == UINT64_C(0x8000123456));
    /* SRC1: last[31]=1, dest[30:28]=1 (COMMON_STORE), doffset[25:13]=12, bsize[11:0]=4. */
    assert(doutd_src1 == (0x80000000U | (1U << 28) | (12U << 13) | 4U));
+   /* Compact 8-SH compute shared-load DOUTD (sh0..sh3 SSBO + sh4..sh7 spill BO): 0x90000008. */
+   pvr_volcanic_pack_pds_doutd_dma(
+      0U,
+      8U,
+      PVR_DEV_ADDR(UINT64_C(0x8000048000)),
+      VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+      true,
+      &doutd_src0,
+      &doutd_src1);
+   assert(doutd_src0 == UINT64_C(0x8000048000) && doutd_src1 == 0x90000008U);
    /* Volcanic DOUT: src1 (9b 32-bit idx) at [19:11], src0 (8b 64-bit idx) at [10:3]. */
    uint32_t doutd_inst = pvr_volcanic_pack_pds_inst_doutd(false, true, 0U, 2U);
    assert(doutd_inst == (0xf0000000U | (1U << 26) | (2U << 11) | (0U << 3)));

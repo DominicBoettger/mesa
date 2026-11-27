@@ -648,66 +648,136 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    const struct pvr_volcanic_pipeline *pipeline)
 {
    struct pvr_device *device = cmd_buffer->device;
-   uint32_t code_buf[PVR_MAX_DESCRIPTOR_SETS + 1U] = { 0 };
-   uint32_t data_buf[PVR_MAX_DESCRIPTOR_SETS * 3U] = { 0 };
+   uint32_t code_buf[PVR_MAX_DESCRIPTOR_SETS + 2U] = { 0 };
+   uint32_t data_buf[(PVR_MAX_DESCRIPTOR_SETS + 1U) * 3U + 4U] = { 0 };
    struct pvr_pds_upload pds_upload = { 0 };
    VkResult result;
 
-   if (pipeline->compute.desc_set_used_mask == 0U)
+   const bool need_spill_sh =
+      pipeline->compute.has_workgroup_id &&
+      device->compute_local_mem_spill_bo != NULL;
+
+   if (pipeline->compute.desc_set_used_mask == 0U && !need_spill_sh)
       return VK_SUCCESS;
 
    /* Count active bound descriptor sets first to lay out 64b SRC0s + 32b SRC1s. */
    uint32_t total_sets = 0U;
+   uint32_t single_set_idx = 0U;
    for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       if (!(pipeline->compute.desc_set_used_mask & BITFIELD_BIT(s)))
          continue;
-      if (cmd_buffer->compute_desc_sets[s])
+      if (cmd_buffer->compute_desc_sets[s]) {
+         single_set_idx = s;
          total_sets++;
+      }
    }
 
-   if (total_sets == 0U)
+   if (total_sets == 0U && !need_spill_sh)
       return VK_SUCCESS;
 
-   /* Emit pure Volcanic PDS DOUTD data & code segments (volcanic/pds.xml):
-    *   data[0 .. 2*N-1]: 64-bit DOUTD SRC0 (raw 48-bit sbase)
-    *   data[2*N .. 3*N-1]: 32-bit DOUTD SRC1 (last[31] | dest=COMMON[30:28] |
-    *                                          doffset[25:13] | bsize[11:0])
-    *   code[0 .. N-1]: Volcanic DOUTD instructions (0xf0000000, src1[19:11],
-    *                   src0[10:3], end=1 on last)
+   /* Compact 8-SH layout (sh0..sh3 = descriptor set 0, sh4:sh5 = 4 MiB spill BO VA,
+    * sh6 = 0x800 stride, sh7 = 0): pack into a single contiguous 8-dw transient BO
+    * so shared-load PDS emits a single DOUTD (0x90000008) when possible; otherwise
+    * append a dedicated DOUTD kick for sh4..sh7.
     */
-   uint32_t kick = 0U;
-   for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
-      if (!(pipeline->compute.desc_set_used_mask & BITFIELD_BIT(s)))
-         continue;
-      const struct pvr_descriptor_set *set = cmd_buffer->compute_desc_sets[s];
-      if (!set)
-         continue;
+   const uint64_t spill_va =
+      need_spill_sh ? device->compute_local_mem_spill_bo->vma->dev_addr.addr : 0ULL;
+   const uint32_t spill_sh[4] = {
+      (uint32_t)(spill_va & 0xffffffffULL),
+      (uint32_t)(spill_va >> 32),
+      0x00000800U, /* 2048 bytes per-WG spill stride */
+      0x00000000U,
+   };
 
-      const pco_range range = pipeline->compute.desc_set_ranges[s];
-      const bool is_last = (kick + 1U == total_sets);
+   uint32_t total_kicks = 0U;
+   if (need_spill_sh && total_sets == 1U &&
+       pipeline->compute.desc_set_ranges[single_set_idx].start == 0U &&
+       pipeline->compute.desc_set_ranges[single_set_idx].count == 4U &&
+       cmd_buffer->compute_desc_sets[single_set_idx]->mapping != NULL) {
+      uint32_t sh_img[8] = { 0 };
+      memcpy(&sh_img[0],
+             cmd_buffer->compute_desc_sets[single_set_idx]->mapping,
+             16U);
+      memcpy(&sh_img[4], spill_sh, sizeof(spill_sh));
+
+      struct pvr_bo *sh_bo = pvr_volcanic_cmd_alloc_transient_bo(
+         cmd_buffer, sizeof(sh_img), 16U, sh_img);
+      if (!sh_bo)
+         return cmd_buffer->status;
+
       uint64_t doutd_src0 = 0U;
       uint32_t doutd_src1 = 0U;
-
-      pvr_volcanic_pack_pds_doutd_dma(range.start,
-                                      range.count,
-                                      set->dev_addr,
+      pvr_volcanic_pack_pds_doutd_dma(0U,
+                                      8U,
+                                      sh_bo->vma->dev_addr,
                                       VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
-                                      is_last,
+                                      true,
                                       &doutd_src0,
                                       &doutd_src1);
+      data_buf[0] = (uint32_t)(doutd_src0 & 0xffffffffU);
+      data_buf[1] = (uint32_t)(doutd_src0 >> 32);
+      data_buf[2] = doutd_src1;
+      code_buf[0] = pvr_volcanic_pack_pds_inst_doutd(false, true, 0U, 2U);
+      total_kicks = 1U;
+   } else {
+      total_kicks = total_sets + (need_spill_sh ? 1U : 0U);
+      uint32_t kick = 0U;
+      for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+         if (!(pipeline->compute.desc_set_used_mask & BITFIELD_BIT(s)))
+            continue;
+         const struct pvr_descriptor_set *set = cmd_buffer->compute_desc_sets[s];
+         if (!set)
+            continue;
 
-      data_buf[kick * 2U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffU);
-      data_buf[kick * 2U + 1U] = (uint32_t)(doutd_src0 >> 32);
-      data_buf[total_sets * 2U + kick] = doutd_src1;
-      code_buf[kick] = pvr_volcanic_pack_pds_inst_doutd(
-         false, is_last, kick, total_sets * 2U + kick);
-      kick++;
+         const pco_range range = pipeline->compute.desc_set_ranges[s];
+         const bool is_last = (kick + 1U == total_kicks);
+         uint64_t doutd_src0 = 0U;
+         uint32_t doutd_src1 = 0U;
+
+         pvr_volcanic_pack_pds_doutd_dma(range.start,
+                                         range.count,
+                                         set->dev_addr,
+                                         VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+                                         is_last,
+                                         &doutd_src0,
+                                         &doutd_src1);
+
+         data_buf[kick * 2U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffU);
+         data_buf[kick * 2U + 1U] = (uint32_t)(doutd_src0 >> 32);
+         data_buf[total_kicks * 2U + kick] = doutd_src1;
+         code_buf[kick] = pvr_volcanic_pack_pds_inst_doutd(
+            false, is_last, kick, total_kicks * 2U + kick);
+         kick++;
+      }
+
+      if (need_spill_sh) {
+         struct pvr_bo *spill_sh_bo = pvr_volcanic_cmd_alloc_transient_bo(
+            cmd_buffer, sizeof(spill_sh), 16U, spill_sh);
+         if (!spill_sh_bo)
+            return cmd_buffer->status;
+
+         uint64_t doutd_src0 = 0U;
+         uint32_t doutd_src1 = 0U;
+         pvr_volcanic_pack_pds_doutd_dma(4U,
+                                         4U,
+                                         spill_sh_bo->vma->dev_addr,
+                                         VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+                                         true,
+                                         &doutd_src0,
+                                         &doutd_src1);
+         data_buf[kick * 2U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffU);
+         data_buf[kick * 2U + 1U] = (uint32_t)(doutd_src0 >> 32);
+         data_buf[total_kicks * 2U + kick] = doutd_src1;
+         code_buf[kick] = pvr_volcanic_pack_pds_inst_doutd(
+            false, true, kick, total_kicks * 2U + kick);
+         kick++;
+      }
    }
 
-   code_buf[total_sets] = pvr_volcanic_pack_pds_inst_halt(false);
+   code_buf[total_kicks] = pvr_volcanic_pack_pds_inst_halt(false);
 
-   const uint32_t data_size_dw = ALIGN_POT(total_sets * 3U, 4U);
-   const uint32_t code_size_dw = total_sets + 1U;
+   const uint32_t data_size_dw = ALIGN_POT(total_kicks * 3U, 4U);
+   const uint32_t code_size_dw = total_kicks + 1U;
 
    result = pvr_gpu_upload_pds(device,
                                data_buf,

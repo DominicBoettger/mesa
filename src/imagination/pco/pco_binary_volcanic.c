@@ -2539,38 +2539,42 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
 }
 
 
-/* Compute workgroup-ID bank & fence mode (default: flat-local W2[7]=1 LDMOV D0
- * with TEMP IDX_ADDR = 0x00010000 | (comp * 4) [FLAT_ADDR_SPACE_LOCAL],
- * populated by the CDM IF1 == 1 stmov_flat_vi Coeff-Update USC):
- *  - unset / "ldmov_flat" (default): LIMM + IADD r_addr=0x00010000|4*c; LDMOV D0 rN <- [r_addr]
- *                                    (mov_mode=1, W2[7]=1, fw=1/2, sf=1 D0, fs=1, consumer fw=0)
- *  - "iidxread":                     Legacy W2[7]=0 IIDXREAD rN <- cs[c+#0] (D0 sf=1,fs=1)
- *  - "iidxread_w0":                  Legacy W2[7]=0 IIDXREAD rN <- cs[c+#0] (W0 sf=4,fs=0)
- *  - "ldmov":                        Legacy untagged flat-local LDMOV rN <- [r0+4*c] (W2[7]=1, D0)
- *  - "ldmov_w0":                     Legacy untagged flat-local LDMOV with Wait-Fence W0
- *  - "zero":                         Diagnostic isolation -> SC0 (FOP.FMOV sf=W0)
- *  - "vi":                           Bank 5 (VI) vi1..vi3 -> INT.IADD r0 = vi1 + sc0 (sf=W0)
- *  - "cf":                           Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
- *  - "cf_d0":                        Bank 6 (CF) + Desched-Fence D0 (sf=1, fs=1) -> 0x4003a8ca 0x80000808
- *  - "cs":                           Direct Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a
+/* Compute workgroup-ID bank & fence mode (default: verbatim shipping Volcanic
+ * sr9/sr56 + DMA.ST/DMA.LD 4 MiB spill buffer in sh4:sh5 with stride sh6=0x800,
+ * ZERO ISA_MOV instructions):
+ *  - unset / "dma_spill" (default): i0=128*sr9+sr56 (sf=W0); rN=sh6*i0[+4*c] (fw=1,sf=W1);
+ *                                   DMA.LD rN <- [sh4:sh5+rN] (4B, sf=1 D0, fset=1, fw=2)
+ *  - "ldmov_flat":                  Legacy W2[7]=1 LDMOV D0 with TEMP IDX_ADDR=0x00010000|4*c
+ *  - "iidxread":                    Legacy W2[7]=0 IIDXREAD rN <- cs[c+#0] (D0 sf=1,fs=1)
+ *  - "iidxread_w0":                 Legacy W2[7]=0 IIDXREAD rN <- cs[c+#0] (W0 sf=4,fs=0)
+ *  - "ldmov":                       Legacy untagged flat-local LDMOV rN <- [r0+4*c] (W2[7]=1, D0)
+ *  - "ldmov_w0":                    Legacy untagged flat-local LDMOV with Wait-Fence W0
+ *  - "zero":                        Diagnostic isolation -> SC0 (FOP.FMOV sf=W0)
+ *  - "vi":                          Bank 5 (VI) vi1..vi3 -> INT.IADD r0 = vi1 + sc0 (sf=W0)
+ *  - "cf":                          Bank 6 (CF) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00ba0ca
+ *  - "cf_d0":                       Bank 6 (CF) + Desched-Fence D0 (sf=1, fs=1) -> 0x4003a8ca 0x80000808
+ *  - "cs":                          Direct Bank 9 (CS) + Wait-Fence W0 (sf=4, fs=0) -> 0xc00b804a
  */
 enum pco_volcanic_wgid_mode {
-   PCO_VOLCANIC_WGID_LDMOV_FLAT = 0,
-   PCO_VOLCANIC_WGID_IIDXREAD = 1,
-   PCO_VOLCANIC_WGID_IIDXREAD_W0 = 2,
-   PCO_VOLCANIC_WGID_LDMOV = 3,
-   PCO_VOLCANIC_WGID_LDMOV_W0 = 4,
-   PCO_VOLCANIC_WGID_ZERO = 5,
-   PCO_VOLCANIC_WGID_VI = 6,
-   PCO_VOLCANIC_WGID_CF_W0 = 7,
-   PCO_VOLCANIC_WGID_CF_D0 = 8,
-   PCO_VOLCANIC_WGID_CS_W0 = 9,
+   PCO_VOLCANIC_WGID_DMA_SPILL = 0,
+   PCO_VOLCANIC_WGID_LDMOV_FLAT = 1,
+   PCO_VOLCANIC_WGID_IIDXREAD = 2,
+   PCO_VOLCANIC_WGID_IIDXREAD_W0 = 3,
+   PCO_VOLCANIC_WGID_LDMOV = 4,
+   PCO_VOLCANIC_WGID_LDMOV_W0 = 5,
+   PCO_VOLCANIC_WGID_ZERO = 6,
+   PCO_VOLCANIC_WGID_VI = 7,
+   PCO_VOLCANIC_WGID_CF_W0 = 8,
+   PCO_VOLCANIC_WGID_CF_D0 = 9,
+   PCO_VOLCANIC_WGID_CS_W0 = 10,
 };
 
 static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
 {
    const char *env = getenv("PVR_VOLCANIC_WGID_BANK");
-   if (!env || !env[0] || strcmp(env, "ldmov_flat") == 0)
+   if (!env || !env[0] || strcmp(env, "dma_spill") == 0)
+      return PCO_VOLCANIC_WGID_DMA_SPILL;
+   if (strcmp(env, "ldmov_flat") == 0)
       return PCO_VOLCANIC_WGID_LDMOV_FLAT;
    if (strcmp(env, "iidxread") == 0)
       return PCO_VOLCANIC_WGID_IIDXREAD;
@@ -2590,7 +2594,7 @@ static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
       return PCO_VOLCANIC_WGID_CF_D0;
    if (strcmp(env, "cs") == 0)
       return PCO_VOLCANIC_WGID_CS_W0;
-   return PCO_VOLCANIC_WGID_LDMOV_FLAT;
+   return PCO_VOLCANIC_WGID_DMA_SPILL;
 }
 
 static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg *out)
@@ -2650,7 +2654,8 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
             *out = pco_vreg(PCO_VOLCANIC_BANK_VI, (uint16_t)(ref.val + 1U));
             return true;
          }
-         if (wmode == PCO_VOLCANIC_WGID_LDMOV_FLAT ||
+         if (wmode == PCO_VOLCANIC_WGID_DMA_SPILL ||
+             wmode == PCO_VOLCANIC_WGID_LDMOV_FLAT ||
              wmode == PCO_VOLCANIC_WGID_IIDXREAD ||
              wmode == PCO_VOLCANIC_WGID_IIDXREAD_W0 ||
              wmode == PCO_VOLCANIC_WGID_LDMOV ||
@@ -2724,6 +2729,90 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
    if (src.bank == PCO_VOLCANIC_BANK_CS &&
        vc->shader->stage == MESA_SHADER_COMPUTE) {
       const enum pco_volcanic_wgid_mode wmode = vget_wgid_mode();
+      if (wmode == PCO_VOLCANIC_WGID_DMA_SPILL) {
+         /* Verbatim shipping Volcanic compute WorkGroupID spill load (Option B
+          * compact 8-SH layout: sh4:sh5 = 4 MiB spill BO VA, sh6 = 0x800 stride,
+          * ZERO ISA_MOV, ZERO extra TEMP registers):
+          *   1. i0  = 128*sr9 + sr56           (4 dw, sf=W0, fw=0)
+          *   2. dst = sh6 * i0 [+ comp*4]      (3 dw, fw=1 W0, sf=W1)
+          *   3. DMA.LD dst <- [sh4:sh5 + dst]  (4 dw, 4B, sf=1 D0, fset=1, fw=2 W1)
+          * Note: DMA.LD waits on W1 (fw=2) while setting D0 (sf_num=0):
+          * ((2 >> 0) & 1) == 0 -> ZERO Error 395; active_wf ends at 0 so the
+          * consumer INT.IMUL emits fw=0.
+          */
+         if (src.index > 2U || dst.bank != PCO_VOLCANIC_BANK_TEMP)
+            return false;
+         if (vc->active_wf != 0U) {
+            struct pco_volcanic_ctrl nop = {
+               .op = PCO_VOLCANIC_CTRL_NOP,
+               .fence_wait = vc->active_wf,
+            };
+            vc->active_wf = 0U;
+            if (!vemit_ctrl(vc, nop))
+               return false;
+         }
+         static const uint32_t wgid_slot_imad[4] = {
+            0x500042f0U, 0x01d0ad0dU, 0x040c0c98U, 0x80000080U,
+         };
+         if (!vemit_append_words(vc, wgid_slot_imad, 4U))
+            return false;
+
+         struct pco_volcanic_int mul = {
+            .op = PCO_VOLCANIC_INT_TEST_NONE,
+            .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+            .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+            .sf = PCO_VOLCANIC_SF_ALT, /* W1 */
+            .fence_wait = 1U, /* wait W0 (i0) */
+            .res_fmt = (src.index == 0U) ? PCO_VOLCANIC_INT_ALU_MUL
+                                         : PCO_VOLCANIC_INT_ALU_MAD,
+            .dst_fmt = PCO_VOLCANIC_INT_FMT_S32,
+            .dest_mask = true,
+            .pred_out_en = false,
+            .dst0 = dst,
+            .dst1 = pco_vreg_none(),
+            .src0 = pco_vreg(PCO_VOLCANIC_BANK_SH, 6), /* 0x800 stride */
+            .src1 = (src.index == 0U) ? pco_vreg(PCO_VOLCANIC_BANK_SC, 0) :
+                    (src.index == 1U) ? pco_vreg(PCO_VOLCANIC_BANK_SC, 61) : /* 4 */
+                                        pco_vreg(PCO_VOLCANIC_BANK_SC, 62),  /* 8 */
+            .src2 = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, 0),
+            .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+            .src0_fmt = PCO_VOLCANIC_INT_FMT_S32,
+            .src1_fmt = (src.index == 0U) ? PCO_VOLCANIC_INT_FMT_U8
+                                          : PCO_VOLCANIC_INT_FMT_S32,
+            .src2_fmt = PCO_VOLCANIC_INT_FMT_S32,
+            .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         };
+         uint32_t mul_w[4];
+         unsigned mul_len = pco_volcanic_encode_int(&mul, mul_w);
+         if (!vemit_append_words(vc, mul_w, mul_len))
+            return false;
+
+         const char *uncached_env = getenv("PVR_VOLCANIC_SPILL_UNCACHED");
+         const bool spill_uncached =
+            (uncached_env && uncached_env[0] == '1' && uncached_env[1] == '\0');
+         struct pco_volcanic_dma ld = {
+            .op = PCO_VOLCANIC_DMA_LD,
+            .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+            .sf = 1U, /* Desched-Fence D0 */
+            .fence_set = 1U,
+            .fence_wait = 2U, /* wait W1 (dst byte offset) */
+            .cache_bypass = spill_uncached,
+            .cache_coherent = spill_uncached,
+            .data = pco_vreg_none(),
+            .index = pco_vreg_none(),
+            .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 4), /* spill BO VA */
+            .addr_off = dst,
+            .dst = dst,
+            .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+            .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4),
+            .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+            .aux_state = pco_vreg_none(),
+         };
+         uint32_t ld_w[4];
+         unsigned ld_len = pco_volcanic_encode_dma(&ld, ld_w);
+         vc->active_wf = 0U;
+         return vemit_append_words(vc, ld_w, ld_len);
+      }
       if (wmode == PCO_VOLCANIC_WGID_LDMOV_FLAT) {
          /* Materialize flat-local address (0x00010000 | byte_off) into a
           * dedicated dead scratch TEMP via CTRL.LIMM + bitwise-exact ISA_INT
