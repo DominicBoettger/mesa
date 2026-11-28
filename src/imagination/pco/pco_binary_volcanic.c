@@ -2260,8 +2260,8 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
 static bool vemit_cond(struct vemit_ctx *vc, struct pco_volcanic_cond c)
 {
    /* CNDST/CNDSM/CNDLT/CNDLTB ping-pong sf (4=W0, 5=W1) against any incoming
-    * fw so wait != set (e.g. fw=1 -> sf=5 W1 -> 0x8001135e for P0_FALSE,
-    * 0x8001535e for P0_TRUE), and arm active_wf so the following CTRL.BR waits
+    * fw so wait != set (e.g. fw=1 -> sf=5 W1 -> 0x8001535e for P0_FALSE,
+    * 0x8001135e for P0_TRUE), and arm active_wf so the following CTRL.BR waits
     * on CNDST's fence (e.g. fw=2).
     * CNDEND/CNDEF sit at block joins (active_wf already drained) and keep
     * hardware default sf=4, fw=0 without arming active_wf.
@@ -5198,7 +5198,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       if (emc_adj > 6U)
          return false;
       /* Volcanic ISA_COND cc2 ({W0[14], W0[6]}) encodes both predicate select
-       * and polarity: 0=ALWAYS, 1=P0_FALSE (!p0), 2=NEVER, 3=P0_TRUE (p0).
+       * and polarity: 0=ALWAYS, 1=P0_TRUE (p0), 2=NEVER, 3=P0_FALSE (!p0).
        * W0[16] (neg0) is a separate CNDST flag (1 on CNDST, 0 on CNDEND).
        */
       bool neg0 = (cop == PCO_VOLCANIC_COND_CNDST);
@@ -5206,9 +5206,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       if (pco_instr_has_cnd(instr)) {
          switch (pco_instr_get_cnd(instr)) {
          case PCO_CND_ALWAYS:   cc2 = 0; break;
-         case PCO_CND_P0_FALSE: cc2 = 1; break;
+         case PCO_CND_P0_TRUE:  cc2 = 1; break;
          case PCO_CND_NEVER:    cc2 = 2; break;
-         case PCO_CND_P0_TRUE:  cc2 = 3; break;
+         case PCO_CND_P0_FALSE: cc2 = 3; break;
          default:               return false;
          }
       }

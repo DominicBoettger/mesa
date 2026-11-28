@@ -2286,7 +2286,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                                       NULL, NULL, &saw_st, &saw_atom, NULL);
       assert(saw_atom && saw_st);
 
-      /* Regression: verify CNDST (p0=1, adj=0, cc2=1 P0_FALSE + W0[16]=1 — zero
+      /* Regression: verify CNDST (p0=1, adj=0, cc2=3 P0_FALSE + W0[16]=1 — zero
        * spurious 0x8000101e cc2=0 CNDST), CNDEND (0x8000109e, fw=0), balanced
        * CNDST/CNDEND counts, CTRL.BR ALLINST (bcc=2), and CTRL.END fw=1
        * (0x8000071c) after DMA.ST.
@@ -2301,7 +2301,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             assert(pco_volcanic_decode_cond(cf_words + off, cf_dw - off, &cd, NULL));
             assert(cd.adj == 0U && cd.p0 == 1U);
             if (cd.op == PCO_VOLCANIC_COND_CNDST) {
-               assert(cd.cc2 == 1U && cd.neg0 && cf_words[off] != 0x8000101eU);
+               assert(cd.cc2 == 3U && cd.neg0 && cf_words[off] != 0x8000101eU);
                assert(cd.sf == 4U || cd.sf == 5U);
                assert(!((cd.fence_wait == 1U && cd.sf == 4U) ||
                         (cd.fence_wait == 2U && cd.sf == 5U)));
@@ -2963,25 +2963,25 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                 u64_dec.dst1.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST);
       }
 
-      /* Exact hardware CNDST (P0_FALSE: cc2=1, W0[16]=1, fw=1, sf=5 W1 -> 0x8001135e;
-       * P0_TRUE: cc2=3, W0[16]=1, fw=1, sf=5 W1 -> 0x8001535e) & CTRL.BR (fw=2 ->
+      /* Exact hardware CNDST (P0_FALSE: cc2=3, W0[16]=1, fw=1, sf=5 W1 -> 0x8001535e;
+       * P0_TRUE: cc2=1, W0[16]=1, fw=1, sf=5 W1 -> 0x8001135e) & CTRL.BR (fw=2 ->
        * 0003b81c / 0003f81c 80000000) ping-pong vectors (zero wait==set).
        */
       {
          struct pco_volcanic_cond cnd_f = {
             .op = PCO_VOLCANIC_COND_CNDST,
             .cc = PCO_VOLCANIC_CC_ALWAYS,
-            .cc2 = 1U,
+            .cc2 = 3U,
             .sf = 5U,
             .fence_wait = 1U,
             .p0 = 1U,
             .neg0 = true,
          };
          struct pco_volcanic_cond cnd_t = cnd_f;
-         cnd_t.cc2 = 3U;
+         cnd_t.cc2 = 1U;
          uint32_t cw[4] = { 0 };
-         assert(pco_volcanic_encode_cond(&cnd_f, cw) == 1U && cw[0] == 0x8001135eU);
-         assert(pco_volcanic_encode_cond(&cnd_t, cw) == 1U && cw[0] == 0x8001535eU);
+         assert(pco_volcanic_encode_cond(&cnd_f, cw) == 1U && cw[0] == 0x8001535eU);
+         assert(pco_volcanic_encode_cond(&cnd_t, cw) == 1U && cw[0] == 0x8001135eU);
          struct pco_volcanic_ctrl br_iadd = {
             .op = PCO_VOLCANIC_CTRL_BR,
             .bcc = 2U,
