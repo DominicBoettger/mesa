@@ -856,9 +856,14 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
          unsigned dlen = 0;
          assert(pco_volcanic_decode_ctrl(words + off, num_dwords - off, &c, &dlen));
          assert(dlen == len);
-         /* DXT-48-1536 physically implements only 4 SLOT registers (sl0..sl3). */
-         if (c.op == PCO_VOLCANIC_CTRL_LIMM)
+         /* DXT-48-1536 physically implements only 4 SLOT registers (sl0..sl3),
+          * and multi-word CTRL.LIMM must set bcc=1 (W1[10]=1; bcc=0 is a no-op).
+          */
+         if (c.op == PCO_VOLCANIC_CTRL_LIMM) {
             assert(c.dst < 4U);
+            if (len >= 2U)
+               assert(c.bcc != 0U);
+         }
          if (c.op == PCO_VOLCANIC_CTRL_END)
             last_is_end = true;
       } else if (fam == PCO_VOLCANIC_FAM_DMA) {
@@ -2026,28 +2031,30 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       /* Verify bit06_tst0_bits = {{2,20},{0,26},{0,27}}: tst_op0=2 sets W0[26]=1, W2[20]=0. */
       assert((re[0] & (1U << 26)) != 0U && (re[0] & (1U << 27)) == 0U);
 
-      /* Unconditional CTRL.LIMM (bcc=0, sl0=128 -> compact 2-dw 0000019c 80000080;
-       * ISA also encodes sl12=128 in 3-dw 0000019c 00000080 80000003, though
-       * DXT-48-1536 hardware implements only sl0..sl3).
+      /* Shipping unconditional CTRL.LIMM (bcc=1, W1[10]=1, sl0=128 -> 2-dw
+       * 0000019c 80000480; min_words=3 -> 0000019c 00000480 80000000).
        */
       struct pco_volcanic_ctrl limm_sl0 = {
          .op = PCO_VOLCANIC_CTRL_LIMM,
-         .bcc = 0,
+         .bcc = 1,
          .dst = 0,
          .imm = 128U,
       };
       assert(pco_volcanic_encode_ctrl(&limm_sl0, re) == 2U);
-      assert(re[0] == 0x0000019cU && re[1] == 0x80000080U);
+      assert(re[0] == 0x0000019cU && re[1] == 0x80000480U);
+      limm_sl0.min_words = 3U;
+      assert(pco_volcanic_encode_ctrl(&limm_sl0, re) == 3U);
+      assert(re[0] == 0x0000019cU && re[1] == 0x00000480U && re[2] == 0x80000000U);
       assert(pco_volcanic_sc_table[46] == 0x00000008U);
 
       struct pco_volcanic_ctrl limm_in = {
          .op = PCO_VOLCANIC_CTRL_LIMM,
-         .bcc = 0,
+         .bcc = 1,
          .dst = 12,
          .imm = 128U,
       };
       assert(pco_volcanic_encode_ctrl(&limm_in, re) == 3U);
-      assert(re[0] == 0x0000019cU && re[1] == 0x00000080U && re[2] == 0x80000003U);
+      assert(re[0] == 0x0000019cU && re[1] == 0x00000480U && re[2] == 0x80000003U);
 
       /* Compact 2-dw INT.IMUL r0 = r0 * sl0 (fw=0, sf=W0): 10102020 81982005. */
       struct pco_volcanic_int imul_sl0 = {
@@ -2665,7 +2672,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
              struct pco_volcanic_ctrl ctrl_dec;
              assert(pco_volcanic_decode_ctrl(words + off, num_dw - off, &ctrl_dec, NULL));
              if (ctrl_dec.op == PCO_VOLCANIC_CTRL_LIMM)
-                assert(ctrl_dec.bcc == 0U);
+                assert(ctrl_dec.bcc == 1U);
           } else if (fam == PCO_VOLCANIC_FAM_DMA) {
              struct pco_volcanic_dma dma_dec;
              assert(pco_volcanic_decode_dma(words + off, num_dw - off, &dma_dec, NULL));

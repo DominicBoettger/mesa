@@ -2214,6 +2214,13 @@ static inline void vemit_wf_step(struct vemit_ctx *vc,
 
 static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
 {
+   if (c.op == PCO_VOLCANIC_CTRL_LIMM && c.min_words == 0U) {
+      const char *limm_mw = getenv("PVR_VOLCANIC_LIMM_MIN_WORDS");
+      if (limm_mw && limm_mw[0] >= '1' && limm_mw[0] <= '3' &&
+          limm_mw[1] == '\0') {
+         c.min_words = (unsigned)(limm_mw[0] - '0');
+      }
+   }
    if (c.op != PCO_VOLCANIC_CTRL_LIMM && c.fence_wait == 0)
       c.fence_wait = vemit_consume_wait(vc);
    uint32_t w[4];
@@ -2531,7 +2538,7 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
    struct pco_volcanic_reg sl = vemit_alloc_slot(vc);
    struct pco_volcanic_ctrl limm = {
       .op = PCO_VOLCANIC_CTRL_LIMM,
-      .bcc = 0, /* ALWAYS (unconditional; bcc=4 is predicated) */
+      .bcc = 1, /* shipping unconditional CTRL.LIMM (W1[10]=1 -> 0000019c 80000480) */
       .dst = (uint8_t)sl.index,
       .imm = val,
    };
@@ -2828,7 +2835,7 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
          struct pco_volcanic_reg sl = vemit_alloc_slot(vc);
          struct pco_volcanic_ctrl limm = {
             .op = PCO_VOLCANIC_CTRL_LIMM,
-            .bcc = 0, /* ALWAYS */
+            .bcc = 1, /* shipping unconditional CTRL.LIMM (W1[10]=1) */
             .dst = (uint8_t)sl.index,
             .imm = flat_addr,
          };
@@ -2971,7 +2978,7 @@ static bool vemit_stage_src(struct vemit_ctx *vc,
       if (vslot_encode(ranges, num_ranges, sl, &dummy)) {
          struct pco_volcanic_ctrl limm = {
             .op = PCO_VOLCANIC_CTRL_LIMM,
-            .bcc = 0, /* ALWAYS (unconditional; bcc=4 is predicated) */
+            .bcc = 1, /* shipping unconditional CTRL.LIMM (W1[10]=1) */
             .dst = (uint8_t)sl.index,
             .imm = pco_volcanic_sc_table[reg->index],
          };
@@ -4076,7 +4083,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
             val_reg = vemit_alloc_slot(vc);
             struct pco_volcanic_ctrl limm = {
                .op = PCO_VOLCANIC_CTRL_LIMM,
-               .bcc = 0,
+               .bcc = 1, /* shipping unconditional CTRL.LIMM (W1[10]=1) */
                .dst = (uint8_t)val_reg.index,
                .imm = imm,
             };
