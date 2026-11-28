@@ -273,7 +273,7 @@ static VkResult pvr_volcanic_upload_compute_pds(
     */
    bool main_doutu_mode = cs_data->common.uses.barriers;
    const char *doutu_mode_env = getenv("PVR_VOLCANIC_MAIN_DOUTU_MODE");
-   if (doutu_mode_env && doutu_mode_env[1] == '\0') {
+   if (doutu_mode_env && doutu_mode_env[0] != '\0' && doutu_mode_env[1] == '\0') {
       if (doutu_mode_env[0] == '0')
          main_doutu_mode = false;
       else if (doutu_mode_env[0] == '1')

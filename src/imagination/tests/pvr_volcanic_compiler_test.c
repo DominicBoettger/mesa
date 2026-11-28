@@ -856,6 +856,9 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
          unsigned dlen = 0;
          assert(pco_volcanic_decode_ctrl(words + off, num_dwords - off, &c, &dlen));
          assert(dlen == len);
+         /* DXT-48-1536 physically implements only 4 SLOT registers (sl0..sl3). */
+         if (c.op == PCO_VOLCANIC_CTRL_LIMM)
+            assert(c.dst < 4U);
          if (c.op == PCO_VOLCANIC_CTRL_END)
             last_is_end = true;
       } else if (fam == PCO_VOLCANIC_FAM_DMA) {
@@ -863,6 +866,11 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
          unsigned dlen = 0;
          assert(pco_volcanic_decode_dma(words + off, num_dwords - off, &d, &dlen));
          assert(dlen == len);
+         if (d.data.bank == PCO_VOLCANIC_BANK_SLOT) assert(d.data.index < 4U);
+         if (d.index.bank == PCO_VOLCANIC_BANK_SLOT) assert(d.index.index < 4U);
+         if (d.addr_base.bank == PCO_VOLCANIC_BANK_SLOT) assert(d.addr_base.index < 4U);
+         if (d.addr_off.bank == PCO_VOLCANIC_BANK_SLOT) assert(d.addr_off.index < 4U);
+         if (d.dst.bank == PCO_VOLCANIC_BANK_SLOT) assert(d.dst.index < 4U);
          if (saw_dma_ld_out && d.op == PCO_VOLCANIC_DMA_LD)
             *saw_dma_ld_out = true;
          if (saw_dma_st_out && d.op == PCO_VOLCANIC_DMA_ST)
@@ -875,6 +883,12 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
          unsigned dlen = 0;
          assert(pco_volcanic_decode_int(words + off, num_dwords - off, &i, &dlen));
          assert(dlen == len);
+         if (i.dst0.bank == PCO_VOLCANIC_BANK_SLOT) assert(i.dst0.index < 4U);
+         if (i.dst1.bank == PCO_VOLCANIC_BANK_SLOT) assert(i.dst1.index < 4U);
+         if (i.src0.bank == PCO_VOLCANIC_BANK_SLOT) assert(i.src0.index < 4U);
+         if (i.src1.bank == PCO_VOLCANIC_BANK_SLOT) assert(i.src1.index < 4U);
+         if (i.src2.bank == PCO_VOLCANIC_BANK_SLOT) assert(i.src2.index < 4U);
+         if (i.src3.bank == PCO_VOLCANIC_BANK_SLOT) assert(i.src3.index < 4U);
          if (saw_sr14_out &&
              ((i.src0.bank == PCO_VOLCANIC_BANK_SR && i.src0.index == PCO_VOLCANIC_SR_INST_NUM) ||
               (i.src1.bank == PCO_VOLCANIC_BANK_SR && i.src1.index == PCO_VOLCANIC_SR_INST_NUM) ||
@@ -885,11 +899,40 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
          unsigned dlen = 0;
          assert(pco_volcanic_decode_bit(words + off, num_dwords - off, &b, &dlen));
          assert(dlen == len);
+         if (b.dst0.bank == PCO_VOLCANIC_BANK_SLOT) assert(b.dst0.index < 4U);
+         if (b.dst1.bank == PCO_VOLCANIC_BANK_SLOT) assert(b.dst1.index < 4U);
+         if (b.src0.bank == PCO_VOLCANIC_BANK_SLOT) assert(b.src0.index < 4U);
+         if (b.src1.bank == PCO_VOLCANIC_BANK_SLOT) assert(b.src1.index < 4U);
+         if (b.src2.bank == PCO_VOLCANIC_BANK_SLOT) assert(b.src2.index < 4U);
          if (saw_sr14_out &&
              ((b.src0.bank == PCO_VOLCANIC_BANK_SR && b.src0.index == PCO_VOLCANIC_SR_INST_NUM) ||
               (b.src1.bank == PCO_VOLCANIC_BANK_SR && b.src1.index == PCO_VOLCANIC_SR_INST_NUM) ||
               (b.src2.bank == PCO_VOLCANIC_BANK_SR && b.src2.index == PCO_VOLCANIC_SR_INST_NUM)))
             *saw_sr14_out = true;
+      } else if (fam == PCO_VOLCANIC_FAM_FOP) {
+         struct pco_volcanic_fop f;
+         unsigned dlen = 0;
+         assert(pco_volcanic_decode_fop(words + off, num_dwords - off, &f, &dlen));
+         assert(dlen == len);
+         if (f.dst0.bank == PCO_VOLCANIC_BANK_SLOT) assert(f.dst0.index < 4U);
+         if (f.dst1.bank == PCO_VOLCANIC_BANK_SLOT) assert(f.dst1.index < 4U);
+         if (f.src0.bank == PCO_VOLCANIC_BANK_SLOT) assert(f.src0.index < 4U);
+         if (f.src1.bank == PCO_VOLCANIC_BANK_SLOT) assert(f.src1.index < 4U);
+         if (f.src2.bank == PCO_VOLCANIC_BANK_SLOT) assert(f.src2.index < 4U);
+      } else if (fam == PCO_VOLCANIC_FAM_MOV) {
+         struct pco_volcanic_mov m;
+         unsigned dlen = 0;
+         assert(pco_volcanic_decode_mov(words + off, num_dwords - off, &m, &dlen));
+         assert(dlen == len);
+         if (m.dst.bank == PCO_VOLCANIC_BANK_SLOT) assert(m.dst.index < 4U);
+         if (m.src.bank == PCO_VOLCANIC_BANK_SLOT) assert(m.src.index < 4U);
+      } else if (fam == PCO_VOLCANIC_FAM_AF32) {
+         struct pco_volcanic_af32 a;
+         unsigned dlen = 0;
+         assert(pco_volcanic_decode_af32(words + off, num_dwords - off, &a, &dlen));
+         assert(dlen == len);
+         if (a.dst.bank == PCO_VOLCANIC_BANK_SLOT) assert(a.dst.index < 4U);
+         if (a.src.bank == PCO_VOLCANIC_BANK_SLOT) assert(a.src.index < 4U);
       }
 
       off += len;
@@ -1983,7 +2026,20 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       /* Verify bit06_tst0_bits = {{2,20},{0,26},{0,27}}: tst_op0=2 sets W0[26]=1, W2[20]=0. */
       assert((re[0] & (1U << 26)) != 0U && (re[0] & (1U << 27)) == 0U);
 
-      /* Unconditional CTRL.LIMM (bcc=0, sl12=128) regression (must never emit bcc=4). */
+      /* Unconditional CTRL.LIMM (bcc=0, sl0=128 -> compact 2-dw 0000019c 80000080;
+       * ISA also encodes sl12=128 in 3-dw 0000019c 00000080 80000003, though
+       * DXT-48-1536 hardware implements only sl0..sl3).
+       */
+      struct pco_volcanic_ctrl limm_sl0 = {
+         .op = PCO_VOLCANIC_CTRL_LIMM,
+         .bcc = 0,
+         .dst = 0,
+         .imm = 128U,
+      };
+      assert(pco_volcanic_encode_ctrl(&limm_sl0, re) == 2U);
+      assert(re[0] == 0x0000019cU && re[1] == 0x80000080U);
+      assert(pco_volcanic_sc_table[46] == 0x00000008U);
+
       struct pco_volcanic_ctrl limm_in = {
          .op = PCO_VOLCANIC_CTRL_LIMM,
          .bcc = 0,
@@ -1992,6 +2048,31 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       };
       assert(pco_volcanic_encode_ctrl(&limm_in, re) == 3U);
       assert(re[0] == 0x0000019cU && re[1] == 0x00000080U && re[2] == 0x80000003U);
+
+      /* Compact 2-dw INT.IMUL r0 = r0 * sl0 (fw=0, sf=W0): 10102020 81982005. */
+      struct pco_volcanic_int imul_sl0 = {
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_0,
+         .fence_wait = 0U,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .pred_out_en = false,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      };
+      assert(pco_volcanic_encode_int(&imul_sl0, re) == 2U);
+      assert(re[0] == 0x10102020U && re[1] == 0x81982005U);
 
       const uint32_t bit38_vec[2] = { 0x00069278U, 0xa5b608a0U };
       assert(pco_volcanic_decode_bit(bit38_vec, 2, &b_out, &dlen) && dlen == 2U && !b_out.use_lut32);

@@ -2147,7 +2147,7 @@ struct vemit_ctx {
     */
    uint8_t active_wf;
    uint8_t drc_wait_fence_mask; /* retained for DRC tracking */
-   uint8_t next_scratch_slot;  /* sl12..sl15 for LIMM / uniform staging */
+   uint8_t next_scratch_slot;  /* sl0..sl3 for LIMM / uniform staging (DXT-48-1536 has 4 SLOT regs) */
    uint8_t next_scratch_int;   /* i0..i1 for per-lane scratch */
    uint16_t even_temp_scratch; /* UINT16_MAX until allocated; quad-aligned TEMP pair */
    uint8_t func_dma_st_wait_mask; /* Wait-Fence (1=W0, 2=W1) for CTRL.END after DMA.ST */
@@ -2403,7 +2403,11 @@ static bool vemit_psb_wr(struct vemit_ctx *vc, struct pco_volcanic_psb_wr p)
 
 static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc)
 {
-   uint8_t s = 12U + (vc->next_scratch_slot++ & 3U);
+   /* Volcanic DXT-48-1536 implements only 4 hardware SLOT registers (sl0..sl3).
+    * PCO does not pre-allocate PCO_REG_CLASS_SLOT, and next_scratch_slot resets
+    * per instruction in vemit_pco_instr(), so sl0..sl3 are strictly safe.
+    */
+   uint8_t s = vc->next_scratch_slot++ & 3U;
    return pco_vreg(PCO_VOLCANIC_BANK_SLOT, s);
 }
 
@@ -2773,7 +2777,7 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
             .src0 = pco_vreg(PCO_VOLCANIC_BANK_SH, 6), /* 0x800 stride */
             .src1 = (src.index == 0U) ? pco_vreg(PCO_VOLCANIC_BANK_SC, 0) :
                     (src.index == 1U) ? pco_vreg(PCO_VOLCANIC_BANK_SC, 61) : /* 4 */
-                                        pco_vreg(PCO_VOLCANIC_BANK_SC, 62),  /* 8 */
+                                        pco_vreg(PCO_VOLCANIC_BANK_SC, 46),  /* 8 */
             .src2 = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, 0),
             .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
             .src0_fmt = PCO_VOLCANIC_INT_FMT_S32,
