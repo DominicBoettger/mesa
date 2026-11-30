@@ -81,7 +81,17 @@ struct pvr_device {
    struct pvr_pds_upload pds_compute_empty_program;
    struct pvr_suballoc_bo *usc_compute_wgid_coeff_bo;
    struct pvr_bo *compute_local_mem_spill_bo;
+   struct pvr_bo *compute_global_shmem_bo;
+   size_t compute_global_shmem_size;
    bool compute_spill_debug_pending;
+   struct {
+      unsigned cdm_bisect;
+      uint32_t min_vtxins;
+      bool split_barrier_subcmd;
+      bool keep_pds_fence;
+      bool single_doutd;
+      bool force_linear_morton;
+   } volcanic;
 
    /* Compute shaders for queries. */
    struct pvr_compute_query_shader availability_shader;

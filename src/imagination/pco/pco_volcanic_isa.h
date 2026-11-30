@@ -254,6 +254,13 @@ enum pco_volcanic_af32_op {
    PCO_VOLCANIC_AF32_FATAN = 12,
 };
 
+enum pco_volcanic_af32_dst_fmt {
+   PCO_VOLCANIC_AF32_DST_F32 = 0,    /* {W0[18]=0, W1[12]=0}: full 32-bit F32 write */
+   PCO_VOLCANIC_AF32_DST_F16 = 1,    /* {W0[18]=1, W1[12]=0}: F16 (dst != src) */
+   PCO_VOLCANIC_AF32_DST_F16_LO = 2, /* {W0[18]=0, W1[12]=1}: F16 low half, preserves [31:16] */
+   PCO_VOLCANIC_AF32_DST_F16_HI = 3, /* {W0[18]=1, W1[12]=1}: F16 high half, preserves [15:0] */
+};
+
 struct pco_volcanic_af32 {
    enum pco_volcanic_af32_op op;
    enum pco_volcanic_cc cc;
@@ -262,7 +269,7 @@ struct pco_volcanic_af32 {
    uint8_t fence_set;
    struct pco_volcanic_reg dst;
    struct pco_volcanic_reg src;
-   enum pco_volcanic_fop_fmt dst_fmt;
+   enum pco_volcanic_af32_dst_fmt dst_fmt;
    bool src_f16;
    bool src_elem_hi;
    bool src_abs;

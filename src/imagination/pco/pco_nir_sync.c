@@ -28,6 +28,8 @@
 /** Context struct for barrier lowering. */
 struct pco_barrier_ctx {
    bool *uses_usclib;
+   bool emitted_barrier;
+   bool is_volcanic;
    unsigned cnt_seq_offset;
    unsigned max_instances;
 };
@@ -54,9 +56,41 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    unsigned wg_size = info->workgroup_size[0] * info->workgroup_size[1] *
                       info->workgroup_size[2];
 
-   if (wg_size <= ctx->max_instances || exec_scope == SCOPE_NONE ||
+   const bool single_slot = wg_size <= ctx->max_instances &&
+                            (!ctx->is_volcanic || (wg_size && !info->workgroup_size_variable));
+   if (single_slot || exec_scope == SCOPE_NONE ||
        exec_scope == SCOPE_SUBGROUP) {
+      /* A single slot executes in lockstep, but its spilled shared stores
+       * still need a memory fence before peer lanes read them. Keep the
+       * barrier visible to NIR memory optimizations until PCO translation.
+       */
+      if (ctx->is_volcanic && info->stage == MESA_SHADER_COMPUTE &&
+          (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared))
+         return false;
+
       nir_instr_remove(&intr->instr);
+      return true;
+   }
+
+   /* On Volcanic, lower multi-slot workgroup barriers to a single native
+    * hardware CTRL.WGBARRIER (tagged via mutex_pco BARRIER/RELEASE_WAKEUP)
+    * rather than Rogue's software mutex-sleep loop over zero-initialized
+    * shared memory counters.
+    */
+   if (ctx->is_volcanic) {
+      ctx->emitted_barrier = true;
+      /* Keep shared-memory release before the hardware rendezvous. The
+       * translation to IDF needs the SH base assigned to spilled shared IO.
+       */
+      bool shared = nir_intrinsic_memory_modes(intr) & nir_var_mem_shared;
+      if (shared)
+         nir_intrinsic_set_execution_scope(intr, SCOPE_NONE);
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_mutex_pco(b,
+                    .mutex_id_pco = PCO_MUTEX_ID_BARRIER,
+                    .mutex_op_pco = PCO_MUTEX_OP_RELEASE_WAKEUP);
+      if (!shared)
+         nir_instr_remove(&intr->instr);
       return true;
    }
 
@@ -71,6 +105,7 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    unsigned sequence_offset = counter_offset + sizeof(uint32_t);
 
    *ctx->uses_usclib = true;
+   ctx->emitted_barrier = true;
 
    unsigned num_slots = DIV_ROUND_UP(wg_size, ctx->max_instances);
 
@@ -89,16 +124,20 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
  * \param[in,out] shader NIR shader.
  * \param[in,out] data Shader data.
  * \param[in] max_instances Max instances per hardware task/slot.
+ * \param[in] is_volcanic True when targeting Volcanic hardware.
  * \return True if the pass made progress.
  */
 bool pco_nir_lower_barriers(nir_shader *shader,
                             pco_data *data,
-                            unsigned max_instances)
+                            unsigned max_instances,
+                            bool is_volcanic)
 {
    assert(util_is_power_of_two_nonzero(max_instances));
 
    struct pco_barrier_ctx ctx = {
       .uses_usclib = &data->common.uses.usclib,
+      .emitted_barrier = false,
+      .is_volcanic = is_volcanic,
       .cnt_seq_offset = ~0,
       .max_instances = max_instances,
    };
@@ -108,7 +147,11 @@ bool pco_nir_lower_barriers(nir_shader *shader,
                                               nir_metadata_none,
                                               &ctx);
 
-   data->common.uses.barriers |= progress;
+   /* Only mark uses.barriers when an actual multi-slot barrier was lowered;
+    * removing single-slot (wg_size <= max_instances) barriers leaves zero
+    * barrier instructions and must not set Volcanic DOUTU.mode=1.
+    */
+   data->common.uses.barriers |= ctx.emitted_barrier;
 
    return progress;
 }
@@ -394,7 +437,12 @@ lower_read_invocation(nir_builder *b,
    nir_deref_instr *deref = nir_build_deref_var(b, var);
    deref = nir_build_deref_array(b, deref, subgroup_id);
 
-   nir_def *invocation_id = nir_load_instance_num_pco(b);
+   nir_def *invocation_id =
+      (b->shader->info.stage == MESA_SHADER_COMPUTE)
+         ? nir_iand_imm(b,
+                        nir_load_local_invocation_index(b),
+                        state->subgroup_size - 1U)
+         : nir_load_instance_num_pco(b);
    nir_def *stored_val = subgroup_val_to_u32(b, value);
 
    nir_if *nif = nir_push_if(b, nir_ieq(b, invoc, invocation_id));
@@ -614,7 +662,12 @@ lower_reduction(nir_builder *b,
                    nir_load_local_invocation_index(b),
                    state->subgroup_size);
 
-   nir_def *invocation_id = nir_load_instance_num_pco(b);
+   nir_def *invocation_id =
+      (b->shader->info.stage == MESA_SHADER_COMPUTE)
+         ? nir_iand_imm(b,
+                        nir_load_local_invocation_index(b),
+                        state->subgroup_size - 1U)
+         : nir_load_instance_num_pco(b);
 
    unsigned cluster_size = intr->intrinsic == nir_intrinsic_reduce ?
       nir_intrinsic_cluster_size(intr) :
@@ -651,28 +704,36 @@ lower_reduction(nir_builder *b,
    nir_variable *i_var =
       nir_local_variable_create(b->impl, glsl_uint_type(), "reduction_iter");
 
-   /* Initialise the reduction vars to the initial value in each subgroup. */
-   nir_if *nif = nir_push_if(b, elect(b));
+   /* Initialise the reduction vars to the initial value in each subgroup.
+    * Keep the elected-lane guard inside the loop so the loop break (CNDSM)
+    * executes uniformly across all active subgroup lanes without nesting a
+    * loop inside a single-lane divergent branch.
+    */
+   nir_def *is_elected =
+      (b->shader->info.stage == MESA_SHADER_COMPUTE)
+         ? nir_ieq(b, invocation_id, nir_first_invocation(b))
+         : elect(b);
+   nir_store_var(b, i_var, nir_imm_int(b, 0), 1);
+
+   nir_loop *init_loop = nir_push_loop(b);
    {
-      nir_store_var(b, i_var, nir_imm_int(b, 0), 1);
+      nir_def *i = nir_load_var(b, i_var);
+      nir_break_if(b, nir_uge_imm(b, i, state->subgroup_size));
 
-      nir_loop *loop = nir_push_loop(b);
+      nir_if *nif = nir_push_if(b, is_elected);
       {
-         nir_def *i = nir_load_var(b, i_var);
-         nir_break_if(b, nir_uge_imm(b, i, state->subgroup_size));
-
          nir_def *invoc_index = nir_iadd(b, reduction_base, i);
 
          nir_deref_instr *deref_invoc =
             nir_build_deref_array(b, deref, invoc_index);
 
          nir_store_deref(b, deref_invoc, init_val, 1);
-
-         nir_store_var(b, i_var, nir_iadd_imm(b, i, 1), 1);
       }
-      nir_pop_loop(b, loop);
+      nir_pop_if(b, nif);
+
+      nir_store_var(b, i_var, nir_iadd_imm(b, i, 1), 1);
    }
-   nir_pop_if(b, nif);
+   nir_pop_loop(b, init_loop);
 
    /* Have each running invocation store its value. */
    nir_deref_instr *deref_invoc =
@@ -756,7 +817,12 @@ lower_shuffle(nir_builder *b,
                    nir_load_local_invocation_index(b),
                    state->subgroup_size);
 
-   nir_def *invocation_id = nir_load_instance_num_pco(b);
+   nir_def *invocation_id =
+      (b->shader->info.stage == MESA_SHADER_COMPUTE)
+         ? nir_iand_imm(b,
+                        nir_load_local_invocation_index(b),
+                        state->subgroup_size - 1U)
+         : nir_load_instance_num_pco(b);
 
    nir_variable *var = subgroup_var(b->shader, state, true);
    nir_deref_instr *deref = nir_build_deref_var(b, var);

@@ -1517,6 +1517,92 @@ opt_if_regs_cf_list(struct exec_list *cf_list)
    return progress;
 }
 
+/* Fold bound - index in a branch where it can only be one. */
+static bool
+fold_unit_distance(nir_builder *b, nir_block *block, nir_scalar bound,
+                   nir_scalar index)
+{
+   bool progress = false;
+   nir_foreach_instr_safe(instr, block) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components != 1 ||
+          (alu->op != nir_op_isub && alu->op != nir_op_iadd))
+         continue;
+
+      nir_scalar diff = nir_get_scalar(&alu->def, 0);
+      nir_scalar x = nir_scalar_chase_alu_src(diff, 0);
+      nir_scalar y = nir_scalar_chase_alu_src(diff, 1);
+      if (alu->op == nir_op_iadd) {
+         if (nir_scalar_equal(y, bound)) {
+            y = x;
+            x = bound;
+         }
+         if (!nir_scalar_is_alu(y) || nir_scalar_alu_op(y) != nir_op_ineg)
+            continue;
+         y = nir_scalar_chase_alu_src(y, 0);
+      }
+      if (nir_scalar_equal(x, bound) && nir_scalar_equal(y, index)) {
+         b->cursor = nir_before_instr(instr);
+         nir_def_replace(&alu->def, nir_imm_intN_t(b, 1, alu->def.bit_size));
+         progress = true;
+      }
+   }
+   return progress;
+}
+
+/* In a partial tile, index < bound < index + width. If the addition
+ * wraps then index + width <= index (for widths one and two), so the
+ * interval is empty. Width one has no tail; width two has one element.
+ */
+static bool
+opt_if_unsigned_bound(nir_builder *b, nir_if *nif, struct exec_list *cf_list)
+{
+   nir_cf_node *parent = nif->cf_node.parent;
+   if (parent->type != nir_cf_node_if)
+      return false;
+
+   nir_if *outer = nir_cf_node_as_if(parent);
+   nir_scalar test = nir_scalar_resolved(nif->condition.ssa, 0);
+   nir_scalar guard = nir_scalar_resolved(outer->condition.ssa, 0);
+   if (!nir_scalar_is_alu(test) || !nir_scalar_is_alu(guard))
+      return false;
+
+   nir_op cmp = nir_scalar_alu_op(test);
+   nir_op required_guard = cf_list == &outer->then_list ? nir_op_ult : nir_op_uge;
+   if ((cmp != nir_op_ult && cmp != nir_op_uge) ||
+       nir_scalar_alu_op(guard) != required_guard)
+      return false;
+
+   nir_scalar bound = nir_scalar_chase_alu_src(guard, 0);
+   nir_scalar sum = nir_scalar_chase_alu_src(guard, 1);
+   if (!nir_scalar_equal(bound, nir_scalar_chase_alu_src(test, 1)) ||
+       !nir_scalar_is_alu(sum) || nir_scalar_alu_op(sum) != nir_op_iadd)
+      return false;
+
+   nir_scalar index = nir_scalar_chase_alu_src(test, 0);
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar step = nir_scalar_chase_alu_src(sum, i);
+      if (!nir_scalar_is_const(step) ||
+          !nir_scalar_equal(index, nir_scalar_chase_alu_src(sum, 1 - i)))
+         continue;
+
+      if (nir_scalar_as_uint(step) == 1) {
+         b->cursor = nir_before_cf_node(&nif->cf_node);
+         nir_src_rewrite(&nif->condition, nir_imm_bool(b, cmp == nir_op_uge));
+         return true;
+      }
+      if (nir_scalar_as_uint(step) == 2) {
+         nir_block *partial = cmp == nir_op_ult ? nir_if_first_then_block(nif)
+                                               : nir_if_first_else_block(nif);
+         return fold_unit_distance(b, partial, bound, index);
+      }
+   }
+   return false;
+}
+
 /**
  * These optimisations depend on nir_metadata_block_index and therefore must
  * not do anything to cause the metadata to become invalid.
@@ -1535,6 +1621,7 @@ opt_if_safe_cf_list(nir_builder *b, struct exec_list *cf_list, nir_opt_if_option
          progress |= opt_if_safe_cf_list(b, &nif->then_list, options);
          progress |= opt_if_safe_cf_list(b, &nif->else_list, options);
          progress |= opt_if_evaluate_condition_use(b, nif);
+         progress |= opt_if_unsigned_bound(b, nif, cf_list);
          nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
          progress |= opt_if_rewrite_uniform_uses(b, nif, cond, 0);
          progress |= opt_if_phi_src_unused(b, nif);

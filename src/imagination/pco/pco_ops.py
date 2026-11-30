@@ -352,6 +352,7 @@ OM_OFFSET_SD = op_mod_enum('offset_sd', [
 ])
 
 OM_IDF = op_mod('idf', BaseType.bool)
+OM_WORKGROUP_LOCAL = op_mod('workgroup_local', BaseType.bool)
 
 # Ops.
 
@@ -407,6 +408,8 @@ O_FITR = hw_op('fitr', [OM_EXEC_CND, OM_END, OM_ITR_MODE, OM_SAT], 1, 3)
 O_FITRP = hw_op('fitrp', [OM_EXEC_CND, OM_END, OM_ITR_MODE, OM_SAT], 1, 4)
 
 O_LD = hw_op('ld', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 3)
+O_LD_BUFFER = hw_op('ld.buffer', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 4)
+O_LD_WGID = hw_op('ld.wgid', OM_ALU_RPT1, 1, 1)
 O_LD_REGBL = hw_op('ld.regbl', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 3)
 
 O_ST = hw_direct_op('st', [OM_MCU_CACHE_MODE_ST, OM_IDF], 0, 6)
@@ -415,7 +418,7 @@ O_ST_REGBL = hw_direct_op('st.regbl', [OM_MCU_CACHE_MODE_ST, OM_IDF], 0, 6)
 # { data, data size, drc, chans, addr, cov_msk}
 O_ST_TILED = hw_op('st.tiled', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_ST], 0, 6)
 
-O_IDF = hw_op('idf', OM_ALU_RPT1, 0, 2)
+O_IDF = hw_op('idf', OM_ALU_RPT1 + [OM_WORKGROUP_LOCAL], 0, 2)
 
 O_ATOMIC = hw_op('atomic', [OM_OLCHK, OM_EXEC_CND, OM_END, OM_ATOM_OP], 1, 2)
 
@@ -508,7 +511,8 @@ O_UADD_CARRY = hw_op('uadd_carry', OM_ALU, 2, 2)
 O_UADD_SAT = hw_op('uadd_sat', OM_ALU, 1, 3)
 
 O_TSTZ = hw_op('tstz', OM_ALU + [OM_TST_TYPE_MAIN], 2, 1, [], [[RM_ELEM]])
-O_ST32 = hw_op('st32', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_ST, OM_IDF], 0, 5)
+O_ST32 = hw_op('st32', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_ST, OM_IDF, OM_WORKGROUP_LOCAL], 0, 5)
+O_ST32_BUFFER = hw_op('st32.buffer', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_ST, OM_WORKGROUP_LOCAL], 0, 5)
 O_ST32_REGBL = hw_op('st32.regbl', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_ST, OM_IDF], 0, 5)
 
 # [vec3 for store], [data, offset, base_addr_lo, base_addr_hi]
@@ -557,3 +561,10 @@ O_BREAK = pseudo_op('break', [OM_EXEC_CND])
 O_CONTINUE = pseudo_op('continue', [OM_EXEC_CND])
 
 O_VOTE = pseudo_op('vote', [OM_EXEC_CND, OM_VOTE_OP], 1, 1)
+
+# Volcanic native AF32 trigonometric ops (no abs/neg src mods per BRN73233).
+O_FSIN = pseudo_op('fsin', OM_ALU, 1, 1)
+O_FCOS = pseudo_op('fcos', OM_ALU, 1, 1)
+
+# Volcanic unsigned packed byte dot product with a wrapping 32-bit accumulator.
+O_UDOT8 = pseudo_op('udot8', [OM_EXEC_CND, OM_END], 1, 3)

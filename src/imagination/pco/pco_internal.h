@@ -268,6 +268,7 @@ typedef struct _pco_instr {
    uint32_t mod[_PCO_OP_MAX_MODS];
 
    unsigned index; /** Instruction index. */
+   unsigned live_temps; /** Exclusive TEMP bound at this instruction, or zero if unknown. */
    char *comment; /** Comment string. */
 } pco_instr;
 
@@ -312,6 +313,7 @@ typedef struct _pco_if {
    pco_cf_node cf_node; /** CF node. */
    pco_func *parent_func; /** Parent function. */
    pco_ref cond; /** If condition. */
+   pco_instr *predicate_compare; /** Compare producing p0 for CNDST, if any. */
    bool pred_exec; /** Whether this if construct uses predicated execution. */
    struct list_head prologue; /** List of pco_cf_nodes for if prologue. */
    struct list_head then_body; /** List of pco_cf_nodes for if body. */
@@ -1822,14 +1824,17 @@ bool pco_nir_link_multiview(nir_shader *producer,
                             pco_data *consumer_data);
 bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
+bool pco_nir_opt_volcanic_packed(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
 bool pco_nir_lower_alu(nir_shader *shader);
+bool pco_nir_lower_volcanic_fp16(nir_shader *shader);
 bool pco_nir_lower_atomics(nir_shader *shader,
                            pco_data *data,
                            unsigned max_instances);
 bool pco_nir_lower_barriers(nir_shader *shader,
                             pco_data *data,
-                            unsigned max_instances);
+                            unsigned max_instances,
+                            bool is_volcanic);
 void pco_nir_lower_clip_cull_vars(nir_shader *shader);
 bool pco_nir_lower_fs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
@@ -1838,6 +1843,7 @@ bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
 bool pco_nir_lower_io(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_preamble_to_scalar(nir_shader *shader);
 bool pco_nir_lower_sample_mask_out(nir_shader *shader);
+bool pco_nir_forward_lane_loads(nir_shader *shader);
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
                                        unsigned usc_slots,
                                        unsigned max_instances);

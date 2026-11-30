@@ -103,6 +103,46 @@ uint32_t pvr_volcanic_pack_cdm_terminate(void)
    return word;
 }
 
+void pvr_volcanic_pack_cdm_usc_drain_kernel(pvr_dev_addr_t pds_data_offset,
+                                            pvr_dev_addr_t pds_code_offset,
+                                            uint32_t pds_data_size_chunks,
+                                            uint32_t dwords_out[static 8])
+{
+   /* Volcanic CDM USC drain block emitted before a PDS fence on compute
+    * barriers, shared-register reloads, and stream termination:
+    * block_type=0 (COMPUTE_KERNEL), sd_type=USC (2), usc_common_shared=1,
+    * usc_target=ALL, 1x1x1 workgroup, max_instances=1. Stalls across all
+    * clusters until prior USC compute waves complete before launching the
+    * lightweight NOP USC task.
+    */
+   const struct pvr_volcanic_cdm_kernel_info info = {
+      .use_ext_block_type = false,
+      .indirect_present = false,
+      .event_object_present = false,
+      .pds_seq_dep = false,
+      .wg_mode = 0U,
+      .usc_unified_size = 0U,
+      .pds_temp_size = 0U,
+      .pds_data_size = pds_data_size_chunks,
+      .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL,
+      .pds_data_addr = pds_data_offset,
+      .pds_code_addr = pds_code_offset,
+      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_USC,
+      .usc_common_shared = true,
+      .workgroup_x = 0U,
+      .workgroup_y = 0U,
+      .workgroup_z = 0U,
+      .max_instances = 1U,
+      .event_type = 0U,
+      .usc_common_size = 0U,
+      .workgroup_size_x = 1U,
+      .workgroup_size_y = 1U,
+      .workgroup_size_z = 1U,
+   };
+
+   pvr_volcanic_pack_cdm_kernel(&info, dwords_out);
+}
+
 void pvr_volcanic_pack_cdm_fence_kernel(pvr_dev_addr_t pds_data_offset,
                                         pvr_dev_addr_t pds_code_offset,
                                         uint32_t pds_data_size_chunks,

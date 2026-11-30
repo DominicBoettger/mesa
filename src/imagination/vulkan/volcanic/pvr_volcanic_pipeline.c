@@ -66,6 +66,9 @@ static void pvr_volcanic_init_descriptors(pco_data *data,
             &set_layout->bindings[b];
          desc_set_data->bindings[b].is_img_smp =
             lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+         desc_set_data->bindings[b].buffer_offset_is_zero =
+            lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+            lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
          desc_set_data->bindings[b].is_inline_ubo =
             lb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
       }
@@ -81,7 +84,6 @@ static void pvr_volcanic_setup_compute_data(pco_data *data,
    };
    static const gl_system_value coeff_sys_vals[] = {
       SYSTEM_VALUE_WORKGROUP_ID,
-      SYSTEM_VALUE_NUM_WORKGROUPS,
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(vtxin_sys_vals); i++) {
@@ -108,11 +110,75 @@ static void pvr_volcanic_setup_compute_data(pco_data *data,
       }
    }
 
+   const bool has_wgid =
+      data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U;
+   const bool uses_num_wgs =
+      BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_NUM_WORKGROUPS);
+   const bool uses_push_consts = data->common.push_consts.used > 0U;
+
+   /* Calculate total descriptor dwords to decide whether the compact Commit #70
+    * 8-SH layout (sh0..sh3 = desc set 0, sh4..sh7 = spill BO) applies, or
+    * whether sh4..sh7 must be reserved before placing larger descriptors /
+    * push constants / global shmem base pointers starting at sh8.
+    */
+   unsigned total_desc_dw = 0U;
+   if (layout) {
+      for (unsigned s = 0; s < layout->set_count; ++s) {
+         if (!layout->set_layouts[s])
+            continue;
+         const struct pvr_descriptor_set_layout *set_layout =
+            vk_to_pvr_descriptor_set_layout(layout->set_layouts[s]);
+         if (data->common.desc_sets[s].used)
+            total_desc_dw += set_layout->size / sizeof(uint32_t);
+      }
+   }
+
+   const bool compact_8sh =
+      has_wgid && total_desc_dw <= 4U && !uses_push_consts &&
+      !uses_num_wgs && !data->cs.global_shmem;
+
+   if (has_wgid && !compact_8sh) {
+      /* Reserve sh0..sh7 (sh4:sh5 = 4 MiB spill BO VA, sh6 = 0x800 stride)
+       * so multi-SSBO descriptors and push constants never collide with
+       * coeff_usc's fixed sh4..sh7 spill layout.
+       */
+      data->common.shareds = MAX2(data->common.shareds, 8U);
+   }
+
    if (nir->info.shared_size > 0U) {
       data->cs.zero_shmem = nir->info.zero_initialize_shared_memory;
-      data->cs.shmem.start = data->common.coeffs;
-      data->cs.shmem.count = DIV_ROUND_UP(nir->info.shared_size, 4U);
-      data->common.coeffs += data->cs.shmem.count;
+      if (data->cs.global_shmem) {
+         /* Even-aligned 64-bit base VA pair in SHARED registers for DMA. */
+         data->common.shareds = ALIGN_POT(data->common.shareds, 2U);
+         data->cs.shmem.start = data->common.shareds;
+         data->cs.shmem.count = 2U;
+         data->common.shareds += 2U;
+      } else {
+         data->cs.shmem.start = data->common.coeffs;
+         data->cs.shmem.count = DIV_ROUND_UP(nir->info.shared_size, 4U);
+         data->common.coeffs += data->cs.shmem.count;
+      }
+   }
+
+   if (uses_num_wgs) {
+      data->common.shareds = ALIGN_POT(data->common.shareds, 4U);
+      data->common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS].start =
+         data->common.shareds;
+      data->common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS].count = 3U;
+      data->common.shareds += 4U;
+   }
+
+   if (uses_push_consts) {
+      unsigned max_pc_dw = PVR_MAX_PUSH_CONSTANTS_SIZE / sizeof(uint32_t);
+      unsigned pc_dw = (data->common.push_consts.used == ~0U)
+                          ? max_pc_dw
+                          : MIN2(data->common.push_consts.used, max_pc_dw);
+      data->common.shareds = ALIGN_POT(data->common.shareds, 4U);
+      data->common.push_consts.range = (pco_range){
+         .start = data->common.shareds,
+         .count = pc_dw,
+      };
+      data->common.shareds += ALIGN_POT(pc_dw, 4U);
    }
 
    if (!layout)
@@ -129,22 +195,40 @@ static void pvr_volcanic_setup_compute_data(pco_data *data,
       if (!desc_set_data->used)
          continue;
 
-      const unsigned desc_set_size_dw = set_layout->size / sizeof(uint32_t);
+      /* Upload the prefix through the last live binding. Keeping the
+       * original offsets and full array extents preserves dynamic indexing.
+       */
       desc_set_data->range.start = data->common.shareds;
-      desc_set_data->range.count = desc_set_size_dw;
-      data->common.shareds += desc_set_size_dw;
+      unsigned prefix_dw = 0;
 
       for (unsigned b = 0; b < set_layout->binding_count; ++b) {
          const struct pvr_descriptor_set_layout_binding *lb =
             &set_layout->bindings[b];
-         if (lb->offset == ~0U)
+         if (lb->offset == ~0U || !desc_set_data->bindings[b].used)
             continue;
          desc_set_data->bindings[b].range = (pco_range){
             .start = desc_set_data->range.start + (lb->offset / sizeof(uint32_t)),
             .count = (lb->stride * lb->descriptor_count) / sizeof(uint32_t),
             .stride = lb->stride / sizeof(uint32_t),
          };
+         prefix_dw = MAX2(prefix_dw, (lb->offset + lb->stride * lb->descriptor_count) /
+                                     sizeof(uint32_t));
       }
+      desc_set_data->range.count = prefix_dw;
+      data->common.shareds += ALIGN_POT(prefix_dw, 2U);
+   }
+
+   /* Reserve spill_info (addr_lo, addr_hi, block_size) after descriptors on
+    * non-compact pipelines so large register-pressure kernels never abort in
+    * pco_ra::setup_spill_base() and instead fail closed cleanly at encode.
+    */
+   if (!compact_8sh) {
+      data->common.shareds = ALIGN_POT(data->common.shareds, 2U);
+      data->common.spill_info = (pco_range){
+         .start = data->common.shareds,
+         .count = 3U,
+      };
+      data->common.shareds += 4U;
    }
 }
 
@@ -230,7 +314,7 @@ static VkResult pvr_volcanic_upload_compute_pds(
    (void)allocator;
 
    const enum pvr_volcanic_cdm_bisect_mode bisect =
-      pvr_volcanic_get_cdm_bisect_mode();
+      device->volcanic.cdm_bisect;
    const bool strip_doutw = (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS);
 
    if (!strip_doutw &&
@@ -326,6 +410,17 @@ static VkResult pvr_volcanic_upload_compute_pds(
       for (uint32_t i = 0U; i < pds_prog.data_size_dw; i++)
          fprintf(stderr, " %08x", pds_prog.data[i]);
       fprintf(stderr, "\n");
+      if (pipeline->compute.const_pool_count > 0U) {
+         fprintf(stderr,
+                 "[pvr-volcanic]   const_pool(sh%u..sh%u, count=%u):",
+                 pipeline->compute.const_pool_sh_start,
+                 pipeline->compute.const_pool_sh_start +
+                    pipeline->compute.const_pool_count - 1U,
+                 pipeline->compute.const_pool_count);
+         for (uint32_t i = 0U; i < pipeline->compute.const_pool_count; i++)
+            fprintf(stderr, " %08x", pipeline->compute.const_pool[i]);
+         fprintf(stderr, "\n");
+      }
    }
 
    return VK_SUCCESS;
@@ -423,7 +518,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
 
       if (shader) {
          const enum pvr_volcanic_cdm_bisect_mode bisect =
-            pvr_volcanic_get_cdm_bisect_mode();
+            device->volcanic.cdm_bisect;
          const bool use_nop_usc =
             (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC ||
              bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS ||
@@ -584,7 +679,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                ? 0U
                : (use_min_dma_st || use_dump_probe) ? 3U
                                                     : cs_data->common.temps;
-         const uint32_t min_vtxins = pvr_volcanic_get_min_vtxins();
+         const uint32_t min_vtxins = device->volcanic.min_vtxins;
          const bool has_wgid =
             cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U;
          const uint32_t base_vtxins =
@@ -599,6 +694,22 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                : cs_data->common.coeffs;
          pipeline->compute.has_workgroup_id =
             (bisect != PVR_VOLCANIC_CDM_BISECT_NOP_PDS) && has_wgid;
+         pipeline->compute.global_shmem = cs_data->cs.global_shmem;
+         pipeline->compute.global_shmem_sh_start =
+            cs_data->cs.global_shmem ? cs_data->cs.shmem.start : 0U;
+         pipeline->compute.uses_barriers = cs_data->common.uses.barriers;
+         pipeline->compute.push_consts_range = cs_data->common.push_consts.range;
+         pipeline->compute.num_workgroups_range =
+            cs_data->common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS];
+         pipeline->compute.const_pool_count =
+            MIN2(cs_data->common.const_pool_count, PCO_VOLCANIC_MAX_CONST_POOL);
+         pipeline->compute.const_pool_sh_start =
+            cs_data->common.const_pool_sh_start;
+         if (pipeline->compute.const_pool_count > 0U) {
+            memcpy(pipeline->compute.const_pool,
+                   cs_data->common.const_pool,
+                   pipeline->compute.const_pool_count * sizeof(uint32_t));
+         }
          pipeline->compute.usc_shareds =
             MAX2(cs_data->common.shareds,
                  pipeline->compute.has_workgroup_id ? 8U : 0U);

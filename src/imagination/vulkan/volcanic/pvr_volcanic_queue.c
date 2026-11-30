@@ -262,20 +262,21 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
    if (pvr_csb_is_empty(&sub_cmd->control_stream))
       return VK_SUCCESS;
 
-   bool force_linear_morton = true;
-   const char *cdm_item_env = getenv("PVR_VOLCANIC_CDM_ITEM");
-   if (cdm_item_env && strcmp(cdm_item_env, "0") == 0)
-      force_linear_morton = false;
-
    struct pvr_volcanic_kmd_compute_stream_info kmd_info = {
       .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
       .cdm_ctrl_stream_base =
          pvr_csb_get_start_address(&sub_cmd->control_stream),
       .cdm_context_state_base =
          compute_ctx->context_state_bo->vma->dev_addr,
-      .cdm_resume_pds1 = 0U,
+      /* Volcanic CDM: encode shared-register count in 64-dw blocks at
+       * CMDCDM +0x28 (cdm_resume_pds1[..:13]) for context-switch save/restore.
+       */
+      .cdm_resume_pds1 =
+         (sub_cmd->num_shared_regs > 0U)
+            ? (DIV_ROUND_UP(sub_cmd->num_shared_regs, 64U) << 13)
+            : 0U,
       .compute_cluster_mask = 0U,
-      .force_linear_morton = force_linear_morton,
+      .force_linear_morton = device->volcanic.force_linear_morton,
    };
 
    submit_info.frame_num = device->global_queue_present_count;
@@ -290,11 +291,11 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
       const enum pvr_volcanic_cdm_bisect_mode bisect =
-         pvr_volcanic_get_cdm_bisect_mode();
+         device->volcanic.cdm_bisect;
       fprintf(stderr,
               "[pvr-volcanic] CDM submit job=%u bisect=%s cs_base=0x%" PRIx64
               " ctx_state=0x%" PRIx64 " border=0x%" PRIx64
-              " fw_stream_len=%u dispatches=%u shared_regs=%u\n",
+              " fw_stream_len=%u dispatches=%u shared_regs=%u fenced_tail=%u\n",
               submit_info.job_num,
               pvr_volcanic_cdm_bisect_mode_name(bisect),
               kmd_info.cdm_ctrl_stream_base.addr,
@@ -302,7 +303,8 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
               kmd_info.border_color_table_addr.addr,
               submit_info.fw_stream_len,
               sub_cmd->dispatch_count,
-              sub_cmd->num_shared_regs);
+              sub_cmd->num_shared_regs,
+              sub_cmd->last_was_fence);
       const uint32_t fw_dw = submit_info.fw_stream_len / sizeof(uint32_t);
       const uint32_t *fw_words = (const uint32_t *)submit_info.fw_stream;
       fprintf(stderr, "[pvr-volcanic]   fw_stream:");
@@ -369,12 +371,183 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
    return VK_SUCCESS;
 }
 
+static VkResult pvr_volcanic_process_queue_waits(
+   struct pvr_queue *queue,
+   struct vk_sync_wait *waits,
+   uint32_t wait_count)
+{
+   struct pvr_device *device = queue->device;
+   struct vk_sync_signal next_wait_signal;
+   struct vk_sync *merged_wait = NULL;
+   VkResult result;
+
+   if (wait_count == 0U)
+      return VK_SUCCESS;
+
+   STACK_ARRAY(struct vk_sync_wait, compute_waits, wait_count + 1U);
+   if (!compute_waits)
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   uint32_t count = 0U;
+   if (queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE]) {
+      compute_waits[count++] = (struct vk_sync_wait){
+         .sync = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE],
+         .stage_mask = ~(VkPipelineStageFlags2)0,
+         .wait_value = 0,
+      };
+   }
+
+   for (uint32_t i = 0U; i < wait_count; i++) {
+      compute_waits[count++] = (struct vk_sync_wait){
+         .sync = waits[i].sync,
+         .stage_mask = ~(VkPipelineStageFlags2)0,
+         .wait_value = waits[i].wait_value,
+      };
+   }
+
+   result = vk_sync_create(&device->vk,
+                           &device->pdevice->ws->syncobj_type,
+                           0U,
+                           0UL,
+                           &merged_wait);
+   if (result != VK_SUCCESS) {
+      STACK_ARRAY_FINISH(compute_waits);
+      return result;
+   }
+
+   next_wait_signal = (struct vk_sync_signal){
+      .sync = merged_wait,
+      .stage_mask = ~(VkPipelineStageFlags2)0,
+      .signal_value = 0,
+   };
+
+   result = device->ws->ops->null_job_submit(device->ws,
+                                             compute_waits,
+                                             count,
+                                             &next_wait_signal);
+   STACK_ARRAY_FINISH(compute_waits);
+   if (result != VK_SUCCESS) {
+      vk_sync_destroy(&device->vk, merged_wait);
+      return result;
+   }
+
+   if (queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE])
+      vk_sync_destroy(&device->vk, queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE]);
+   queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE] = merged_wait;
+
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_volcanic_process_event_sub_cmd(
+   struct pvr_device *device,
+   struct pvr_queue *queue,
+   struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   VkResult result;
+
+   if (sub_cmd->event_type == PVR_EVENT_TYPE_SET ||
+       sub_cmd->event_type == PVR_EVENT_TYPE_RESET) {
+      struct pvr_event *event = sub_cmd->event;
+      if (!event)
+         return VK_SUCCESS;
+
+      struct vk_sync_wait waits[PVR_JOB_TYPE_MAX + 1U];
+      uint32_t wait_count = 0U;
+      for (uint32_t j = 0U; j < PVR_JOB_TYPE_MAX; j++) {
+         if (!queue->last_job_signal_sync[j])
+            continue;
+         waits[wait_count++] = (struct vk_sync_wait){
+            .sync = queue->last_job_signal_sync[j],
+            .stage_mask = ~(VkPipelineStageFlags2)0,
+            .wait_value = 0,
+         };
+      }
+      if (queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE]) {
+         waits[wait_count++] = (struct vk_sync_wait){
+            .sync = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE],
+            .stage_mask = ~(VkPipelineStageFlags2)0,
+            .wait_value = 0,
+         };
+      }
+
+      struct vk_sync *signal_sync = NULL;
+      result = vk_sync_create(&device->vk,
+                              &device->pdevice->ws->syncobj_type,
+                              0U,
+                              0UL,
+                              &signal_sync);
+      if (result != VK_SUCCESS)
+         return result;
+
+      struct vk_sync_signal signal = {
+         .sync = signal_sync,
+         .stage_mask = ~(VkPipelineStageFlags2)0,
+         .signal_value = 0,
+      };
+      result = device->ws->ops->null_job_submit(device->ws,
+                                                waits,
+                                                wait_count,
+                                                &signal);
+      if (result != VK_SUCCESS) {
+         vk_sync_destroy(&device->vk, signal_sync);
+         return result;
+      }
+
+      if (event->sync)
+         vk_sync_destroy(&device->vk, event->sync);
+      event->sync = signal_sync;
+      event->state = (sub_cmd->event_type == PVR_EVENT_TYPE_SET)
+                        ? PVR_EVENT_STATE_SET_BY_DEVICE
+                        : PVR_EVENT_STATE_RESET_BY_DEVICE;
+      return VK_SUCCESS;
+   }
+
+   if (sub_cmd->event_type == PVR_EVENT_TYPE_WAIT &&
+       sub_cmd->wait_event_count > 0U && sub_cmd->wait_events) {
+      STACK_ARRAY(struct vk_sync_wait, waits, sub_cmd->wait_event_count);
+      if (!waits)
+         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      uint32_t wait_count = 0U;
+      for (uint32_t i = 0U; i < sub_cmd->wait_event_count; i++) {
+         struct pvr_event *event = sub_cmd->wait_events[i];
+         if (!event || !event->sync)
+            continue;
+         waits[wait_count++] = (struct vk_sync_wait){
+            .sync = event->sync,
+            .stage_mask = ~(VkPipelineStageFlags2)0,
+            .wait_value = 0,
+         };
+      }
+      result = (wait_count > 0U)
+                  ? pvr_volcanic_process_queue_waits(queue, waits, wait_count)
+                  : VK_SUCCESS;
+      STACK_ARRAY_FINISH(waits);
+      return result;
+   }
+
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                  struct vk_queue_submit *submit)
 {
    struct pvr_queue *queue = container_of(vk_queue, struct pvr_queue, vk);
    struct pvr_device *device = queue->device;
    VkResult result;
+
+   if (submit->wait_count > 0U) {
+      result = pvr_volcanic_process_queue_waits(queue,
+                                                submit->waits,
+                                                submit->wait_count);
+      if (result != VK_SUCCESS) {
+         mesa_loge("pvr_volcanic_driver_queue_submit: process_queue_waits failed "
+                   "(res=%d, wait_count=%u)",
+                   result,
+                   submit->wait_count);
+         return result;
+      }
+   }
 
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
       struct pvr_volcanic_cmd_buffer *cmd_buffer =
@@ -388,8 +561,23 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                            link) {
          if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
             result = pvr_volcanic_submit_compute_sub_cmd(device, queue, sub_cmd);
-            if (result != VK_SUCCESS)
+            if (result != VK_SUCCESS) {
+               mesa_loge("pvr_volcanic_driver_queue_submit: submit_compute failed "
+                         "(res=%d, dispatches=%u, uses_barrier=%d, shared_regs=%u)",
+                         result,
+                         sub_cmd->dispatch_count,
+                         sub_cmd->uses_barrier ? 1 : 0,
+                         sub_cmd->num_shared_regs);
                return result;
+            }
+         } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT) {
+            result = pvr_volcanic_process_event_sub_cmd(device, queue, sub_cmd);
+            if (result != VK_SUCCESS) {
+               mesa_loge("pvr_volcanic_driver_queue_submit: process_event failed "
+                         "(res=%d)",
+                         result);
+               return result;
+            }
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
                     sub_cmd->draw_count > 0U) {
             pvr_finishme(
@@ -403,7 +591,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    }
 
    for (uint32_t i = 0U; i < submit->signal_count; i++) {
-      struct vk_sync_wait signal_waits[PVR_JOB_TYPE_MAX];
+      struct vk_sync_wait signal_waits[PVR_JOB_TYPE_MAX + 1U];
       uint32_t wait_count = 0U;
 
       for (uint32_t j = 0U; j < PVR_JOB_TYPE_MAX; j++) {
@@ -417,12 +605,28 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
          };
       }
 
+      if (queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE]) {
+         signal_waits[wait_count++] = (struct vk_sync_wait){
+            .sync = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE],
+            .stage_mask = ~(VkPipelineStageFlags2)0,
+            .wait_value = 0,
+         };
+      }
+
       result = device->ws->ops->null_job_submit(device->ws,
                                                 signal_waits,
                                                 wait_count,
                                                 &submit->signals[i]);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         mesa_loge("pvr_volcanic_driver_queue_submit: signal[%u/%u] null_job_submit "
+                   "failed (res=%d, wait_count=%u, signal_value=%" PRIu64 ")",
+                   i,
+                   submit->signal_count,
+                   result,
+                   wait_count,
+                   submit->signals[i].signal_value);
          return result;
+      }
    }
 
    return VK_SUCCESS;

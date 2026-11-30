@@ -93,9 +93,17 @@ static inline bool body_has_non_preds(struct list_head *body)
    return last_instr->op == PCO_OP_BR;
 }
 
-static inline bool can_pred_exec(pco_if *pif)
+static inline bool can_pred_exec(pco_if *pif, const pco_func *func)
 {
    if (PCO_DEBUG(NO_PRED_CF))
+      return false;
+
+   /* Volcanic backend lowers BCMP/SCMP/BCSEL/CSEL/FMIN/FMAX/ADD64_32/UADD_CARRY
+    * using hardware predicate p0. Always use structured EMC control flow
+    * (CNDST/CNDEF/CNDEND) on Volcanic so inner instructions never clobber an
+    * enclosing predicated CF guard.
+    */
+   if (func->parent_shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
       return false;
 
    /* Skip if there is any nesting. */
@@ -177,12 +185,19 @@ lower_if_cond_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
    pco_builder b = pco_builder_create(func, pco_cursor_after_block(prologue));
    pco_ref emc = pco_emc_ref(func, &b);
 
-   /* TODO: see if the cond producer can set p0 directly. */
-   pco_tstz(&b,
-            pco_ref_null(),
-            pco_ref_pred(PCO_PRED_P0),
-            pif->cond,
-            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   if (pif->predicate_compare) {
+      pco_instr *cmp = pif->predicate_compare;
+      assert(pco_ref_is_pred(pif->cond) && cmp->op == PCO_OP_BCMP);
+      list_del(&cmp->link);
+      pco_builder_insert_instr(&b, cmp);
+      pif->predicate_compare = NULL;
+   } else {
+      pco_tstz(&b,
+               pco_ref_null(),
+               pco_ref_pred(PCO_PRED_P0),
+               pif->cond,
+               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   }
 
    pco_cndst(&b,
              pco_ref_pred(PCO_PRED_PE),
@@ -310,21 +325,42 @@ static inline void lower_loop(pco_loop *loop, pco_func *func)
              .cnd = PCO_CND_ALWAYS);
 
    /* Setup the epilogue. */
-   b.cursor = pco_cursor_after_block(epilogue);
+   if (func->parent_shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      /* Volcanic CTRL.BRLT (op=2) is a counted SLOT-register loop branch
+       * (--sl[dst] != 0 && ANYPET), not a CNDLT predicate branch. Emit the
+       * loop back-edge via CTRL.BR (op=0, bcc=1 ANYPET) BEFORE restoring EMC
+       * by 2 in the epilogue via CNDEND 2 so active/continued lanes (EMC==0)
+       * iterate and broken/outer lanes (EMC>=2) fall through cleanly.
+       */
+      pco_br(&b,
+             pco_cf_node_head(&loop->body),
+             .branch_cnd = PCO_BRANCH_CND_ANYINST);
 
-   pco_cndlt(&b,
-             pco_ref_pred(PCO_PRED_PE),
-             emc,
-             pco_ref_pred(PCO_PRED_P0),
-             emc,
-             pco_ref_imm8(2), /* TODO: make this a define */
-             .exec_cnd = PCO_EXEC_CND_EX_ZX,
-             .cnd = PCO_CND_ALWAYS);
+      b.cursor = pco_cursor_after_block(epilogue);
 
-   pco_br(&b,
-          pco_cf_node_head(&loop->body),
-          .exec_cnd = PCO_EXEC_CND_E1_Z1,
-          .branch_cnd = PCO_BRANCH_CND_EXEC_COND);
+      pco_cndend(&b,
+                 pco_ref_pred(PCO_PRED_PE),
+                 emc,
+                 emc,
+                 pco_ref_imm8(2), /* TODO: make this a define */
+                 .exec_cnd = PCO_EXEC_CND_EX_ZX);
+   } else {
+      b.cursor = pco_cursor_after_block(epilogue);
+
+      pco_cndlt(&b,
+                pco_ref_pred(PCO_PRED_PE),
+                emc,
+                pco_ref_pred(PCO_PRED_P0),
+                emc,
+                pco_ref_imm8(2), /* TODO: make this a define */
+                .exec_cnd = PCO_EXEC_CND_EX_ZX,
+                .cnd = PCO_CND_ALWAYS);
+
+      pco_br(&b,
+             pco_cf_node_head(&loop->body),
+             .exec_cnd = PCO_EXEC_CND_E1_Z1,
+             .branch_cnd = PCO_BRANCH_CND_EXEC_COND);
+   }
 }
 
 static inline void lower_break_continue(pco_instr *instr,
@@ -372,6 +408,30 @@ static inline void lower_break_continue(pco_instr *instr,
              val,
              .exec_cnd = PCO_EXEC_CND_EX_ZX,
              .cnd = cnd);
+
+   /* Short-circuit the remaining loop body whenever all lanes in the slot have
+    * exited/continued (EMC > 0 across all lanes) so downstream instructions —
+    * especially hardware CTRL.WGBARRIER — are never reached with masked lanes.
+    */
+   if (loop && !list_is_empty(&loop->interlogue)) {
+      if (loop_nestings == 0) {
+         pco_br(&b,
+                pco_cf_node_head(&loop->interlogue),
+                .branch_cnd = PCO_BRANCH_CND_ALLINST);
+      } else if (loop_nestings == 1 && pif && !pif->pred_exec &&
+                 !list_is_empty(&pif->epilogue)) {
+         pco_block *epi =
+            pco_cf_node_as_block(pco_cf_node_tail(&pif->epilogue));
+         pco_instr *last = pco_last_instr(epi);
+         if (!last || last->op != PCO_OP_BR) {
+            pco_builder b_epi =
+               pco_builder_create(func, pco_cursor_after_block(epi));
+            pco_br(&b_epi,
+                   pco_cf_node_head(&loop->interlogue),
+                   .branch_cnd = PCO_BRANCH_CND_ALLINST);
+         }
+      }
+   }
 
    pco_instr_delete(instr);
 }
@@ -426,7 +486,7 @@ static inline bool pco_lower_cf(pco_func *func)
       switch (cf_node->type) {
       case PCO_CF_NODE_TYPE_IF: {
          pco_if *pif = pco_cf_node_as_if(cf_node);
-         pif->pred_exec = can_pred_exec(pif);
+         pif->pred_exec = can_pred_exec(pif, func);
          util_dynarray_append(&pif_stack, pif);
 
          if (!pif->pred_exec)

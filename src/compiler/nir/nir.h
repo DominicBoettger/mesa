@@ -6085,6 +6085,9 @@ bool nir_lower_mem_access_bit_sizes(nir_shader *shader,
 
 bool nir_lower_robust_access(nir_shader *s,
                              nir_intrin_filter_cb filter, const void *data);
+bool nir_lower_robust_access_predicated(nir_shader *s,
+                                        nir_intrin_filter_cb filter,
+                                        const void *data);
 
 /* clang-format off */
 typedef bool (*nir_should_vectorize_mem_func)(unsigned align_mul,

@@ -99,3 +99,77 @@ bool pco_nir_lower_alu(nir_shader *shader)
                               nir_metadata_control_flow,
                               NULL);
 }
+
+static bool
+pco_nir_lower_volcanic_fp16_instr(nir_builder *b,
+                                  nir_alu_instr *alu,
+                                  UNUSED void *cb_data)
+{
+   if (alu->op == nir_op_i2f16 || alu->op == nir_op_u2f16) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *f32 = (alu->op == nir_op_i2f16) ? nir_i2f32(b, src)
+                                               : nir_u2f32(b, src);
+      nir_def *f16 = nir_f2f16(b, f32);
+      nir_def_rewrite_uses(&alu->def, f16);
+      nir_instr_remove(&alu->instr);
+      return true;
+   }
+
+   if (alu->op == nir_op_b2f16) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *res = nir_bcsel(b, src, nir_imm_intN_t(b, 0x3c00U, 16),
+                               nir_imm_intN_t(b, 0x0000U, 16));
+      nir_def_rewrite_uses(&alu->def, res);
+      nir_instr_remove(&alu->instr);
+      return true;
+   }
+
+   if (alu->op != nir_op_f2f32)
+      return false;
+
+   nir_def *src = alu->src[0].src.ssa;
+   if (src->bit_size != 16)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *h16 = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *h = nir_u2u32(b, h16);
+
+   /* IEEE-754 half-to-float bit conversion in pure 32-bit integer/F32 ops
+    * (exact for +/-0, all subnormals, all normals, +/-Inf, and NaNs).
+    */
+   nir_def *top = nir_ishl_imm(b, h, 16);
+   nir_def *mag = nir_iand_imm(b, top, 0x7fffffffU);
+   nir_def *sign = nir_iand_imm(b, top, 0x80000000U);
+
+   /* Shift exponent and fraction together. Rebias normals by 127 - 15
+    * and map exponent 31 to 255 without changing the NaN payload.
+    */
+   nir_def *bias = nir_bcsel(b, nir_uge_imm(b, mag, 0x7c000000U),
+                             nir_imm_int(b, (255U - 31U) << 23),
+                             nir_imm_int(b, (127U - 15U) << 23));
+   nir_def *rebased = nir_iadd(b, nir_ushr_imm(b, mag, 3), bias);
+
+   /* In [0.5, 1) the F32 mantissa has a step of 2^-24, exactly the
+    * step of a half subnormal. Insert the mantissa and subtract 0.5.
+    */
+   nir_def *mantissa = nir_ior_imm(b, nir_ushr_imm(b, mag, 16), 0x3f000000U);
+   nir_def *subnormal = nir_fsub(b, mantissa, nir_imm_float(b, 0.5f));
+   nir_def *res = nir_ior(b, sign,
+                          nir_bcsel(b, nir_ult_imm(b, mag, 0x04000000U),
+                                    subnormal, rebased));
+
+   nir_def_rewrite_uses(&alu->def, res);
+   nir_instr_remove(&alu->instr);
+   return true;
+}
+
+bool pco_nir_lower_volcanic_fp16(nir_shader *shader)
+{
+   return nir_shader_alu_pass(shader,
+                              pco_nir_lower_volcanic_fp16_instr,
+                              nir_metadata_control_flow,
+                              NULL);
+}

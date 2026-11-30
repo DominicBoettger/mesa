@@ -39,6 +39,71 @@ lower_ftrunc = [
 
 lower_algebraic.extend(lower_ftrunc)
 
+# Bring the constant byte displacement outside dword alignment. Adjacent
+# packed fields then have a common base for load/store vectorization.
+displacement = ('iadd', 'c', 'd')
+lower_algebraic.append((
+   ('iand@32', ('iadd', ('iadd', a, '#c'), ('iadd', b, '#d')), -4),
+   ('iadd', ('iand', ('iadd', ('iadd', a, b), ('iand', displacement, 3)), -4),
+            ('iand', displacement, -4)),
+))
+
+# A word shift only consumes the low five bits of the amount.
+lower_algebraic_late.append((
+   ('ushr@32', a, ('iadd', b, 'c(is_unsigned_multiple_of_32)')),
+   ('ushr', a, b),
+))
+
+# Put the selected byte at the sign bit before the arithmetic shift. A
+# byte-aligned right shift can select bits 0, 8, 16 or 24. A following shift
+# by eight can be merged when the first shift selects a halfword, so it
+# never shifts the byte out of the word.
+opt_volcanic_packed = []
+for offset in (16, 48):
+   # Both displacements toggle bit 4. For halfword-aligned b, -b == b mod 32.
+   shifted = ('ushr@32', a, ('iadd', 'b(is_unsigned_multiple_of_16)', offset))
+   opt_volcanic_packed.extend([
+      (('i2f32', ('u2u8', ('ushr', shifted, 8))),
+       ('i2f32', ('ishr', ('ishl', a, b), 24))),
+      (('i2f32', ('u2u8', shifted)),
+       ('i2f32', ('ishr', ('ishl', a, ('iadd', b, 8)), 24))),
+   ])
+
+opt_volcanic_packed.append(
+   (('i2f32', ('u2u8', ('ushr@32', ('ushr', a, 'b(is_unsigned_multiple_of_16)'), 8))),
+    ('i2f32', ('ishr', ('ishl', a, ('iadd', b, 16)), 24))),
+)
+
+for byte in range(1, 4):
+   aligned = a if byte == 3 else ('ishl', a, 24 - 8 * byte)
+   opt_volcanic_packed.append((
+      ('i2f32', ('u2u8', ('ushr@32', a, 8 * byte))),
+      ('i2f32', ('ishr', aligned, 24)),
+   ))
+
+opt_volcanic_packed += [
+   (('i2f32', ('u2u8', ('ushr@32', a, 'b(is_unsigned_multiple_of_8)'))),
+    ('i2f32', ('ishr', ('ishl', a, ('iadd', 24, ('ineg', b))), 24))),
+   # Bytes occupy a full USC register. Expose the signed conversion before
+   # scheduling so unpacking can follow a burst load and feed each FMA in turn.
+   (('i2f32', ('u2u8', 'a@32')),
+    ('i2f32', ('ishr', ('ishl', a, 24), 24))),
+]
+
+# Selecting a packed halfword uses only the low five shift-count bits.
+# A stride of 272 bits (34 bytes) is equivalent to a stride of 16 here.
+opt_volcanic_packed.append((
+   ('ushr@32', a, ('imul(is_used_once)', b, 272)),
+   ('ushr', a, ('ishl', b, 4)),
+))
+
+# A 34-byte block stride would stage its multiplier through SH and TEMP.
+# Form the two powers of two directly.
+opt_volcanic_packed.append((
+   ('imul@32', a, 34),
+   ('iadd', ('ishl', a, 1), ('ishl', a, 5)),
+))
+
 lower_insert_extract = [
    (('insert_u8', 'a@32', b), ('bitfield_insert', 0, a, ('imul', b, 8), 8)),
    (('insert_u16', 'a@32', b), ('bitfield_insert', 0, a, ('imul', b, 16), 16)),
@@ -51,6 +116,13 @@ lower_insert_extract = [
 ]
 
 lower_algebraic_late.extend(lower_insert_extract)
+
+# Recombine a block-relative index with its lane offset after imad formation.
+# Integer arithmetic wraps at 32 bits, including when the subtraction borrows.
+lower_algebraic_late.append((
+   ('iadd@32', ('imad(is_used_once)', a, b, ('iadd', 'c', ('ineg', 'd'))), 'd'),
+   ('imad', a, b, 'c'),
+))
 
 lower_b2b = [
    (('b2b32', a), ('ineg', ('b2i32', a))),
@@ -82,6 +154,7 @@ def run():
     import nir_algebraic  # pylint: disable=import-error
     print('#include "pco_internal.h"')
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic', lower_algebraic, params=params).render())
+    print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_packed', opt_volcanic_packed).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic_late', lower_algebraic_late, params=params).render())
 
 def main():

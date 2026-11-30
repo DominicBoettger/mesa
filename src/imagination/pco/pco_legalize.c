@@ -166,6 +166,16 @@ static bool legalize_fence(pco_instr *instr)
    pco_builder b =
       pco_builder_create(instr->parent_func, pco_cursor_after_instr(instr));
 
+   /* Volcanic uses explicit hardware scoreboard Wait-Fences and uncached
+    * bypass+coherent DMA rather than Rogue's predicated br.next pipeline flush.
+    */
+   if (instr->parent_func->parent_shader->ctx->dev_info->ident.arch ==
+       PVR_DEVICE_ARCH_VOLCANIC) {
+      pco_nop(&b);
+      pco_instr_delete(instr);
+      return true;
+   }
+
    if (pco_is_last_instr(instr)) {
       pco_nop(&b);
       b.cursor = pco_cursor_after_instr(instr);
@@ -962,6 +972,63 @@ static bool try_legalize(pco_instr *instr)
    return progress;
 }
 
+/* On Volcanic a read of a WorkGroupID coefficient expands to a spill
+ * address calculation and DMA load. Give repeated scalar reads an SSA live
+ * range before RA so branches reuse the value loaded with the entry mask.
+ */
+static bool reuse_workgroup_ids(pco_func *func)
+{
+   pco_shader *shader = func->parent_shader;
+   if (shader->stage != MESA_SHADER_COMPUTE || shader->is_internal ||
+       func->type != PCO_FUNC_TYPE_ENTRYPOINT ||
+       shader->ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC)
+      return false;
+
+   const pco_range ids = shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID];
+   const unsigned *size = shader->data.cs.workgroup_size;
+   unsigned lanes = size[0] * size[1] * size[2];
+   if (!ids.count || !lanes || lanes > pco_ctx_subgroup_size(shader->ctx))
+      return false;
+
+   pco_ref *first[3] = { NULL };
+   pco_ref cached[3];
+   bool progress = false;
+   pco_builder b =
+      pco_builder_create(func, pco_cursor_before_block(pco_func_first_block(func)));
+   pco_foreach_instr_in_func (instr, func) {
+      if (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1)
+         continue;
+
+      pco_foreach_instr_src (src, instr) {
+         if (!pco_ref_is_reg(*src) ||
+             pco_ref_get_reg_class(*src) != PCO_REG_CLASS_COEFF ||
+             pco_ref_get_bits(*src) != 32 || pco_ref_get_chans(*src) != 1 ||
+             src->val < ids.start || src->val - ids.start >= MIN2(ids.count, 3U))
+            continue;
+
+         unsigned axis = src->val - ids.start;
+         if (!first[axis]) {
+            first[axis] = src;
+            continue;
+         }
+
+         if (pco_ref_is_reg(*first[axis])) {
+            cached[axis] = pco_ref_new_ssa32(func);
+            pco_mbyp(&b, cached[axis], pco_ref_reset_mods(*src));
+            pco_ref replacement = cached[axis];
+            pco_ref_xfer_mods(&replacement, first[axis], false);
+            *first[axis] = replacement;
+            progress = true;
+         }
+
+         pco_ref replacement = cached[axis];
+         pco_ref_xfer_mods(&replacement, src, false);
+         *src = replacement;
+      }
+   }
+   return progress;
+}
+
 /**
  * \brief Legalizes instructions where additional restrictions apply.
  * This should be run after register allocation.
@@ -979,6 +1046,7 @@ bool pco_pre_ra_legalize(pco_shader *shader)
    const struct pco_op_info *info;
 
    pco_foreach_func_in_shader (func, shader) {
+      progress |= reuse_workgroup_ids(func);
       pco_foreach_instr_in_func_safe (instr, func) {
          info = &pco_op_info[instr->op];
          if (info->type != PCO_OP_TYPE_PSEUDO)
