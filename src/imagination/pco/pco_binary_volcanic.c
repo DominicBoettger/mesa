@@ -5722,7 +5722,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       break;
    }
 
-   case PCO_OP_SDOT8: {
+   case PCO_OP_UDOT8: {
       struct pco_volcanic_reg dst, src;
       uint32_t d, s[3];
       if (!vmap_ref(vc, instr->dest[0], &dst) ||
@@ -5752,12 +5752,13 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
 
       /* Drain an incoming wait before DOT8. This leaves its third (wait)
        * word implicit and lets the result use W0 on every path.
+       * Hardware DOT8 executes unsigned U8xU8+U32; w0[8:7] stays 0 when dst1=NONE.
        */
       if (vc->active_wf &&
           !vemit_ctrl(vc, (struct pco_volcanic_ctrl){ .op = PCO_VOLCANIC_CTRL_NOP }))
          return false;
       uint32_t words[4] = {
-         0x18U | BITFIELD_BIT(6) | BITFIELD_BIT(7) | ((uint32_t)cc << 9) |
+         0x18U | BITFIELD_BIT(6) | ((uint32_t)cc << 9) |
             (d << 11) | BITFIELD_BIT(25) | ((s[0] & 31U) << 26),
          (s[0] >> 5) | (s[1] << 6) | (s[2] << 17),
       };

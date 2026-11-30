@@ -127,6 +127,7 @@ void pco_setup_nir_options(
        */
       out_nir_options->max_samples =
          PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4U);
+      out_nir_options->has_udot_4x8 = true;
       out_nir_options->has_sdot_4x8 = true;
       out_nir_options->lower_bitfield_extract = true;
       out_nir_options->lower_bitfield_extract8 = true;
@@ -1220,6 +1221,46 @@ void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer)
    }
 }
 
+static bool
+lower_volcanic_sdot_4x8_instr(nir_builder *b, nir_alu_instr *alu, UNUSED void *cb_data)
+{
+   if (alu->op != nir_op_sdot_4x8_iadd)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *bv = nir_ssa_for_alu_src(b, alu, 1);
+   nir_def *acc = nir_ssa_for_alu_src(b, alu, 2);
+
+   /* Volcanic hardware DOT8 executes unsigned 4x8-bit dot-accumulate
+    * (U8 x U8 + U32). Bias both signed byte vectors by +128 (XOR 0x80808080)
+    * and subtract the per-operand 128*sum(u_i) and 128*sum(v_i) terms
+    * computed via DOT8(..., 0x80808080, 0) so CSE hoists both across
+    * outer-product tiles:
+    *   sum((a_i+128)*(b_i+128)) + acc - 128*sum(a_i+128) - 128*sum(b_i+128) + 65536
+    *   = sum(a_i*b_i) + acc (exact modulo 2^32).
+    */
+   nir_def *bias_mask = nir_imm_int(b, 0x80808080U);
+   nir_def *zero = nir_imm_int(b, 0U);
+   nir_def *u = nir_ixor(b, a, bias_mask);
+   nir_def *v = nir_ixor(b, bv, bias_mask);
+   nir_def *su = nir_udot_4x8_uadd(b, u, bias_mask, zero);
+   nir_def *sv = nir_udot_4x8_uadd(b, v, bias_mask, zero);
+   nir_def *dot_uv = nir_udot_4x8_uadd(b, u, v, acc);
+   nir_def *res = nir_iadd_imm(b, nir_isub(b, nir_isub(b, dot_uv, su), sv), 65536U);
+
+   nir_def_rewrite_uses(&alu->def, res);
+   nir_instr_remove(&alu->instr);
+   return true;
+}
+
+static bool
+pco_nir_lower_volcanic_sdot_4x8(nir_shader *nir)
+{
+   return nir_shader_alu_pass(nir, lower_volcanic_sdot_4x8_instr,
+                              nir_metadata_control_flow, NULL);
+}
+
 static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
 {
    const pco_common_data *common = data;
@@ -1437,6 +1478,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                   .may_lower_unaligned_stores_to_atomics = true,
                });
       pco_nir_lower_volcanic_sub32(nir);
+      NIR_PASS(_, nir, pco_nir_lower_volcanic_sdot_4x8);
    }
 
    if (!is_volcanic && data->common.robust_buffer_access) {

@@ -972,7 +972,8 @@ static bool pvr_physical_device_get_properties(
       .integerDotProduct8BitUnsignedAccelerated = false,
       .integerDotProduct8BitSignedAccelerated = false,
       .integerDotProduct8BitMixedSignednessAccelerated = false,
-      .integerDotProduct4x8BitPackedUnsignedAccelerated = false,
+      .integerDotProduct4x8BitPackedUnsignedAccelerated =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC,
       .integerDotProduct4x8BitPackedSignedAccelerated =
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC,
       .integerDotProduct4x8BitPackedMixedSignednessAccelerated = false,

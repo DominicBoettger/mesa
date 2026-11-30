@@ -394,7 +394,7 @@ static void test_volcanic_signed_dot8(pco_ctx *ctx)
    for (unsigned off = 0; off < dw;) {
       unsigned len = pco_volcanic_packet_len(words + off, dw - off);
       if (pco_volcanic_classify_w0(words[off]) == PCO_VOLCANIC_FAM_DOT8) {
-         assert(len == 2 && ((words[off] >> 7) & 3U) == 1);
+         assert(len == 2 && ((words[off] >> 7) & 3U) == 0);
          assert((words[off] & BITFIELD_BIT(6)) != 0); /* No secondary write. */
          assert((words[off] & (BITFIELD_BIT(25) | BITFIELD_BIT(23))) ==
                 BITFIELD_BIT(25)); /* Result sets W0. */
@@ -402,7 +402,7 @@ static void test_volcanic_signed_dot8(pco_ctx *ctx)
       }
       off += len;
    }
-   assert(dots == 1);
+   assert(dots == 3);
    ralloc_free(b.shader);
 }
 

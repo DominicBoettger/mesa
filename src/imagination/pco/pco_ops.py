@@ -566,5 +566,5 @@ O_VOTE = pseudo_op('vote', [OM_EXEC_CND, OM_VOTE_OP], 1, 1)
 O_FSIN = pseudo_op('fsin', OM_ALU, 1, 1)
 O_FCOS = pseudo_op('fcos', OM_ALU, 1, 1)
 
-# Volcanic signed packed byte dot product with a wrapping 32-bit accumulator.
-O_SDOT8 = pseudo_op('sdot8', [OM_EXEC_CND, OM_END], 1, 3)
+# Volcanic unsigned packed byte dot product with a wrapping 32-bit accumulator.
+O_UDOT8 = pseudo_op('udot8', [OM_EXEC_CND, OM_END], 1, 3)

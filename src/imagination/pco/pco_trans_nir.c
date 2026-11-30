@@ -4172,8 +4172,8 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
                           pco_ref_null());
       break;
 
-   case nir_op_sdot_4x8_iadd:
-      instr = pco_sdot8(&tctx->b, dest, src[0], src[1], src[2]);
+   case nir_op_udot_4x8_uadd:
+      instr = pco_udot8(&tctx->b, dest, src[0], src[1], src[2]);
       break;
 
    case nir_op_imad:
