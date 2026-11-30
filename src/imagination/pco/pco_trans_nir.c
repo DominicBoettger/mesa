@@ -1657,6 +1657,7 @@ static pco_instr *trans_get_buffer_size(trans_ctx *tctx,
       fetch_resource_base_reg_packed(common, packed_desc, elem, &stride, NULL, NULL, &is_inline_ubo);
    assert(!is_inline_ubo);
 
+   /* The third descriptor dword holds the exact range in bytes. */
    pco_ref size_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
    size_reg = pco_ref_offset(size_reg, 2);
 
@@ -4169,6 +4170,10 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
                           pco_zero,
                           pco_zero,
                           pco_ref_null());
+      break;
+
+   case nir_op_sdot_4x8_iadd:
+      instr = pco_sdot8(&tctx->b, dest, src[0], src[1], src[2]);
       break;
 
    case nir_op_imad:

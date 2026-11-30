@@ -105,15 +105,28 @@ predicate_offset(nir_builder *b, nir_intrinsic_instr *instr, uint32_t type_sz,
       components = util_last_bit(nir_intrinsic_write_mask(instr));
 
    const uint32_t access_size = components * type_sz;
-   nir_def *max_access_offset =
-      nir_iadd_imm(b, instr->src[offset_src].ssa, access_size - 1);
-   nir_def *valid = nir_ult(b, max_access_offset, size);
+   nir_def *offset = instr->src[offset_src].ssa;
+   nir_def *valid;
+   if (util_is_power_of_two_nonzero(access_size) && nir_intrinsic_has_align_mul(instr) &&
+       nir_intrinsic_align_mul(instr) >= access_size &&
+       nir_intrinsic_align_offset(instr) % access_size == 0) {
+      /* A naturally aligned access fits iff its start is below the last
+       * complete element. Masking the size avoids overflow in the offset.
+       */
+      valid = nir_ult(b, offset, nir_iand_imm(b, size, -access_size));
+   } else {
+      /* Subtract the width so offsets near UINT32_MAX cannot wrap into the
+       * descriptor. Guard the subtraction for short descriptors.
+       */
+      valid = nir_iand(b, nir_uge_imm(b, size, access_size),
+                       nir_uge(b, nir_iadd_imm(b, size, -(int)access_size), offset));
+   }
 
    wrap_in_if(b, instr, valid, false);
 }
 
 static void
-lower_buffer_load(nir_builder *b, nir_intrinsic_instr *instr)
+lower_buffer_load(nir_builder *b, nir_intrinsic_instr *instr, bool predicate)
 {
    uint32_t type_sz = instr->def.bit_size / 8;
    nir_def *size;
@@ -125,7 +138,12 @@ lower_buffer_load(nir_builder *b, nir_intrinsic_instr *instr)
       size = nir_get_ssbo_size(b, 32, index);
    }
 
-   rewrite_offset(b, instr, type_sz, 1, size);
+   if (predicate) {
+      nir_intrinsic_set_access(instr, nir_intrinsic_access(instr) & ~ACCESS_CAN_SPECULATE);
+      predicate_offset(b, instr, type_sz, 1, size);
+   } else {
+      rewrite_offset(b, instr, type_sz, 1, size);
+   }
 }
 
 static void
@@ -263,6 +281,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *instr,
 }
 
 struct pass_opts {
+   bool predicate_loads;
    nir_intrin_filter_cb filter;
    const void *data;
 };
@@ -296,7 +315,7 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *_opts)
 
    case nir_intrinsic_load_ubo:
    case nir_intrinsic_load_ssbo:
-      lower_buffer_load(b, intr);
+      lower_buffer_load(b, intr, opts->predicate_loads);
       return true;
    case nir_intrinsic_store_ssbo:
       lower_buffer_store(b, intr);
@@ -332,5 +351,14 @@ nir_lower_robust_access(nir_shader *s, nir_intrin_filter_cb filter,
                         const void *data)
 {
    struct pass_opts opt = { .filter = filter, .data = data };
+   return nir_shader_intrinsics_pass(s, lower, nir_metadata_none, &opt);
+}
+
+/* Suppress invalid buffer reads, including reads wider than the descriptor. */
+bool
+nir_lower_robust_access_predicated(nir_shader *s, nir_intrin_filter_cb filter,
+                                   const void *data)
+{
+   struct pass_opts opt = { .filter = filter, .data = data, .predicate_loads = true };
    return nir_shader_intrinsics_pass(s, lower, nir_metadata_none, &opt);
 }

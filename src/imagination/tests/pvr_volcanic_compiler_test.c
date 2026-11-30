@@ -363,6 +363,49 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
                                             bool *saw_dma_atom_out,
                                             bool *saw_sr14_out);
 
+static void test_volcanic_signed_dot8(pco_ctx *ctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "volcanic_signed_dot8");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   /* Each lane reads two packed words and an accumulator, then writes the
+    * result to the fourth word of its own record.
+    */
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *base = nir_iadd_imm(&b, nir_ishl_imm(&b, lane, 4), 4096);
+   nir_def *addr = nir_vec2(&b, base, nir_imm_int(&b, 0));
+   nir_def *args = nir_load_global_2x32(&b, 3, 32, addr, .align_mul = 16);
+   nir_def *dot = nir_sdot_4x8_iadd(&b, nir_channel(&b, args, 0),
+                                    nir_channel(&b, args, 1), nir_channel(&b, args, 2));
+   addr = nir_vec2(&b, nir_iadd_imm(&b, base, 12), nir_imm_int(&b, 0));
+   nir_store_global_2x32(&b, dot, addr, .write_mask = 1, .align_mul = 4);
+
+   pco_data data = { 0 };
+   pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+   const uint32_t *words = pco_shader_binary_data(shader);
+   unsigned dw = pco_shader_binary_size(shader) / sizeof(*words);
+   validate_volcanic_binary_stream(words, dw, NULL, NULL, NULL, NULL, NULL);
+   unsigned dots = 0;
+   for (unsigned off = 0; off < dw;) {
+      unsigned len = pco_volcanic_packet_len(words + off, dw - off);
+      if (pco_volcanic_classify_w0(words[off]) == PCO_VOLCANIC_FAM_DOT8) {
+         assert(len == 2 && ((words[off] >> 7) & 3U) == 1);
+         assert((words[off] & BITFIELD_BIT(6)) != 0); /* No secondary write. */
+         assert((words[off] & (BITFIELD_BIT(25) | BITFIELD_BIT(23))) ==
+                BITFIELD_BIT(25)); /* Result sets W0. */
+         dots++;
+      }
+      off += len;
+   }
+   assert(dots == 1);
+   ralloc_free(b.shader);
+}
+
 static void test_volcanic_128wide_shuffle_rotate(pco_ctx *volcanic_ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -3736,6 +3779,7 @@ int main(void)
    pco_ctx *volcanic_ctx = pco_ctx_create(&volcanic_info, &runtime_info, NULL);
    assert(rogue_ctx && volcanic_ctx);
 
+   test_volcanic_signed_dot8(volcanic_ctx);
    test_volcanic_128wide_ballot(volcanic_ctx);
    test_volcanic_128wide_shuffle_rotate(volcanic_ctx);
    test_volcanic_128wide_vote_and_reductions(volcanic_ctx);

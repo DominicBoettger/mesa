@@ -127,6 +127,7 @@ void pco_setup_nir_options(
        */
       out_nir_options->max_samples =
          PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4U);
+      out_nir_options->has_sdot_4x8 = true;
       out_nir_options->lower_bitfield_extract = true;
       out_nir_options->lower_bitfield_extract8 = true;
       out_nir_options->lower_bitfield_extract16 = true;
@@ -1231,6 +1232,9 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
       return true;
 
    case nir_intrinsic_load_ubo: {
+      if (!common->robust_buffer_access)
+         return false;
+
       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
       nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
       assert(load_vk_desc->intrinsic == nir_intrinsic_load_vulkan_descriptor);
@@ -1408,6 +1412,20 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL);
 
    if (is_volcanic) {
+      if (data->common.robust_buffer_access ||
+          (nir->info.stage == MESA_SHADER_COMPUTE &&
+           nir->info.shared_size >= 4096)) {
+         /* Tiled compute can fetch beyond the logical matrix dimensions.
+          * Guard the original access before widening subword loads to
+          * dwords so a halfword at the end of a descriptor stays readable.
+          * The widened fetch stays within the page-aligned buffer backing.
+          */
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_lower_robust_access_predicated, robustness_filter,
+                  &data->common);
+      }
+
       NIR_PASS(_,
                nir,
                nir_lower_mem_access_bit_sizes,
@@ -1421,7 +1439,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       pco_nir_lower_volcanic_sub32(nir);
    }
 
-   if (data->common.robust_buffer_access) {
+   if (!is_volcanic && data->common.robust_buffer_access) {
       NIR_PASS(_,
                nir,
                nir_lower_robust_access,

@@ -304,7 +304,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderCullDistance = true,
       .shaderFloat64 = false,
       .shaderInt64 = false,
-      .shaderInt16 = false,
+      .shaderInt16 = is_volcanic,
       .shaderResourceResidency = false,
       .shaderResourceMinLod = false,
       .sparseBinding = false,
@@ -973,7 +973,8 @@ static bool pvr_physical_device_get_properties(
       .integerDotProduct8BitSignedAccelerated = false,
       .integerDotProduct8BitMixedSignednessAccelerated = false,
       .integerDotProduct4x8BitPackedUnsignedAccelerated = false,
-      .integerDotProduct4x8BitPackedSignedAccelerated = false,
+      .integerDotProduct4x8BitPackedSignedAccelerated =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC,
       .integerDotProduct4x8BitPackedMixedSignednessAccelerated = false,
       .integerDotProduct16BitUnsignedAccelerated = false,
       .integerDotProduct16BitSignedAccelerated = false,

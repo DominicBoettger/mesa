@@ -3462,8 +3462,13 @@ static bool vemit_int_mul_or_mad_ext(struct vemit_ctx *vc,
                                      bool c_abs)
 {
    uint32_t dummy;
+   /* Keep constants on the src2 port when writing TEMP. */
+   bool swap_constant = dst.bank == PCO_VOLCANIC_BANK_TEMP &&
+                        a.bank == PCO_VOLCANIC_BANK_SC &&
+                        b.bank != PCO_VOLCANIC_BANK_SC;
    if (b_u8_elem < 0 &&
-       !vslot_encode(int_src2_ranges, ARRAY_SIZE(int_src2_ranges), b, &dummy)) {
+       (swap_constant ||
+        !vslot_encode(int_src2_ranges, ARRAY_SIZE(int_src2_ranges), b, &dummy))) {
       if (vslot_encode(int_src2_ranges, ARRAY_SIZE(int_src2_ranges), a, &dummy)) {
          struct pco_volcanic_reg tr = a; a = b; b = tr;
          bool tn = a_neg; a_neg = b_neg; b_neg = tn;
@@ -3472,6 +3477,12 @@ static bool vemit_int_mul_or_mad_ext(struct vemit_ctx *vc,
          if (!vemit_stage_src(vc, cc, int_src2_ranges, ARRAY_SIZE(int_src2_ranges), &b))
             return false;
       }
+   }
+   if (dst.bank == PCO_VOLCANIC_BANK_TEMP && a.bank == PCO_VOLCANIC_BANK_SC) {
+      struct pco_volcanic_reg tmp;
+      if (!vemit_alloc_scratch_temp(vc, &tmp) || !vemit_bit_mov(vc, cc, tmp, a))
+         return false;
+      a = tmp;
    }
    if (!vemit_stage_int32_src0(vc, cc, &a))
       return false;
@@ -5708,6 +5719,53 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
                return false;
          }
       }
+      break;
+   }
+
+   case PCO_OP_SDOT8: {
+      struct pco_volcanic_reg dst, src;
+      uint32_t d, s[3];
+      if (!vmap_ref(vc, instr->dest[0], &dst) ||
+          !vslot_encode(fop_dst0_ranges, ARRAY_SIZE(fop_dst0_ranges), dst, &d))
+         return false;
+
+      int shared_index = -1;
+      for (unsigned i = 0; i < ARRAY_SIZE(s); i++) {
+         if (!vmap_ref(vc, instr->src[i], &src) ||
+             !vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &src))
+            return false;
+         /* A packet can read only one distinct shared register. */
+         if (src.bank == PCO_VOLCANIC_BANK_SH) {
+            if (shared_index < 0)
+               shared_index = src.index;
+            else if (shared_index != src.index) {
+               struct pco_volcanic_reg tmp;
+               if (!vemit_alloc_scratch_temp(vc, &tmp) ||
+                   !vemit_bit_mov(vc, cc, tmp, src))
+                  return false;
+               src = tmp;
+            }
+         }
+         if (!vslot_encode(fop_src_ranges, ARRAY_SIZE(fop_src_ranges), src, &s[i]))
+            return false;
+      }
+
+      /* Drain an incoming wait before DOT8. This leaves its third (wait)
+       * word implicit and lets the result use W0 on every path.
+       */
+      if (vc->active_wf &&
+          !vemit_ctrl(vc, (struct pco_volcanic_ctrl){ .op = PCO_VOLCANIC_CTRL_NOP }))
+         return false;
+      uint32_t words[4] = {
+         0x18U | BITFIELD_BIT(6) | BITFIELD_BIT(7) | ((uint32_t)cc << 9) |
+            (d << 11) | BITFIELD_BIT(25) | ((s[0] & 31U) << 26),
+         (s[0] >> 5) | (s[1] << 6) | (s[2] << 17),
+      };
+      uint32_t packet[4];
+      unsigned len = pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_DOT8, words, 2U, packet);
+      if (!vemit_append_words(vc, packet, len))
+         return false;
+      vc->active_wf = 1U;
       break;
    }
 
