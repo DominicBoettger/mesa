@@ -7,9 +7,11 @@
 #include <assert.h>
 #include <dlfcn.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 /*
@@ -133,8 +135,73 @@ static const uint32_t frag_spv[88] = {
    PFN_##fn p_##fn = (PFN_##fn)p_vkGetDeviceProcAddr(device, #fn); \
    assert(p_##fn != NULL)
 
+static void check_compute_packets(FILE *log, bool keep_fence)
+{
+   enum {
+      PDS_SEQ_DEP = 1u << 27,
+      SHARED_LOAD = 2,
+      PDS_FENCE = 4,
+      TERMINATE = 6,
+      USC_DRAIN = 10,
+   };
+   char buf[1024];
+   unsigned dispatches = 0, checked_pairs = 0, checked_tails = 0;
+   while (fgets(buf, sizeof(buf), log)) {
+      char *count = strstr(buf, " dispatches=");
+      if (count) {
+         dispatches = strtoul(count + strlen(" dispatches="), NULL, 10);
+         continue;
+      }
+      char *payload = strstr(buf, "   cdm_cs(");
+      if (!payload || (dispatches != 1 && dispatches != 2))
+         continue;
+
+      char *cursor = strchr(payload, ':');
+      assert(cursor);
+      cursor++;
+      uint32_t words[64];
+      unsigned n = 0;
+      while (n < 64) {
+         char *end;
+         unsigned long word = strtoul(cursor, &end, 16);
+         if (end == cursor)
+            break;
+         words[n++] = word;
+         cursor = end;
+      }
+
+      /* First shared load, dispatch, then the USC drain on every cluster. */
+      assert(n >= 40 && !(words[0] & PDS_SEQ_DEP));
+      assert((words[1] & 0xfu) == SHARED_LOAD);
+      assert((words[9] & 0xfu) == 0u);
+      assert((words[17] & 0xfu) == USC_DRAIN);
+      if (dispatches == 1) {
+         assert(n == (keep_fence ? 56 : 40));
+         assert((words[24] & PDS_SEQ_DEP) && (words[25] & 0xfu) == PDS_FENCE);
+         assert((words[n - 7] & 0xfu) == TERMINATE);
+         checked_tails++;
+      } else {
+         unsigned load = 24;
+         if (keep_fence) {
+            assert((words[24] & PDS_SEQ_DEP) && (words[25] & 0xfu) == PDS_FENCE);
+            load += 8;
+         }
+         assert(n >= load + 16);
+         assert(!!(words[load] & PDS_SEQ_DEP) == !keep_fence);
+         assert((words[load + 1] & 0xfu) == SHARED_LOAD);
+         assert((words[load + 9] & 0xfu) == 0u);
+         checked_pairs++;
+      }
+   }
+   assert(checked_pairs == 2 && checked_tails == 1);
+}
+
 int main(void)
 {
+   const char *keep = getenv("PVR_VOLCANIC_KEEP_PDS_FENCE");
+   const bool keep_fence = !(keep && strcmp(keep, "0") == 0);
+   assert(setenv("PVR_DEBUG", "cs", 1) == 0);
+
    void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
    if (!vk_lib) {
       fprintf(stderr, "FAIL: dlopen(libvulkan.so.1): %s\n", dlerror());
@@ -204,12 +271,36 @@ int main(void)
          assert(sg_ctrl.maxComputeWorkgroupSubgroups == 4U);
          assert(props2.properties.limits.maxComputeWorkGroupInvocations ==
                 512U);
+         assert(props2.properties.limits.maxComputeSharedMemorySize ==
+                32768U);
+         assert(props2.properties.limits.maxStorageBufferRange >=
+                (256U * 1024U * 1024U));
          assert(props2.properties.limits.maxImageDimension2D == 32768U);
          assert(props2.properties.limits.maxFramebufferWidth == 32768U);
-         printf("Enumerated Volcanic device: %s (subgroupSize=%u, maxInvoc=%u)\n",
+
+         LOAD_INST(vkGetPhysicalDeviceFeatures2);
+         VkPhysicalDeviceVulkan12Features feat12 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+         };
+         VkPhysicalDeviceVulkan11Features feat11 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+            .pNext = &feat12,
+         };
+         VkPhysicalDeviceFeatures2 feat2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &feat11,
+         };
+         p_vkGetPhysicalDeviceFeatures2(pdev, &feat2);
+         assert(feat11.storageBuffer16BitAccess == VK_TRUE);
+         assert(feat12.storageBuffer8BitAccess == VK_TRUE);
+         assert(feat12.shaderFloat16 == VK_FALSE);
+         assert(feat12.shaderInt8 == VK_TRUE);
+
+         printf("Enumerated Volcanic device: %s (subgroupSize=%u, maxInvoc=%u, maxSSBO=%u)\n",
                 props2.properties.deviceName,
                 sg.subgroupSize,
-                props2.properties.limits.maxComputeWorkGroupInvocations);
+                props2.properties.limits.maxComputeWorkGroupInvocations,
+                props2.properties.limits.maxStorageBufferRange);
          break;
       }
    }
@@ -277,11 +368,16 @@ int main(void)
    LOAD_DEV(vkCmdBindPipeline);
    LOAD_DEV(vkCmdBindDescriptorSets);
    LOAD_DEV(vkCmdDispatch);
+   LOAD_DEV(vkCmdPipelineBarrier);
+   LOAD_DEV(vkCmdFillBuffer);
+   LOAD_DEV(vkCmdCopyBuffer);
    LOAD_DEV(vkCmdBeginRenderPass);
    LOAD_DEV(vkCmdDraw);
    LOAD_DEV(vkCmdEndRenderPass);
    LOAD_DEV(vkCreateFence);
    LOAD_DEV(vkDestroyFence);
+   LOAD_DEV(vkCreateSemaphore);
+   LOAD_DEV(vkDestroySemaphore);
    LOAD_DEV(vkQueueSubmit);
    LOAD_DEV(vkWaitForFences);
    LOAD_DEV(vkQueueWaitIdle);
@@ -295,7 +391,9 @@ int main(void)
    const VkBufferCreateInfo buf_ci = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = 4096,
-      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
    };
    res = p_vkCreateBuffer(device, &buf_ci, NULL, &buf);
@@ -630,6 +728,14 @@ int main(void)
    res = p_vkBeginCommandBuffer(cmd, &begin_info);
    assert(res == VK_SUCCESS);
 
+   p_vkCmdFillBuffer(cmd, buf, 0, 2048, 0x12345678u);
+   const VkBufferCopy copy_region = {
+      .srcOffset = 0,
+      .dstOffset = 2048,
+      .size = 2048,
+   };
+   p_vkCmdCopyBuffer(cmd, buf, buf, 1, &copy_region);
+
    p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
    p_vkCmdBindDescriptorSets(cmd,
                              VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -658,6 +764,49 @@ int main(void)
    res = p_vkEndCommandBuffer(cmd);
    assert(res == VK_SUCCESS);
 
+   /* A pipeline barrier at the end of a compute stream already contains
+    * the USC drain and PDS fence. Only the terminate block follows it.
+    */
+   VkCommandBuffer tail_cmd = VK_NULL_HANDLE;
+   res = p_vkAllocateCommandBuffers(device, &cb_alloc, &tail_cmd);
+   assert(res == VK_SUCCESS);
+   res = p_vkBeginCommandBuffer(tail_cmd, &begin_info);
+   assert(res == VK_SUCCESS);
+   p_vkCmdBindPipeline(tail_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+   p_vkCmdBindDescriptorSets(tail_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, playout,
+                             0, 1, &dset, 0, NULL);
+   p_vkCmdDispatch(tail_cmd, 8, 1, 1);
+   const VkMemoryBarrier barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+   };
+   p_vkCmdPipelineBarrier(tail_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,
+                          0, NULL, 0, NULL);
+   res = p_vkEndCommandBuffer(tail_cmd);
+   assert(res == VK_SUCCESS);
+
+   /* Check both implicit and explicit ordering between shared loads. */
+   VkCommandBuffer pairs[2];
+   for (unsigned i = 0; i < 2; i++) {
+      res = p_vkAllocateCommandBuffers(device, &cb_alloc, &pairs[i]);
+      assert(res == VK_SUCCESS);
+      res = p_vkBeginCommandBuffer(pairs[i], &begin_info);
+      assert(res == VK_SUCCESS);
+      p_vkCmdBindPipeline(pairs[i], VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+      p_vkCmdBindDescriptorSets(pairs[i], VK_PIPELINE_BIND_POINT_COMPUTE,
+                                playout, 0, 1, &dset, 0, NULL);
+      p_vkCmdDispatch(pairs[i], 8, 1, 1);
+      if (i == 1)
+         p_vkCmdPipelineBarrier(pairs[i], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                &barrier, 0, NULL, 0, NULL);
+      p_vkCmdDispatch(pairs[i], 8, 1, 1);
+      res = p_vkEndCommandBuffer(pairs[i]);
+      assert(res == VK_SUCCESS);
+   }
+
    const VkFenceCreateInfo fence_ci = {
       .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
    };
@@ -665,12 +814,45 @@ int main(void)
    res = p_vkCreateFence(device, &fence_ci, NULL, &fence);
    assert(res == VK_SUCCESS);
 
+   const VkSemaphoreCreateInfo sem_ci = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+   };
+   VkSemaphore sem_sig = VK_NULL_HANDLE;
+   res = p_vkCreateSemaphore(device, &sem_ci, NULL, &sem_sig);
+   assert(res == VK_SUCCESS);
+
+   const VkCommandBuffer commands[] = { cmd, tail_cmd, pairs[0], pairs[1] };
    const VkSubmitInfo submit_info = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-      .commandBufferCount = 1,
-      .pCommandBuffers = &cmd,
+      .commandBufferCount = sizeof(commands) / sizeof(commands[0]),
+      .pCommandBuffers = commands,
+      .signalSemaphoreCount = 1,
+      .pSignalSemaphores = &sem_sig,
    };
+   FILE *packets = tmpfile();
+   assert(packets);
+   fflush(stderr);
+   int stderr_fd = dup(STDERR_FILENO);
+   assert(stderr_fd >= 0 && dup2(fileno(packets), STDERR_FILENO) >= 0);
    res = p_vkQueueSubmit(queue, 1, &submit_info, fence);
+   fflush(stderr);
+   assert(dup2(stderr_fd, STDERR_FILENO) >= 0);
+   close(stderr_fd);
+   assert(res == VK_SUCCESS);
+   rewind(packets);
+   check_compute_packets(packets, keep_fence);
+   fclose(packets);
+
+   /* Verify wait-semaphore forwarding on an empty submit (external sync_fd path). */
+   const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+   const VkSubmitInfo wait_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .waitSemaphoreCount = 1,
+      .pWaitSemaphores = &sem_sig,
+      .pWaitDstStageMask = &wait_stage,
+      .commandBufferCount = 0,
+   };
+   res = p_vkQueueSubmit(queue, 1, &wait_submit, VK_NULL_HANDLE);
    assert(res == VK_SUCCESS);
 
    res = p_vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
@@ -679,6 +861,7 @@ int main(void)
    assert(res == VK_SUCCESS);
 
    /* Clean teardown. */
+   p_vkDestroySemaphore(device, sem_sig, NULL);
    p_vkDestroyFence(device, fence, NULL);
    p_vkDestroyCommandPool(device, cpool, NULL);
    p_vkDestroyPipeline(device, gfx_pipe, NULL);

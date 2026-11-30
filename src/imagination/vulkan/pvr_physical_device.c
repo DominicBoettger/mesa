@@ -122,9 +122,15 @@ void pvr_physical_device_free_pipeline_cache(
 }
 
 static void pvr_physical_device_get_supported_extensions(
-   struct vk_device_extension_table *extensions, struct pvr_instance* instance)
+   const struct pvr_device_info *const dev_info,
+   struct vk_device_extension_table *extensions,
+   struct pvr_instance *instance)
 {
+   const bool is_volcanic = dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+
    *extensions = (struct vk_device_extension_table){
+      .KHR_16bit_storage = is_volcanic,
+      .KHR_8bit_storage = is_volcanic,
       .KHR_bind_memory2 = true,
       .KHR_buffer_device_address = false,
       .KHR_copy_commands2 = true,
@@ -174,6 +180,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_shader_expect_assume = true,
       .KHR_shader_float_controls = true,
       .KHR_shader_float_controls2 = true,
+      .KHR_shader_float16_int8 = is_volcanic,
       .KHR_shader_fma = true,
       .KHR_shader_integer_dot_product = true,
       .KHR_shader_non_semantic_info = true,
@@ -252,6 +259,8 @@ static void pvr_physical_device_get_supported_features(
    const struct pvr_device_info *const dev_info,
    struct vk_features *const features)
 {
+   const bool is_volcanic = dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+
    *features = (struct vk_features){
       /* Vulkan 1.0 */
       .robustBufferAccess = true,
@@ -311,8 +320,8 @@ static void pvr_physical_device_get_supported_features(
       .inheritedQueries = false,
 
       /* Vulkan 1.1 */
-      .storageBuffer16BitAccess = false,
-      .uniformAndStorageBuffer16BitAccess = false,
+      .storageBuffer16BitAccess = is_volcanic,
+      .uniformAndStorageBuffer16BitAccess = is_volcanic,
       .storagePushConstant16 = false,
       .storageInputOutput16 = false,
       .variablePointers = false,
@@ -322,13 +331,13 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.2 */
       .samplerMirrorClampToEdge = true,
       .drawIndirectCount = false,
-      .storageBuffer8BitAccess = false,
-      .uniformAndStorageBuffer8BitAccess = false,
+      .storageBuffer8BitAccess = is_volcanic,
+      .uniformAndStorageBuffer8BitAccess = is_volcanic,
       .storagePushConstant8 = false,
       .shaderBufferInt64Atomics = false,
       .shaderSharedInt64Atomics = false,
       .shaderFloat16 = false,
-      .shaderInt8 = false,
+      .shaderInt8 = is_volcanic,
       .descriptorIndexing = false,
       .shaderInputAttachmentArrayDynamicIndexing = true,
       .shaderUniformTexelBufferArrayDynamicIndexing = true,
@@ -557,8 +566,8 @@ static void pvr_physical_device_get_supported_features(
       /* VK_KHR_workgroup_memory_explicit_layout */
       .workgroupMemoryExplicitLayout = true,
       .workgroupMemoryExplicitLayoutScalarBlockLayout = true,
-      .workgroupMemoryExplicitLayout8BitAccess = false,
-      .workgroupMemoryExplicitLayout16BitAccess = false,
+      .workgroupMemoryExplicitLayout8BitAccess = is_volcanic,
+      .workgroupMemoryExplicitLayout16BitAccess = is_volcanic,
 
       /* Vulkan 1.3 / VK_KHR_zero_initialize_workgroup_memory */
       .shaderZeroInitializeWorkgroupMemory = true,
@@ -697,7 +706,10 @@ static bool pvr_physical_device_get_properties(
       .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
       .maxTexelBufferElements = 64U * 1024U,
       .maxUniformBufferRange = 16U * 1024U,
-      .maxStorageBufferRange = 128U * 1024U * 1024U,
+      .maxStorageBufferRange =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? (uint32_t)MIN2(max_memory_alloc_size, 0x80000000ULL)
+            : 128U * 1024U * 1024U,
       .maxPushConstantsSize = 128U,
       .maxMemoryAllocationCount = 4096U,
       .maxSamplerAllocationCount = 4000U,
@@ -753,7 +765,9 @@ static bool pvr_physical_device_get_properties(
       .maxFragmentCombinedOutputResources = 4U,
 
       /* Compute Shader Limits */
-      .maxComputeSharedMemorySize = 16U * 1024U,
+      .maxComputeSharedMemorySize =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (32U * 1024U)
+                                                          : (16U * 1024U),
       .maxComputeWorkGroupCount = {
          [0] = (64U * 1024U) - 1,
          [1] = (64U * 1024U) - 1,
@@ -842,15 +856,23 @@ static bool pvr_physical_device_get_properties(
       /* Vulkan 1.1 */
       .subgroupSize = subgroup_size,
       .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
-      .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT |
-                                     VK_SUBGROUP_FEATURE_VOTE_BIT |
-                                     VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
-                                     VK_SUBGROUP_FEATURE_BALLOT_BIT |
-                                     VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
-                                     VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
-                                     VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
-                                     VK_SUBGROUP_FEATURE_ROTATE_BIT |
-                                     VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT,
+      /* Volcanic does not implement Rogue SETL/SAVL first-active-lane link
+       * election; advertise only BASIC_BIT until native Volcanic subgroup
+       * reduction/ballot lowering is verified so compute apps use shared-mem
+       * tree reductions instead of serialized first_invocation loops.
+       */
+      .subgroupSupportedOperations =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? VK_SUBGROUP_FEATURE_BASIC_BIT
+            : (VK_SUBGROUP_FEATURE_BASIC_BIT |
+               VK_SUBGROUP_FEATURE_VOTE_BIT |
+               VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+               VK_SUBGROUP_FEATURE_BALLOT_BIT |
+               VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+               VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
+               VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
+               VK_SUBGROUP_FEATURE_ROTATE_BIT |
+               VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT),
       .subgroupQuadOperationsInAllStages = false,
       .protectedNoFault = false,
 
@@ -1290,7 +1312,9 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    pdevice->memory.memoryTypes[0].heapIndex = 0;
 
-   pvr_physical_device_get_supported_extensions(&supported_extensions, instance);
+   pvr_physical_device_get_supported_extensions(&pdevice->dev_info,
+                                                &supported_extensions,
+                                                instance);
    pvr_physical_device_get_supported_features(&pdevice->dev_info,
                                               &supported_features);
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {

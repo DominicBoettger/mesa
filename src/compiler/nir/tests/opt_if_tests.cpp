@@ -75,6 +75,34 @@ TEST_F(nir_opt_if_test, opt_if_simplification)
    ASSERT_TRUE(exec_list_is_empty((&nir_if_first_else_block(nif)->instr_list)));
 }
 
+TEST_F(nir_opt_if_test, unsigned_partial_tile)
+{
+   nir_def *bound = nir_load_local_invocation_index(b);
+   nir_if *inner[3];
+   nir_intrinsic_instr *store[3];
+   for (unsigned i = 0; i < 3; i++) {
+      nir_def *end = nir_iadd_imm(b, in_def, i + 1);
+      nir_push_if(b, nir_uge(b, bound, end));
+      nir_store_var(b, out_var, end, 1);
+      nir_push_else(b, NULL);
+      inner[i] = nir_push_if(b, nir_ult(b, in_def, bound));
+      nir_store_var(b, out_var, nir_isub(b, bound, in_def), 1);
+      store[i] = nir_instr_as_intrinsic(nir_block_last_instr(nir_if_first_then_block(inner[i])));
+      nir_push_else(b, NULL);
+      nir_store_var(b, out_var, in_def, 1);
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+   }
+
+   ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+   nir_validate_shader(b->shader, NULL);
+   ASSERT_TRUE(nir_src_is_const(inner[0]->condition));
+   EXPECT_FALSE(nir_src_as_bool(inner[0]->condition));
+   ASSERT_TRUE(nir_src_is_const(store[1]->src[1]));
+   EXPECT_EQ(nir_src_as_uint(store[1]->src[1]), 1u);
+   EXPECT_FALSE(nir_src_is_const(store[2]->src[1]));
+}
+
 TEST_F(nir_opt_if_test, opt_if_simplification_single_source_phi_after_if)
 {
    /* Tests that opt_if_simplification correctly handles single-source

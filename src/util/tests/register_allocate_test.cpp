@@ -279,3 +279,40 @@ TEST_F(ra_test, serialization_roundtrip)
    blob_finish(&blob);
 }
 
+TEST_F(ra_test, adjacency_bit_index_64bit)
+{
+   /* Node index 92683 has bit offset 92683 * 92682 / 2 = 4295022663
+    * (0x10000d847), whose 32-bit truncation (55367) collides with the
+    * adjacency bit for pair (333, 89): 333 * 332 / 2 + 89 = 55367.
+    */
+   const unsigned high_node = 92683;
+   const unsigned low_a = 333;
+   const unsigned low_b = 89;
+
+   struct ra_regs *regs = ra_alloc_reg_set(mem_ctx, 2, false);
+   struct ra_class *c = ra_alloc_contig_reg_class(regs, 1);
+   ra_class_add_reg(c, 0);
+   ra_class_add_reg(c, 1);
+   ra_set_finalize(regs, NULL);
+
+   struct ra_graph *g = ra_alloc_interference_graph(regs, high_node + 1);
+   ralloc_steal(mem_ctx, g);
+   for (unsigned i = 0; i <= high_node; i++)
+      ra_set_node_class(g, i, c);
+
+   ra_add_node_interference(g, high_node, 0);
+   ra_add_node_interference(g, low_a, low_b);
+   ra_set_node_reg(g, low_b, 0);
+   ra_set_node_reg(g, 0, 0);
+
+   ASSERT_TRUE(ra_allocate(g));
+   EXPECT_NE(ra_get_node_reg(g, low_a), ra_get_node_reg(g, low_b));
+   EXPECT_NE(ra_get_node_reg(g, high_node), ra_get_node_reg(g, 0));
+
+   /* Verify clearing the high-index edge does not clobber the low-index bit. */
+   ra_reset_node_interference(g, high_node);
+   ra_add_node_interference(g, low_a, low_b);
+   ASSERT_TRUE(ra_allocate(g));
+   EXPECT_NE(ra_get_node_reg(g, low_a), ra_get_node_reg(g, low_b));
+}
+

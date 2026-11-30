@@ -34,6 +34,7 @@
 
 /** Live range of an SSA variable. */
 struct live_range {
+   unsigned channels;
    unsigned start;
    unsigned end;
 };
@@ -458,6 +459,60 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
    pco_index(func->parent_shader, false);
 }
 
+struct dma_addr_preferences {
+   BITSET_WORD *nodes;
+   unsigned temp_count;
+   unsigned reg_count;
+   unsigned temp_offset;
+};
+
+static unsigned select_dma_addr_reg(unsigned node, BITSET_WORD *available,
+                                    void *data, UNUSED bool optimistic)
+{
+   const struct dma_addr_preferences *prefs = data;
+   const unsigned first = __bitset_ffs(available, BITSET_WORDS(prefs->reg_count)) - 1U;
+   if (BITSET_TEST(prefs->nodes, node)) {
+      const unsigned aligned = ALIGN_POT(first + prefs->temp_offset, 4U) - prefs->temp_offset;
+      if (aligned < prefs->temp_count && BITSET_TEST(available, aligned))
+         return aligned;
+   }
+   return first;
+}
+
+/* The Volcanic encoder may need an aligned TEMP pair and scalar staging
+ * registers for a single instruction. Both inputs and outputs are occupied
+ * during that expansion. Include the endpoints of the allocator's ranges.
+ */
+static void record_live_temps(pco_func *func, struct ra_graph *graph,
+                              const struct live_range *ranges, unsigned count)
+{
+   pco_foreach_instr_in_func(instr, func) {
+      pco_foreach_instr_dest(pdest, instr) {
+         if (pco_ref_is_temp(*pdest) || pco_ref_is_idx_reg(*pdest))
+            return;
+      }
+      pco_foreach_instr_src(psrc, instr) {
+         if (pco_ref_is_temp(*psrc) || pco_ref_is_idx_reg(*psrc))
+            return;
+      }
+   }
+
+   const unsigned length = func->next_instr;
+   unsigned *bounds = rzalloc_array_size(graph, sizeof(*bounds), length);
+   for (unsigned v = 0; v < count; v++) {
+      const struct live_range *r = &ranges[v];
+      if (r->start == ~0U)
+         continue;
+      unsigned bound = ra_get_node_reg(graph, v) + r->channels;
+      assert(r->end < length);
+      for (unsigned i = r->start; i <= r->end; i++)
+         bounds[i] = MAX2(bounds[i], bound);
+   }
+
+   pco_foreach_instr_in_func(instr, func)
+      instr->live_temps = bounds[instr->index];
+}
+
 /**
  * \brief Performs register allocation on a function.
  *
@@ -641,6 +696,34 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    struct ra_graph *ra_graph = ra_alloc_interference_graph(ra_regs, num_vars);
    ralloc_steal(ra_regs, ra_graph);
 
+   struct dma_addr_preferences prefs = {
+      .temp_count = ctx->allocable_temps,
+      .reg_count = ctx->allocable_temps + ctx->allocable_vtxins,
+      .temp_offset = ctx->temp_alloc_offset,
+   };
+   const pco_shader *shader = func->parent_shader;
+   if (shader->ctx->dev_info &&
+       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       shader->stage == MESA_SHADER_COMPUTE && shader->data.cs.global_shmem) {
+      /* A TEMP DMA base is quad-aligned. Prefer the nearest available quad
+       * before falling back to the encoder's address-pair copies.
+       */
+      prefs.nodes = rzalloc_array_size(ra_regs, sizeof(*prefs.nodes), BITSET_WORDS(num_vars));
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op != PCO_OP_LD && instr->op != PCO_OP_ST32)
+            continue;
+         pco_ref addr = instr->src[instr->op == PCO_OP_LD ? 2 : 3];
+         if (!pco_ref_is_ssa(addr))
+            continue;
+         const struct vec_override *override = _mesa_hash_table_u64_search(overrides, addr.val);
+         if (!override || !(override->offset & 3U))
+            BITSET_SET(prefs.nodes, override ? override->ref.val : addr.val);
+      }
+      ra_set_select_reg_callback(ra_graph, select_dma_addr_reg, &prefs);
+   }
+
+   bool vreg_read_before_definition = false;
+
    /* Allocate and calculate live ranges. */
    struct live_range *live_ranges =
       rzalloc_array_size(ra_regs, sizeof(*live_ranges), num_vars);
@@ -657,6 +740,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          if (override)
             dest = override->ref;
 
+         live_ranges[dest.val].channels = pco_ref_get_chans(dest);
          live_ranges[dest.val].start =
             MIN2(live_ranges[dest.val].start, instr->index);
 
@@ -690,6 +774,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          /* Place vregs after ssa vars. */
          dest.val += num_ssas;
 
+         live_ranges[dest.val].channels = pco_ref_get_chans(dest);
          live_ranges[dest.val].start =
             MIN2(live_ranges[dest.val].start, instr->index);
 
@@ -707,6 +792,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
          /* Place vregs after ssa vars. */
          src.val += num_ssas;
+         vreg_read_before_definition |= live_ranges[src.val].start == ~0U;
 
          live_ranges[src.val].end =
             MAX2(live_ranges[src.val].end, instr->index);
@@ -793,9 +879,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
    /* Build interference graph from overlapping live ranges. */
    for (unsigned var0 = 0; var0 < num_vars; ++var0) {
+      if (live_ranges[var0].start == ~0U)
+         continue;
+
       for (unsigned var1 = var0 + 1; var1 < num_vars; ++var1) {
          /* If the live ranges overlap, the register nodes interfere. */
-         if ((live_ranges[var0].start != ~0U && live_ranges[var1].end != ~0U) &&
+         if (live_ranges[var1].start != ~0U &&
              !(live_ranges[var0].start >= live_ranges[var1].end ||
                live_ranges[var1].start >= live_ranges[var0].end)) {
             ra_add_node_interference(ra_graph, var0, var1);
@@ -898,6 +987,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          printf("\n");
       }
    }
+
+   if (prefs.nodes && !ctx->temp_alloc_offset && !ctx->allocable_vtxins &&
+       !vreg_read_before_definition)
+      record_live_temps(func, ra_graph, live_ranges, num_ssas + num_vregs);
 
    /* Replace vars with allocated registers. */
    unsigned temps = 0;
@@ -1146,6 +1239,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 static unsigned pco_max_wg_temps(const pco_ctx *ctx,
                                  unsigned temps,
                                  unsigned wg_size,
+                                 unsigned vtxins,
                                  bool has_barrier)
 {
    const struct pvr_device_info *dev_info = ctx->dev_info;
@@ -1161,15 +1255,33 @@ static unsigned pco_max_wg_temps(const pco_ctx *ctx,
       wg_size = volcanic_get_compute_max_work_group_invocations(dev_info);
 
    if (wg_size > max_instances && has_barrier) {
+      /* Volcanic slots are max_instances wide (128 on DXT-48-1536 vs 32 on
+       * Rogue), so per-cluster usable Unified Store registers scale down by
+       * (max_instances / ROGUE_MAX_INSTANCES_PER_TASK). Every slot in a
+       * multi-slot barrier workgroup must fit concurrently in USRM alongside
+       * its vertex inputs and Volcanic quad-aligned scratch pair, or N-1 slots
+       * stall at CTRL.WGBARRIER waiting on the starved Nth slot.
+       */
       unsigned slots_per_wg = DIV_ROUND_UP(wg_size, max_instances);
       unsigned min_attr_lines = rogue_get_min_attr_in_usrm_lines(dev_info);
-      unsigned lines_per_slot = min_attr_lines / (slots_per_wg + 1U);
-      unsigned max_allocs =
-         lines_per_slot != 0U
-            ? lines_per_slot * ROGUE_USRM_LINE_SIZE
-            : (min_attr_lines * ROGUE_USRM_LINE_SIZE) / (slots_per_wg + 1U);
+      unsigned width_scale =
+         MAX2(max_instances / ROGUE_MAX_INSTANCES_PER_TASK, 1U);
+      unsigned usable_regs =
+         (min_attr_lines * ROGUE_USRM_LINE_SIZE *
+          ROGUE_USRM_GRANULARITY_IN_REGISTERS) /
+         width_scale;
+      unsigned vtxins_aligned = ALIGN_POT(MAX2(vtxins, 4U), 8U);
+      unsigned slot_budget = usable_regs / slots_per_wg;
+      unsigned temp_usrm_budget =
+         slot_budget > vtxins_aligned
+            ? ((slot_budget - vtxins_aligned) & ~7U)
+            : 16U;
+      /* Reserve 4 regs below the 8-reg USRM temp ceiling so the backend's
+       * quad-aligned scratch pair (base = (temps + 3) & ~3, final = base + 2)
+       * stays within temp_usrm_budget after 8-reg USRM alignment.
+       */
       unsigned max_temps_for_barrier =
-         max_allocs * ROGUE_USRM_GRANULARITY_IN_REGISTERS;
+         temp_usrm_budget > 20U ? (temp_usrm_budget - 4U) : 16U;
 
       temps = MIN2(temps, max_temps_for_barrier);
    }
@@ -1227,6 +1339,7 @@ bool pco_ra(pco_shader *shader)
       max_temps = pco_max_wg_temps(shader->ctx,
                                    max_temps,
                                    wg_size,
+                                   shader->data.common.vtxins,
                                    shader->data.common.uses.barriers);
       if (max_temps <= opt_temps)
          alloc_max |= true;

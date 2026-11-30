@@ -76,9 +76,17 @@ struct pvr_volcanic_pipeline {
          uint32_t usc_shareds;
          uint32_t entry_offset;
          bool has_workgroup_id;
+         bool global_shmem;
+         bool uses_barriers;
+         uint32_t global_shmem_sh_start;
 
          uint32_t desc_set_used_mask;
          pco_range desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
+         pco_range push_consts_range;
+         pco_range num_workgroups_range;
+         uint32_t const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
+         uint32_t const_pool_count;
+         uint32_t const_pool_sh_start;
 
          uint8_t *binary_copy;
          uint32_t binary_size;
@@ -276,7 +284,15 @@ struct pvr_volcanic_sub_cmd {
    uint32_t draw_count;
    uint32_t num_shared_regs;
    bool uses_barrier;
+   bool last_was_fence;
+   bool barrier_pending;
    bool cdm_terminated;
+
+   /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
+   enum pvr_event_type event_type;
+   struct pvr_event *event;
+   struct pvr_event **wait_events;
+   uint32_t wait_event_count;
 
    /* Volcanic graphics DCE / PPP / PBE / ISP state tracking */
    struct pvr_bo *dce_handle_bo;
@@ -290,6 +306,11 @@ struct pvr_volcanic_sub_cmd {
    uint64_t pbe_reg_words[3];
 };
 
+struct pvr_volcanic_upload_chunk {
+   struct pvr_suballoc_bo *bo;
+   uint32_t next_offset;
+};
+
 struct pvr_volcanic_cmd_buffer {
    struct vk_command_buffer vk;
    struct pvr_device *device;
@@ -300,6 +321,10 @@ struct pvr_volcanic_cmd_buffer {
    struct list_head sub_cmds;
    struct list_head bo_list;
    struct list_head suballoc_bo_list;
+   struct pvr_volcanic_upload_chunk shared_regs_upload;
+   struct pvr_volcanic_upload_chunk shared_pds_upload;
+   /* Immutable shared-load PDS code for one or two DOUTD packets. */
+   uint32_t shared_load_code_offsets[2];
 
    struct pvr_volcanic_sub_cmd *current_sub_cmd;
    const struct pvr_volcanic_pipeline *compute_pipeline;

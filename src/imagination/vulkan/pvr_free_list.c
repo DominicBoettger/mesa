@@ -14,6 +14,9 @@
 #include "pvr_physical_device.h"
 
 #define ROGUE_BIF_PM_FREELIST_BASE_ADDR_ALIGNSIZE 16U
+#define VOLCANIC_PM_FREELIST_BASE_ADDR_ALIGNSIZE 32U
+#define VOLCANIC_PM_FREELIST_STATE_SIZE 32U
+#define VOLCANIC_PM_FREELIST_MIN_HDR_ALIGN 256U
 
 /* FIXME: Is there a hardware define we can use instead? */
 /* 1 DWord per PM physical page stored in the free list */
@@ -27,6 +30,8 @@ VkResult pvr_free_list_create(struct pvr_device *device,
                               struct pvr_free_list *parent_free_list,
                               struct pvr_free_list **const free_list_out)
 {
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const bool is_volcanic = dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
    const struct pvr_device_runtime_info *runtime_info =
       &device->pdevice->dev_runtime_info;
    struct pvr_winsys_free_list *parent_ws_free_list =
@@ -41,6 +46,7 @@ VkResult pvr_free_list_create(struct pvr_device *device,
    uint64_t addr_alignment;
    uint64_t size_alignment;
    uint64_t size;
+   uint64_t bo_size;
    VkResult result;
 
    assert((initial_size + grow_size) <= max_size);
@@ -70,10 +76,14 @@ VkResult pvr_free_list_create(struct pvr_device *device,
     * of the two values) and divide this by 4. If the PM page size is 4096
     * bytes then we end up with an alignment of 65536 bytes.
     */
-   cache_line_size = pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   cache_line_size = pvr_get_slc_cache_line_size(dev_info);
 
-   addr_alignment =
-      MAX2(ROGUE_BIF_PM_FREELIST_BASE_ADDR_ALIGNSIZE, cache_line_size);
+   addr_alignment = MAX2(is_volcanic ? VOLCANIC_PM_FREELIST_BASE_ADDR_ALIGNSIZE
+                                     : ROGUE_BIF_PM_FREELIST_BASE_ADDR_ALIGNSIZE,
+                         cache_line_size);
+   if (is_volcanic)
+      addr_alignment = MAX2(addr_alignment, VOLCANIC_PM_FREELIST_MIN_HDR_ALIGN);
+
    size_alignment = (addr_alignment / ROGUE_FREE_LIST_ENTRY_SIZE) *
                     ROGUE_BIF_PM_PHYSICAL_PAGE_SIZE;
 
@@ -101,11 +111,30 @@ VkResult pvr_free_list_create(struct pvr_device *device,
    max_num_pages = max_size >> ROGUE_BIF_PM_PHYSICAL_PAGE_SHIFT;
    grow_num_pages = grow_size >> ROGUE_BIF_PM_PHYSICAL_PAGE_SHIFT;
 
+   if (is_volcanic) {
+      assert((initial_num_pages % (VOLCANIC_PM_FREELIST_BASE_ADDR_ALIGNSIZE /
+                                   ROGUE_FREE_LIST_ENTRY_SIZE)) == 0U);
+      assert((max_num_pages % (VOLCANIC_PM_FREELIST_BASE_ADDR_ALIGNSIZE /
+                               ROGUE_FREE_LIST_ENTRY_SIZE)) == 0U);
+      assert((grow_num_pages % (VOLCANIC_PM_FREELIST_BASE_ADDR_ALIGNSIZE /
+                                ROGUE_FREE_LIST_ENTRY_SIZE)) == 0U);
+   }
+
    /* Calculate the size of the buffer needed to store the free list entries
     * based on the maximum number of pages we can have.
     */
-   size = max_num_pages * ROGUE_FREE_LIST_ENTRY_SIZE;
+   size = (uint64_t)max_num_pages * ROGUE_FREE_LIST_ENTRY_SIZE;
    assert(align64(size, addr_alignment) == size);
+
+   /* On Volcanic, Parameter Management stores a 32-byte indirect FreeListState
+    * header at byte offset 0 of the free list BO, followed by the 4-byte-per-page
+    * PFN array at offset >= 256 B (PVR_LAGUNA_FREELIST_PFN_OFFSET). Reserve that
+    * headroom so max-sized free lists (e.g. 65536 pages = 256 KiB) do not
+    * overflow the BO.
+    */
+   bo_size = size;
+   if (is_volcanic)
+      bo_size += align64(VOLCANIC_PM_FREELIST_STATE_SIZE, addr_alignment);
 
    free_list = vk_alloc(&device->vk.alloc,
                         sizeof(*free_list),
@@ -119,12 +148,14 @@ VkResult pvr_free_list_create(struct pvr_device *device,
     */
    result = pvr_bo_alloc(device,
                          device->heaps.general_heap,
-                         size,
+                         bo_size,
                          addr_alignment,
                          bo_flags,
                          &free_list->bo);
    if (result != VK_SUCCESS)
       goto err_vk_free_free_list;
+
+   assert((free_list->bo->vma->dev_addr.addr & (addr_alignment - 1U)) == 0U);
 
    result = device->ws->ops->free_list_create(device->ws,
                                               free_list->bo->vma,

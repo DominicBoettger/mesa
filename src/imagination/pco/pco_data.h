@@ -169,6 +169,9 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
+
+   /** The uploaded buffer base already includes the binding offset. */
+   bool buffer_offset_is_zero;
 } pco_binding_data;
 
 /** PCO descriptor set data. */
@@ -216,6 +219,12 @@ typedef struct _pco_common_data {
 
    unsigned coeffs; /** Number of allocated coefficient registers. */
    unsigned shareds; /** Number of allocated shared registers. */
+
+   /** Volcanic inline 32-bit constant pool allocated in SH shared registers. */
+#define PCO_VOLCANIC_MAX_CONST_POOL 256U
+   uint32_t const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
+   unsigned const_pool_count;
+   unsigned const_pool_sh_start;
 
    unsigned entry_offset; /** Offset of the shader entrypoint. */
    unsigned preamble_offset; /** Offset of the shader preamble. */

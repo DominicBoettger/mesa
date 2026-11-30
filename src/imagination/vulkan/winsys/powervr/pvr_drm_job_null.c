@@ -59,6 +59,12 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                                waits[0].wait_value,
                                0);
       if (ret) {
+         mesa_loge("pvr_drm_winsys_null_job_submit: wait_count=1 drmSyncobjTransfer "
+                   "failed (errno=%d %s, dst_pt=%" PRIu64 ", src_pt=%" PRIu64 ")",
+                   errno,
+                   strerror(errno),
+                   signal_sync->signal_value,
+                   waits[0].wait_value);
          return vk_errorf(NULL,
                           VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to submit transfer syncobj. Errno: %d - %s.",
@@ -93,6 +99,13 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                                waits[i].wait_value,
                                0);
       if (ret) {
+         mesa_loge("pvr_drm_winsys_null_job_submit: multi(%u) drmSyncobjTransfer[%u] "
+                   "failed (errno=%d %s, src_pt=%" PRIu64 ")",
+                   wait_count,
+                   i,
+                   errno,
+                   strerror(errno),
+                   waits[i].wait_value);
          result =
             vk_errorf(NULL,
                       VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -110,6 +123,12 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                             wait_count,
                             0);
    if (ret) {
+      mesa_loge("pvr_drm_winsys_null_job_submit: final(%u) drmSyncobjTransfer "
+                "failed (errno=%d %s, dst_pt=%" PRIu64 ")",
+                wait_count,
+                errno,
+                strerror(errno),
+                signal_sync->signal_value);
       result = vk_errorf(NULL,
                          VK_ERROR_OUT_OF_DEVICE_MEMORY,
                          "Syncobj transfer failed. Errno: %d - %s.",

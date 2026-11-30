@@ -79,17 +79,26 @@ int main(void)
    struct pvr_volcanic_cdm_kernel_info sh_info = kinfo;
    sh_info.use_ext_block_type = false;
    sh_info.usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL;
+   sh_info.sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE;
    sh_info.max_instances = 1U;
    sh_info.event_type = 0U;
-   uint32_t sh_dwords[8] = { 0 };
-   pvr_volcanic_pack_cdm_kernel(&sh_info, sh_dwords);
-   struct VOLCANIC_CDMCTRL_KERNEL0 sh_k0 =
-      pvr_csb_unpack(&sh_dwords[0], CDMCTRL_KERNEL0);
-   struct VOLCANIC_CDMCTRL_KERNEL8 sh_k8 =
-      pvr_csb_unpack(&sh_dwords[6], CDMCTRL_KERNEL8);
-   assert(sh_k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL);
-   assert(sh_k0.usc_target == VOLCANIC_CDMCTRL_USC_TARGET_ALL);
-   assert(sh_k8.max_instances == 1U);
+   for (unsigned dep = 0; dep <= 1; dep++) {
+      sh_info.pds_seq_dep = dep;
+      uint32_t sh_dwords[8] = { 0 };
+      pvr_volcanic_pack_cdm_kernel(&sh_info, sh_dwords);
+      struct VOLCANIC_CDMCTRL_KERNEL0 sh_k0 =
+         pvr_csb_unpack(&sh_dwords[0], CDMCTRL_KERNEL0);
+      struct VOLCANIC_CDMCTRL_KERNEL1 sh_k1 =
+         pvr_csb_unpack(&sh_dwords[1], CDMCTRL_KERNEL1);
+      struct VOLCANIC_CDMCTRL_KERNEL8 sh_k8 =
+         pvr_csb_unpack(&sh_dwords[6], CDMCTRL_KERNEL8);
+      assert(sh_k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL);
+      assert(sh_k0.usc_target == VOLCANIC_CDMCTRL_USC_TARGET_ALL);
+      assert(sh_k0.pds_seq_dep == dep);
+      assert(sh_k1.sd_type == VOLCANIC_CDMCTRL_SD_TYPE_NONE);
+      assert(sh_k1.usc_common_shared);
+      assert(sh_k8.max_instances == 1U);
+   }
 
    /* 1c. 128-invocation WG compute dispatch sets KERNEL0.wg_mode=1 (BIT(20)). */
    const struct pvr_volcanic_cdm_kernel_info wg128_info = {
@@ -162,6 +171,19 @@ int main(void)
    assert(fence_code[3] == 0xd2800000U);
    assert(fence_data[0] == 1U && fence_data[1] == 0U &&
           fence_data[2] == 0U && fence_data[3] == 0U);
+
+   uint32_t usc_drain_k[8] = { 0 };
+   pvr_volcanic_pack_cdm_usc_drain_kernel(
+      PVR_DEV_ADDR(UINT64_C(0x1000)),
+      PVR_DEV_ADDR(UINT64_C(0x1010)),
+      1U,
+      usc_drain_k);
+   assert(usc_drain_k[0] == 0x00000002U);
+   assert(usc_drain_k[1] == 0x0000100aU);
+   assert(usc_drain_k[2] == 0x00001010U);
+   assert(usc_drain_k[3] == 0U && usc_drain_k[4] == 0U && usc_drain_k[5] == 0U);
+   assert(usc_drain_k[6] == 0x02000000U);
+   assert(usc_drain_k[7] == 0U);
 
    uint32_t fence_k[8] = { 0 };
    pvr_volcanic_pack_cdm_fence_kernel(

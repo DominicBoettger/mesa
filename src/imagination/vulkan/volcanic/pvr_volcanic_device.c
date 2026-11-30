@@ -134,6 +134,66 @@ static VkResult pvr_volcanic_init_compute_fence_pds(struct pvr_device *device)
 }
 
 static VkResult
+pvr_volcanic_init_compute_usc_drain_program(struct pvr_device *device)
+{
+   static const uint32_t nop_usc[1] = { 0x8000031cU }; /* CTRL.NOP.END */
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   VkResult result;
+
+   result = pvr_gpu_upload_usc(device,
+                               nop_usc,
+                               sizeof(nop_usc),
+                               cache_line_size,
+                               &device->nop_program.usc);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const pvr_dev_addr_t usc_exec = PVR_DEV_ADDR(
+      device->nop_program.usc->dev_addr.addr -
+      device->heaps.usc_heap->base_addr.addr);
+   const uint64_t doutu_src0 =
+      pvr_volcanic_pack_pds_doutu_src0(usc_exec, 0U, false, false, false);
+
+   const uint32_t pds_data[4] = {
+      (uint32_t)(doutu_src0 & 0xffffffffU),
+      (uint32_t)(doutu_src0 >> 32),
+      0U,
+      0U,
+   };
+   const uint32_t pds_code[2] = {
+      pvr_volcanic_pack_pds_inst_doutu(false, true, 0U, 2U),
+      pvr_volcanic_pack_pds_inst_halt(false),
+   };
+
+   result = pvr_gpu_upload_pds(device,
+                               pds_data,
+                               ARRAY_SIZE(pds_data),
+                               16U,
+                               pds_code,
+                               ARRAY_SIZE(pds_code),
+                               16U,
+                               16U,
+                               &device->nop_program.pds);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+      fprintf(stderr,
+              "[pvr-volcanic] compute USC drain NOP: usc_exec=0x%" PRIx64
+              " pds_data_off=0x%" PRIx32 "(%udw) pds_code_off=0x%" PRIx32
+              "(%udw)\n",
+              usc_exec.addr,
+              device->nop_program.pds.data_offset,
+              device->nop_program.pds.data_size,
+              device->nop_program.pds.code_offset,
+              device->nop_program.pds.code_size);
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
 pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
 {
    /* Volcanic compute Coeff-Update USC stubs launched by the IF1 == 1 pass.
@@ -368,6 +428,11 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
 
 static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
 {
+   if (device->compute_global_shmem_bo) {
+      pvr_bo_free(device, device->compute_global_shmem_bo);
+      device->compute_global_shmem_bo = NULL;
+      device->compute_global_shmem_size = 0;
+   }
    if (device->compute_local_mem_spill_bo) {
       pvr_bo_free(device, device->compute_local_mem_spill_bo);
       device->compute_local_mem_spill_bo = NULL;
@@ -375,6 +440,14 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
    if (device->usc_compute_wgid_coeff_bo) {
       pvr_bo_suballoc_free(device->usc_compute_wgid_coeff_bo);
       device->usc_compute_wgid_coeff_bo = NULL;
+   }
+   if (device->nop_program.pds.pvr_bo) {
+      pvr_bo_suballoc_free(device->nop_program.pds.pvr_bo);
+      device->nop_program.pds.pvr_bo = NULL;
+   }
+   if (device->nop_program.usc) {
+      pvr_bo_suballoc_free(device->nop_program.usc);
+      device->nop_program.usc = NULL;
    }
    if (device->pds_compute_fence_program.pvr_bo) {
       pvr_bo_suballoc_free(device->pds_compute_fence_program.pvr_bo);
@@ -444,6 +517,19 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->instance = instance;
    device->pdevice = pdevice;
    device->ws = ws;
+   device->volcanic.cdm_bisect = pvr_volcanic_get_cdm_bisect_mode();
+   device->volcanic.min_vtxins = pvr_volcanic_get_min_vtxins();
+   const char *keep_env = getenv("PVR_VOLCANIC_KEEP_PDS_FENCE");
+   device->volcanic.keep_pds_fence = !(keep_env && strcmp(keep_env, "0") == 0);
+   const char *split_env = getenv("PVR_VOLCANIC_BARRIER_SPLIT_SUBCMD");
+   device->volcanic.split_barrier_subcmd =
+      split_env && strcmp(split_env, "1") == 0;
+   const char *single_doutd_env = getenv("PVR_VOLCANIC_SINGLE_DOUTD");
+   device->volcanic.single_doutd =
+      single_doutd_env && strcmp(single_doutd_env, "1") == 0;
+   const char *cdm_item_env = getenv("PVR_VOLCANIC_CDM_ITEM");
+   device->volcanic.force_linear_morton =
+      !cdm_item_env || strcmp(cdm_item_env, "0") != 0;
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
 
@@ -484,6 +570,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
       goto err_dec_device_count;
 
    result = pvr_volcanic_init_compute_fence_pds(device);
+   if (result != VK_SUCCESS)
+      goto err_finish_null_pages;
+
+   result = pvr_volcanic_init_compute_usc_drain_program(device);
    if (result != VK_SUCCESS)
       goto err_finish_null_pages;
 

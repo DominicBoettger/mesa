@@ -20,6 +20,7 @@
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -34,6 +35,7 @@ typedef struct _trans_ctx {
    enum pco_cf_node_flag flag; /** Implementation-defined control-flow flag. */
    bool ftz32b;
    bool olchk;
+   bool volcanic_cached_loads;
 
    BITSET_WORD *float_types; /** NIR SSA float vars. */
    BITSET_WORD *int_types; /** NIR SSA int vars. */
@@ -989,6 +991,39 @@ trans_load_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
                  .mcu_cache_mode_ld = get_ld_cache_mode(intr));
 }
 
+/* Avoid carrying a scalar push constant through the matvec loop when every
+ * user can stage it directly as an integer multiplicand.
+ */
+static bool push_constant_multiplicand(const trans_ctx *tctx, nir_intrinsic_instr *intr)
+{
+   if (intr->intrinsic != nir_intrinsic_load_push_constant ||
+       intr->def.num_components != 1 || tctx->stage != MESA_SHADER_COMPUTE ||
+       !tctx->shader->data.cs.global_shmem || !tctx->pco_ctx->dev_info ||
+       tctx->pco_ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC)
+      return false;
+
+   bool cross_block = false;
+   nir_foreach_use_including_if(use, &intr->def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(user);
+      if ((alu->op != nir_op_imul && alu->op != nir_op_imad) ||
+          (use != &alu->src[0].src && use != &alu->src[1].src))
+         return false;
+      nir_src other = alu->src[use == &alu->src[0].src ? 1 : 0].src;
+      nir_instr *producer = nir_def_instr(other.ssa);
+      if (nir_src_is_const(other) ||
+          (producer->type == nir_instr_type_intrinsic &&
+           nir_instr_as_intrinsic(producer)->intrinsic == nir_intrinsic_load_push_constant))
+         return false;
+      cross_block |= user->block != intr->instr.block;
+   }
+   return cross_block;
+}
+
 static pco_instr *trans_load_common_store(trans_ctx *tctx,
                                           nir_intrinsic_instr *intr,
                                           pco_ref dest,
@@ -1013,6 +1048,8 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
       assert(offset < range->count);
 
       pco_ref src = pco_ref_hwreg_vec(range->start + offset, reg_class, chans);
+      if (push_constant_multiplicand(tctx, intr))
+         return pco_mov(&tctx->b, dest, src);
       return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
    }
 
@@ -1254,6 +1291,85 @@ static pco_instr *trans_atomic_shared(trans_ctx *tctx,
    return instr;
 }
 
+static void trans_buffer_addr(trans_ctx *tctx,
+                              uint32_t packed_desc,
+                              unsigned sh_index,
+                              unsigned stride,
+                              pco_ref dynidx_elem,
+                              pco_ref offset_src,
+                              pco_ref addr_comps[2])
+{
+   pco_ref base_addr[2];
+   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
+
+   pco_ref dynidx_stride = pco_ref_null();
+   if (!pco_ref_is_null(dynidx_elem)) {
+      pco_ref dynidx_addr_comps[2];
+      pco_ref_new_ssa_addr_comps(tctx->func, dynidx_addr_comps);
+
+      dynidx_stride = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, dynidx_stride, pco_ref_imm32(stride));
+
+      pco_dynidx(&tctx->b,
+                 dynidx_addr_comps[0],
+                 dynidx_addr_comps[1],
+                 base_addr[0],
+                 base_addr[1],
+                 dynidx_elem,
+                 dynidx_stride);
+
+      base_addr[0] = dynidx_addr_comps[0];
+      base_addr[1] = dynidx_addr_comps[1];
+   }
+
+   pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
+
+   pco_add64_32(&tctx->b,
+                addr_comps[0],
+                addr_comps[1],
+                base_addr[0],
+                base_addr[1],
+                offset_src,
+                pco_ref_null(),
+                .s = true);
+
+   unsigned set, binding;
+   pco_unpack_desc(packed_desc, &set, &binding);
+   if (tctx->shader->data.common.desc_sets[set].bindings[binding].buffer_offset_is_zero)
+      return;
+
+   pco_ref with_offset[2];
+   pco_ref_new_ssa_addr_comps(tctx->func, with_offset);
+
+   pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
+   dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
+
+   if (!pco_ref_is_null(dynidx_elem)) {
+      pco_ref dynidx_dyn_off_reg = pco_ref_new_ssa32(tctx->func);
+      pco_dynidx(&tctx->b,
+                 dynidx_dyn_off_reg,
+                 pco_ref_null(),
+                 dyn_off_reg,
+                 pco_ref_null(),
+                 dynidx_elem,
+                 dynidx_stride);
+
+      dyn_off_reg = dynidx_dyn_off_reg;
+   }
+
+   pco_add64_32(&tctx->b,
+                with_offset[0],
+                with_offset[1],
+                addr_comps[0],
+                addr_comps[1],
+                dyn_off_reg,
+                pco_ref_null(),
+                .s = true);
+
+   addr_comps[0] = with_offset[0];
+   addr_comps[1] = with_offset[1];
+}
+
 static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                     nir_intrinsic_instr *intr,
                                     pco_ref dest,
@@ -1269,8 +1385,7 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    bool is_dynidx = !nir_src_is_const(intr->src[0]);
    uint32_t packed_desc;
    unsigned elem;
-   pco_ref dynidx_elem;
-   pco_ref dynidx_stride;
+   pco_ref dynidx_elem = pco_ref_null();
    if (is_dynidx) {
       /* Extract the descriptor, which should still always be const. */
       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
@@ -1309,70 +1424,26 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                      });
    }
 
-   pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
-
-   if (is_dynidx) {
-      pco_ref dynidx_addr_comps[2];
-      pco_ref_new_ssa_addr_comps(tctx->func, dynidx_addr_comps);
-
-      dynidx_stride = pco_ref_new_ssa32(tctx->func);
-      pco_movi32(&tctx->b, dynidx_stride, pco_ref_imm32(stride));
-
-      pco_dynidx(&tctx->b,
-                 dynidx_addr_comps[0],
-                 dynidx_addr_comps[1],
-                 base_addr[0],
-                 base_addr[1],
-                 dynidx_elem,
-                 dynidx_stride);
-
-      base_addr[0] = dynidx_addr_comps[0];
-      base_addr[1] = dynidx_addr_comps[1];
+   unsigned set, binding;
+   pco_unpack_desc(packed_desc, &set, &binding);
+   if (!is_dynidx && !(sh_index & 1U) && !common->robust_buffer_access &&
+       tctx->pco_ctx->dev_info &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       common->desc_sets[set].bindings[binding].buffer_offset_is_zero) {
+      /* Volcanic buffers expose at most 2 GiB, so every in-bounds byte
+       * offset fits the signed DMA offset. Keep the SH base out of RA.
+       */
+      return pco_ld_buffer(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
+                           pco_ref_imm8(chans),
+                           pco_ref_hwreg_vec(sh_index, PCO_REG_CLASS_SHARED, 2),
+                           offset_src, .mcu_cache_mode_ld = get_ld_cache_mode(intr));
    }
 
    pco_ref addr_comps[2];
-   pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
-
-   pco_add64_32(&tctx->b,
-                addr_comps[0],
-                addr_comps[1],
-                base_addr[0],
-                base_addr[1],
-                offset_src,
-                pco_ref_null(),
-                .s = true);
-
-   pco_ref addr_comps_dyn_off[2];
-   pco_ref_new_ssa_addr_comps(tctx->func, addr_comps_dyn_off);
-
-   pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
-   dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
-
-   if (is_dynidx) {
-      pco_ref dynidx_dyn_off_reg = pco_ref_new_ssa32(tctx->func);
-      pco_dynidx(&tctx->b,
-                 dynidx_dyn_off_reg,
-                 pco_ref_null(),
-                 dyn_off_reg,
-                 pco_ref_null(),
-                 dynidx_elem,
-                 dynidx_stride);
-
-      dyn_off_reg = dynidx_dyn_off_reg;
-   }
-
-   pco_add64_32(&tctx->b,
-                addr_comps_dyn_off[0],
-                addr_comps_dyn_off[1],
-                addr_comps[0],
-                addr_comps[1],
-                dyn_off_reg,
-                pco_ref_null(),
-                .s = true);
+   trans_buffer_addr(tctx, packed_desc, sh_index, stride, dynidx_elem, offset_src, addr_comps);
 
    pco_ref addr = pco_ref_new_ssa_addr(tctx->func);
-   pco_vec(&tctx->b, addr, ARRAY_SIZE(addr_comps_dyn_off), addr_comps_dyn_off);
+   pco_vec(&tctx->b, addr, ARRAY_SIZE(addr_comps), addr_comps);
 
    return pco_ld(&tctx->b,
                  dest,
@@ -1381,6 +1452,75 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
                  addr,
                  .mcu_cache_mode_ld = get_ld_cache_mode(intr)
                );
+}
+
+static bool single_slot_workgroup(trans_ctx *tctx)
+{
+   const shader_info *info = &tctx->shader->nir->info;
+   unsigned size = info->workgroup_size[0] * info->workgroup_size[1] *
+                   info->workgroup_size[2];
+   return !info->workgroup_size_variable && size &&
+          size <= pco_ctx_subgroup_size(tctx->pco_ctx);
+}
+
+/* Recognize the address constructed by lower_shared_io_to_global while
+ * both halves still have SSA provenance. The encoder may subsequently copy
+ * the pair through TEMPs and across block boundaries.
+ */
+static nir_alu_instr *single_slot_shared_addr(trans_ctx *tctx, nir_def *addr)
+{
+   if (tctx->stage != MESA_SHADER_COMPUTE || !tctx->shader->data.cs.global_shmem ||
+       !tctx->pco_ctx->dev_info ||
+       tctx->pco_ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC ||
+       !single_slot_workgroup(tctx))
+      return NULL;
+
+   nir_scalar lo = nir_scalar_resolved(addr, 0);
+   nir_scalar hi = nir_scalar_resolved(addr, 1);
+   if (lo.def != hi.def || lo.comp != 0 || hi.comp != 1 ||
+       !nir_scalar_is_alu(lo) || nir_scalar_alu_op(lo) != nir_op_uadd64_32)
+      return NULL;
+
+   nir_alu_instr *add = nir_instr_as_alu(nir_def_instr(lo.def));
+   lo = nir_scalar_chase_alu_src(lo, 0);
+   hi = nir_scalar_chase_alu_src(hi, 1);
+   if (lo.def == hi.def && lo.comp == 0 && hi.comp == 1 &&
+       nir_scalar_is_intrinsic(lo) &&
+       nir_scalar_intrinsic_op(lo) == nir_intrinsic_load_shared_base_ptr)
+      return add;
+
+   return NULL;
+}
+
+/* nir_trivialize_registers guarantees that each load_reg source still
+ * holds its value at the use and a store_reg destination is free at its
+ * producer. Use the scalar accumulator directly for the reduction add.
+ */
+static pco_ref scalar_reg_src(trans_ctx *tctx, nir_def *def, pco_ref fallback)
+{
+   nir_intrinsic_instr *load = nir_load_reg_for_def(def);
+   if (def->num_components != 1 || !load || load->intrinsic != nir_intrinsic_load_reg ||
+       nir_intrinsic_base(load) ||
+       nir_intrinsic_legacy_fabs(load) || nir_intrinsic_legacy_fneg(load))
+      return fallback;
+   return pco_ref_ssa_vreg(tctx->func, pco_ref_nir_src(&load->src[0]), def->bit_size);
+}
+
+static bool direct_reduction_add(trans_ctx *tctx, nir_def *def)
+{
+   return tctx->volcanic_cached_loads && single_slot_workgroup(tctx) &&
+          def->bit_size == 32 && def->num_components == 1 &&
+          nir_def_is_alu(def) && nir_def_as_alu(def)->op == nir_op_fadd;
+}
+
+static nir_intrinsic_instr *scalar_reg_store(nir_def *def)
+{
+   nir_intrinsic_instr *store = nir_store_reg_for_def(def);
+   if (!store || store->intrinsic != nir_intrinsic_store_reg ||
+       nir_intrinsic_base(store) || nir_intrinsic_write_mask(store) != 1 ||
+       nir_intrinsic_legacy_fsat(store))
+      return NULL;
+   return store;
 }
 
 static pco_instr *trans_load_global(trans_ctx *tctx,
@@ -1392,12 +1532,33 @@ static pco_instr *trans_load_global(trans_ctx *tctx,
    ASSERTED unsigned bits = pco_ref_get_bits(dest);
    assert(bits == 32);
 
+   const enum pco_mcu_cache_mode_ld cache = get_ld_cache_mode(intr);
+   nir_alu_instr *add = (chans == 1 || chans == 8) && tctx->volcanic_cached_loads &&
+                      cache != PCO_MCU_CACHE_MODE_LD_BYPASS
+      ? single_slot_shared_addr(tctx, intr->src[0].ssa)
+      : NULL;
+   if (add) {
+      const unsigned sh_base = tctx->shader->data.cs.shmem.start;
+      assert(!(sh_base & 1U));
+      /* A cluster/slot offset into at most 32 KiB of shared memory per
+       * workgroup fits the signed DMA byte offset. Use the same coherent
+       * SH base + TEMP offset load as SSBOs.
+       */
+      return pco_ld_buffer(&tctx->b,
+                           dest,
+                           pco_ref_drc(PCO_DRC_0),
+                           pco_ref_imm8(chans),
+                           pco_ref_hwreg_vec(sh_base, PCO_REG_CLASS_SHARED, 2),
+                           pco_ref_nir_alu_src_t(add, 2, tctx),
+                           .mcu_cache_mode_ld = cache);
+   }
+
    return pco_ld(&tctx->b,
                  dest,
                  pco_ref_drc(PCO_DRC_0),
                  pco_ref_imm8(chans),
                  addr,
-                 .mcu_cache_mode_ld = get_ld_cache_mode(intr));
+                 .mcu_cache_mode_ld = cache);
 }
 
 static pco_instr *trans_store_global(trans_ctx *tctx,
@@ -1407,6 +1568,22 @@ static pco_instr *trans_store_global(trans_ctx *tctx,
 {
    unsigned chans = pco_ref_get_chans(data_src);
    unsigned bits = pco_ref_get_bits(data_src);
+
+   nir_alu_instr *add = single_slot_shared_addr(tctx, intr->src[1].ssa);
+   if (add && chans == 1 && bits == 32) {
+      /* The bounded cluster/slot byte offset fits DMA's signed offset.
+       * Keep both words of the backing BO address in SH through RA.
+       */
+      unsigned base = tctx->shader->data.cs.shmem.start;
+      assert(!(base & 1U));
+      data_src = scalar_reg_src(tctx, intr->src[0].ssa, data_src);
+      return pco_st32_buffer(&tctx->b, data_src, pco_ref_drc(PCO_DRC_0),
+                             pco_ref_imm8(1),
+                             pco_ref_hwreg_vec(base, PCO_REG_CLASS_SHARED, 2),
+                             pco_ref_nir_alu_src_t(add, 2, tctx),
+                             .workgroup_local = true,
+                             .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
+   }
 
    pco_ref addr_data_comps[3] = {
       [2] = data_src,
@@ -1430,6 +1607,7 @@ static pco_instr *trans_store_global(trans_ctx *tctx,
                       pco_ref_imm8(chans),
                       addr_data,
                       pco_ref_null(),
+                      .workgroup_local = add != NULL,
                       .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
 
    default:
@@ -1515,8 +1693,7 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
    bool is_dynidx = !nir_src_is_const(intr->src[1]);
    uint32_t packed_desc;
    unsigned elem;
-   pco_ref dynidx_elem;
-   pco_ref dynidx_stride;
+   pco_ref dynidx_elem = pco_ref_null();
    if (is_dynidx) {
       /* Extract the descriptor, which should still always be const. */
       nir_scalar scalar = nir_scalar_resolved(intr->src[1].ssa, 0);
@@ -1537,75 +1714,32 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
    unsigned sh_index =
       fetch_resource_base_reg_packed(common, packed_desc, elem, &stride, NULL, NULL, NULL);
 
-   pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
-
-   if (is_dynidx) {
-      pco_ref dynidx_addr_comps[2];
-      pco_ref_new_ssa_addr_comps(tctx->func, dynidx_addr_comps);
-
-      dynidx_stride = pco_ref_new_ssa32(tctx->func);
-      pco_movi32(&tctx->b, dynidx_stride, pco_ref_imm32(stride));
-
-      pco_dynidx(&tctx->b,
-                 dynidx_addr_comps[0],
-                 dynidx_addr_comps[1],
-                 base_addr[0],
-                 base_addr[1],
-                 dynidx_elem,
-                 dynidx_stride);
-
-      base_addr[0] = dynidx_addr_comps[0];
-      base_addr[1] = dynidx_addr_comps[1];
+   unsigned set, binding;
+   pco_unpack_desc(packed_desc, &set, &binding);
+   if (chans == 1 && bits == 32 && !is_dynidx && !(sh_index & 1U) &&
+       !common->robust_buffer_access &&
+       common->desc_sets[set].bindings[binding].buffer_offset_is_zero &&
+       tctx->pco_ctx->dev_info &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       tctx->stage == MESA_SHADER_COMPUTE && single_slot_workgroup(tctx)) {
+      /* As for ld.buffer, an in-bounds SSBO offset fits signed 32 bits. */
+      data_src = scalar_reg_src(tctx, intr->src[0].ssa, data_src);
+      return pco_st32_buffer(&tctx->b, data_src, pco_ref_drc(PCO_DRC_0),
+                             pco_ref_imm8(1),
+                             pco_ref_hwreg_vec(sh_index, PCO_REG_CLASS_SHARED, 2),
+                             offset_src,
+                             .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
    }
 
-   pco_ref addr_comps[2];
-   pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
-
-   pco_add64_32(&tctx->b,
-                addr_comps[0],
-                addr_comps[1],
-                base_addr[0],
-                base_addr[1],
-                offset_src,
-                pco_ref_null(),
-                .s = true);
-
-   pco_ref addr_data_comps_dyn_off[3] = {
-      [2] = data_src,
-   };
-   pco_ref_new_ssa_addr_comps(tctx->func, addr_data_comps_dyn_off);
-
-   pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
-   dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
-
-   if (is_dynidx) {
-      pco_ref dynidx_dyn_off_reg = pco_ref_new_ssa32(tctx->func);
-      pco_dynidx(&tctx->b,
-                 dynidx_dyn_off_reg,
-                 pco_ref_null(),
-                 dyn_off_reg,
-                 pco_ref_null(),
-                 dynidx_elem,
-                 dynidx_stride);
-
-      dyn_off_reg = dynidx_dyn_off_reg;
-   }
-
-   pco_add64_32(&tctx->b,
-                addr_data_comps_dyn_off[0],
-                addr_data_comps_dyn_off[1],
-                addr_comps[0],
-                addr_comps[1],
-                dyn_off_reg,
-                pco_ref_null(),
-                .s = true);
+   pco_ref addr_data_comps[3] = { [2] = data_src };
+   trans_buffer_addr(tctx, packed_desc, sh_index, stride, dynidx_elem, offset_src,
+                     addr_data_comps);
 
    pco_ref addr_data = pco_ref_new_ssa_addr_data(tctx->func, chans);
    pco_vec(&tctx->b,
            addr_data,
-           ARRAY_SIZE(addr_data_comps_dyn_off),
-           addr_data_comps_dyn_off);
+           ARRAY_SIZE(addr_data_comps),
+           addr_data_comps);
 
    pco_ref data_comp = pco_ref_new_ssa(tctx->func,
                                        pco_ref_get_bits(data_src),
@@ -1649,8 +1783,7 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
    bool is_dynidx = !nir_src_is_const(intr->src[0]);
    uint32_t packed_desc;
    unsigned elem;
-   pco_ref dynidx_elem;
-   pco_ref dynidx_stride;
+   pco_ref dynidx_elem = pco_ref_null();
    if (is_dynidx) {
       /* Extract the descriptor, which should still always be const. */
       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
@@ -1671,75 +1804,15 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
    unsigned sh_index =
       fetch_resource_base_reg_packed(common, packed_desc, elem, &stride, NULL, NULL, NULL);
 
-   pco_ref base_addr[2];
-   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
-
-   if (is_dynidx) {
-      pco_ref dynidx_addr_comps[2];
-      pco_ref_new_ssa_addr_comps(tctx->func, dynidx_addr_comps);
-
-      dynidx_stride = pco_ref_new_ssa32(tctx->func);
-      pco_movi32(&tctx->b, dynidx_stride, pco_ref_imm32(stride));
-
-      pco_dynidx(&tctx->b,
-                 dynidx_addr_comps[0],
-                 dynidx_addr_comps[1],
-                 base_addr[0],
-                 base_addr[1],
-                 dynidx_elem,
-                 dynidx_stride);
-
-      base_addr[0] = dynidx_addr_comps[0];
-      base_addr[1] = dynidx_addr_comps[1];
-   }
-
-   pco_ref addr_comps[2];
-   pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
-
-   pco_add64_32(&tctx->b,
-                addr_comps[0],
-                addr_comps[1],
-                base_addr[0],
-                base_addr[1],
-                offset_src,
-                pco_ref_null(),
-                .s = true);
-
-   pco_ref addr_data_comps_dyn_off[3] = {
-      [2] = data_src,
-   };
-   pco_ref_new_ssa_addr_comps(tctx->func, addr_data_comps_dyn_off);
-
-   pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
-   dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
-
-   if (is_dynidx) {
-      pco_ref dynidx_dyn_off_reg = pco_ref_new_ssa32(tctx->func);
-      pco_dynidx(&tctx->b,
-                 dynidx_dyn_off_reg,
-                 pco_ref_null(),
-                 dyn_off_reg,
-                 pco_ref_null(),
-                 dynidx_elem,
-                 dynidx_stride);
-
-      dyn_off_reg = dynidx_dyn_off_reg;
-   }
-
-   pco_add64_32(&tctx->b,
-                addr_data_comps_dyn_off[0],
-                addr_data_comps_dyn_off[1],
-                addr_comps[0],
-                addr_comps[1],
-                dyn_off_reg,
-                pco_ref_null(),
-                .s = true);
+   pco_ref addr_data_comps[3] = { [2] = data_src };
+   trans_buffer_addr(tctx, packed_desc, sh_index, stride, dynidx_elem, offset_src,
+                     addr_data_comps);
 
    pco_ref addr_data = pco_ref_new_ssa_addr_data(tctx->func, chans);
    pco_vec(&tctx->b,
            addr_data,
-           ARRAY_SIZE(addr_data_comps_dyn_off),
-           addr_data_comps_dyn_off);
+           ARRAY_SIZE(addr_data_comps),
+           addr_data_comps);
 
    switch (bits) {
    case 32:
@@ -1867,8 +1940,10 @@ static pco_instr *trans_scratch(trans_ctx *tctx,
                    .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
 }
 
-static inline enum pco_reg_class sys_val_to_reg_class(gl_system_value sys_val,
-                                                      mesa_shader_stage stage)
+static inline enum pco_reg_class
+sys_val_to_reg_class(const pco_ctx *ctx,
+                     gl_system_value sys_val,
+                     mesa_shader_stage stage)
 {
    switch (stage) {
    case MESA_SHADER_FRAGMENT:
@@ -1883,7 +1958,11 @@ static inline enum pco_reg_class sys_val_to_reg_class(gl_system_value sys_val,
          return PCO_REG_CLASS_VTXIN;
 
       case SYSTEM_VALUE_WORKGROUP_ID:
+         return PCO_REG_CLASS_COEFF;
+
       case SYSTEM_VALUE_NUM_WORKGROUPS:
+         if (ctx && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+            return PCO_REG_CLASS_SHARED;
          return PCO_REG_CLASS_COEFF;
 
       default:
@@ -1896,6 +1975,21 @@ static inline enum pco_reg_class sys_val_to_reg_class(gl_system_value sys_val,
    }
 
    UNREACHABLE("");
+}
+
+/* A burst ties the three axes to one register allocation. Keep scalar loads
+ * for reused axes so register allocation can retain the shorter live ranges.
+ */
+static bool workgroup_id_used_once_per_axis(const nir_def *def)
+{
+   nir_component_mask_t seen = 0;
+   nir_foreach_use(use, def) {
+      nir_component_mask_t read = nir_src_components_read(use);
+      if (seen & read)
+         return false;
+      seen |= read;
+   }
+   return seen == BITFIELD_MASK(3);
 }
 
 /**
@@ -1926,9 +2020,16 @@ trans_load_sysval(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
    unsigned chans = pco_ref_get_chans(dest);
    assert(chans == range->count);
 
-   pco_ref src = pco_ref_hwreg_vec(range->start,
-                                   sys_val_to_reg_class(sys_val, tctx->stage),
-                                   chans);
+   pco_ref src =
+      pco_ref_hwreg_vec(range->start,
+                        sys_val_to_reg_class(tctx->pco_ctx, sys_val, tctx->stage),
+                        chans);
+   if (sys_val == SYSTEM_VALUE_WORKGROUP_ID && chans == 3 && range->start == 0 &&
+       tctx->pco_ctx->dev_info &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       workgroup_id_used_once_per_axis(&intr->def))
+      return pco_ld_wgid(&tctx->b, dest, src);
+
    return pco_mov(&tctx->b, dest, src, .rpt = chans);
 }
 
@@ -2350,6 +2451,9 @@ static pco_instr *trans_reg_intr(trans_ctx *tctx,
       assert(nir_intrinsic_write_mask(intr) == 1);
       assert(!nir_intrinsic_legacy_fsat(intr));
 
+      if (direct_reduction_add(tctx, intr->src[0].ssa) &&
+          scalar_reg_store(intr->src[0].ssa) == intr)
+         return NULL;
       return pco_mbyp(&tctx->b, pco_ref_ssa_vreg(func, src1, reg_bits), src0);
 
    default:
@@ -2978,6 +3082,15 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
                       .pck_fmt = PCO_PCK_FMT_COV);
       break;
 
+   case nir_intrinsic_barrier:
+      if (!tctx->shader->data.cs.global_shmem || !tctx->shader->data.cs.shmem.count)
+         return NULL;
+      return pco_idf(&tctx->b, pco_ref_drc(PCO_DRC_0),
+                     pco_ref_hwreg_vec(tctx->shader->data.cs.shmem.start,
+                                       PCO_REG_CLASS_SHARED, 2),
+                     .workgroup_local = single_slot_workgroup(tctx) &&
+                        nir_intrinsic_memory_modes(intr) == (nir_var_mem_shared | nir_var_mem_global));
+
    case nir_intrinsic_mutex_pco:
       instr = pco_mutex(&tctx->b,
                         pco_ref_imm8(nir_intrinsic_mutex_id_pco(intr)),
@@ -3597,6 +3710,17 @@ static pco_instr *trans_min_max(trans_ctx *tctx,
                                .tst_type_main = tst_type_main);
 }
 
+static pco_instr *trans_sign_extend(trans_ctx *tctx, pco_ref dest,
+                                    pco_ref src, unsigned bits)
+{
+   pco_ref shift = pco_ref_new_ssa32(tctx->func);
+   pco_ref tmp = pco_ref_new_ssa32(tctx->func);
+   pco_movi32(&tctx->b, shift, pco_ref_imm32(32U - bits));
+   pco_shift(&tctx->b, tmp, src, shift, pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
+   return pco_shift(&tctx->b, dest, tmp, shift, pco_ref_null(),
+                    .shiftop = PCO_SHIFTOP_ASR_TWB);
+}
+
 /**
  * \brief Translates a NIR trigonometric op into PCO.
  *
@@ -3611,6 +3735,18 @@ trans_trig(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
 {
    assert(pco_ref_get_chans(dest) == 1);
    assert(pco_ref_get_bits(dest) == 32);
+
+   if (tctx->pco_ctx &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      switch (op) {
+      case nir_op_fsin:
+         return pco_fsin(&tctx->b, dest, src);
+      case nir_op_fcos:
+         return pco_fcos(&tctx->b, dest, src);
+      default:
+         UNREACHABLE("");
+      }
+   }
 
    enum pco_fred_type fred_type;
    switch (op) {
@@ -3677,7 +3813,10 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
    switch (op) {
    /* b2* ops are just sels. */
    case nir_op_b2f32:
+   case nir_op_b2i8:
+   case nir_op_b2i16:
    case nir_op_b2i32:
+      dest = pco_ref_bits(dest, 32);
       return pco_bcsel(&tctx->b,
                        dest,
                        src,
@@ -3708,30 +3847,84 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
       src = pco_ref_bits(src, 32);
       break;
 
+   case nir_op_f2i8:
+   case nir_op_f2i16:
    case nir_op_f2i32:
    case nir_op_f2i32_rtne:
+   case nir_op_f2u8:
+   case nir_op_f2u16:
    case nir_op_f2u32:
+      dest = pco_ref_bits(dest, 32);
       roundzero = (op != nir_op_f2i32_rtne);
-      pck_fmt = (op == nir_op_f2u32) ? PCO_PCK_FMT_U32 : PCO_PCK_FMT_S32;
+      pck_fmt = (op == nir_op_f2u32 || op == nir_op_f2u16 || op == nir_op_f2u8)
+                   ? PCO_PCK_FMT_U32
+                   : PCO_PCK_FMT_S32;
       unpck = false;
       break;
 
-   /* Just consume/treat as 32-bit for now. */
-   /* TODO: support non-32 bit vars. */
+   case nir_op_i2i8:
    case nir_op_i2i16:
-   case nir_op_i2i32:
+   case nir_op_u2u8:
    case nir_op_u2u16:
-   case nir_op_u2u32:
       dest = pco_ref_bits(dest, 32);
       src = pco_ref_bits(src, 32);
       return pco_mov(&tctx->b, dest, src);
 
+   case nir_op_i2i32: {
+      unsigned src_bits = pco_ref_get_bits(src);
+      dest = pco_ref_bits(dest, 32);
+      src = pco_ref_bits(src, 32);
+      if (src_bits < 32)
+         return trans_sign_extend(tctx, dest, src, src_bits);
+      return pco_mov(&tctx->b, dest, src);
+   }
+
+   case nir_op_u2u32: {
+      unsigned src_bits = pco_ref_get_bits(src);
+      dest = pco_ref_bits(dest, 32);
+      src = pco_ref_bits(src, 32);
+      if (src_bits < 32) {
+         uint32_t mask = (1U << src_bits) - 1U;
+         pco_ref mask_ssa = pco_ref_new_ssa32(tctx->func);
+         pco_movi32(&tctx->b, mask_ssa, pco_ref_imm32(mask));
+         return pco_logical(&tctx->b,
+                            dest,
+                            pco_ref_null(),
+                            src,
+                            pco_ref_null(),
+                            mask_ssa,
+                            .logiop = PCO_LOGIOP_AND);
+      }
+      return pco_mov(&tctx->b, dest, src);
+   }
+
    case nir_op_i2f32:
-   case nir_op_u2f32:
+   case nir_op_u2f32: {
+      unsigned src_bits = pco_ref_get_bits(src);
+      src = pco_ref_bits(src, 32);
+      if (src_bits < 32) {
+         pco_ref ext = pco_ref_new_ssa32(tctx->func);
+         if (op == nir_op_i2f32) {
+            trans_sign_extend(tctx, ext, src, src_bits);
+         } else {
+            uint32_t mask = (1U << src_bits) - 1U;
+            pco_ref mask_ssa = pco_ref_new_ssa32(tctx->func);
+            pco_movi32(&tctx->b, mask_ssa, pco_ref_imm32(mask));
+            pco_logical(&tctx->b,
+                        ext,
+                        pco_ref_null(),
+                        src,
+                        pco_ref_null(),
+                        mask_ssa,
+                        .logiop = PCO_LOGIOP_AND);
+         }
+         src = ext;
+      }
       roundzero = tctx->ftz32b;
       pck_fmt = (op == nir_op_u2f32) ? PCO_PCK_FMT_U32 : PCO_PCK_FMT_S32;
       unpck = true;
       break;
+   }
 
    default:
       UNREACHABLE("Unsupported conversion op.");
@@ -3786,6 +3979,13 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_fadd:
+      if (direct_reduction_add(tctx, &alu->def)) {
+         for (unsigned i = 0; i < 2; i++)
+            src[i] = scalar_reg_src(tctx, alu->src[i].src.ssa, src[i]);
+         nir_intrinsic_instr *store = scalar_reg_store(&alu->def);
+         if (store)
+            dest = pco_ref_ssa_vreg(tctx->func, pco_ref_nir_src(&store->src[1]), 32);
+      }
       instr = pco_fadd(&tctx->b, dest, src[0], src[1]);
       break;
 
@@ -4020,6 +4220,26 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_iand:
+      if (alu->def.bit_size == 32 && alu->def.num_components == 1 &&
+          tctx->stage == MESA_SHADER_COMPUTE &&
+          tctx->shader->data.cs.global_shmem && tctx->pco_ctx->dev_info &&
+          tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          single_slot_workgroup(tctx)) {
+         /* Round a packed buffer address down to a dword without loading
+          * an all-ones mask through SH and TEMP.
+          */
+         uint64_t mask;
+         unsigned i = nir_src_is_const(alu->src[0].src) ? 0 : 1;
+         if (nir_alu_src_comp_get_uint(alu->src[i], 0, &mask) &&
+             mask == 0xfffffffc) {
+            pco_ref high = pco_ref_new_ssa32(tctx->func);
+            pco_ref shift = pco_ref_imm32(2);
+            trans_shift(tctx, nir_op_ushr, high, src[1 - i], shift);
+            instr = trans_shift(tctx, nir_op_ishl, dest, high, shift);
+            break;
+         }
+      }
+      FALLTHROUGH;
    case nir_op_ior:
    case nir_op_ixor:
    case nir_op_inot:
@@ -4070,18 +4290,26 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_b2f32:
+   case nir_op_b2i8:
+   case nir_op_b2i16:
    case nir_op_b2i32:
    case nir_op_f2f16:
    case nir_op_f2f16_rtne:
    case nir_op_f2f16_rtz:
    case nir_op_f2f32:
+   case nir_op_f2i8:
+   case nir_op_f2i16:
    case nir_op_f2i32:
    case nir_op_f2i32_rtne:
+   case nir_op_f2u8:
+   case nir_op_f2u16:
    case nir_op_f2u32:
    case nir_op_i2f32:
+   case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_i2i32:
    case nir_op_u2f32:
+   case nir_op_u2u8:
    case nir_op_u2u16:
    case nir_op_u2u32:
       instr = trans_conv(tctx, alu->op, dest, src[0]);
@@ -4406,8 +4634,35 @@ static void trans_if(trans_ctx *tctx,
    pif->cf_node.parent = parent_cf_node;
    list_addtail(&pif->cf_node.link, cf_node_list);
 
-   pif->cond = pco_ref_nir_src_t(&nif->condition, tctx);
+   nir_def *cond = nif->condition.ssa;
+   pif->cond = pco_ref_nir_def_t(cond, tctx);
    assert(pco_ref_is_scalar(pif->cond));
+
+   if (tctx->pco_ctx->dev_info &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       list_is_singular(&cond->uses) && nir_def_is_alu(cond)) {
+      nir_alu_instr *cmp = nir_def_as_alu(cond);
+      nir_op inverted;
+      switch (cmp->op) {
+      case nir_op_ieq: inverted = nir_op_ine; break;
+      case nir_op_ine: inverted = nir_op_ieq; break;
+      case nir_op_ilt: inverted = nir_op_ige; break;
+      case nir_op_ige: inverted = nir_op_ilt; break;
+      case nir_op_ult: inverted = nir_op_uge; break;
+      case nir_op_uge: inverted = nir_op_ult; break;
+      default: inverted = nir_num_opcodes; break;
+      }
+      if (inverted != nir_num_opcodes && cmp->src[0].src.ssa->bit_size == 32) {
+         /* The usual TSTZ sets p0 when the NIR condition is false. Invert
+          * the integer comparison to retain that polarity. CF lowering
+          * moves the compare next to CNDST so it can wait on p0.
+          */
+         pif->cond = pco_ref_pred(PCO_PRED_P0);
+         pco_ref a = pco_ref_nir_alu_src_t(cmp, 0, tctx);
+         pco_ref b = pco_ref_nir_alu_src_t(cmp, 1, tctx);
+         pif->predicate_compare = trans_cmp(tctx, inverted, pif->cond, a, b);
+      }
+   }
 
    bool has_then = !nir_cf_list_is_empty_block(&nif->then_list);
    bool has_else = !nir_cf_list_is_empty_block(&nif->else_list);
@@ -4576,6 +4831,10 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
 
    if (shader->stage == MESA_SHADER_FRAGMENT)
       tctx.olchk = !data->fs.uses.olchk_skip;
+
+   if (shader->stage == MESA_SHADER_COMPUTE && shader->data.cs.global_shmem &&
+       ctx->dev_info && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      tctx.volcanic_cached_loads = debug_get_bool_option("PVR_VOLCANIC_CACHED_LD", true);
 
    nir_foreach_function_with_impl (func, impl, nir) {
       trans_func(&tctx, impl);
