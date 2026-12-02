@@ -245,10 +245,11 @@ VkResult PVR_PER_ARCH(CreateBufferView)(
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    const uint32_t texformat = pvr_arch_get_tex_format(pCreateInfo->format);
+   const uint32_t elements = MAX2(bview->vk.elements, 1U);
    uint64_t words[4] = { 0 };
    struct pvr_volcanic_tex_image_info tex_info = {
-      .width = MIN2(bview->vk.elements, PVR_BUFFER_VIEW_WIDTH),
-      .height = DIV_ROUND_UP(bview->vk.elements, PVR_BUFFER_VIEW_WIDTH),
+      .width = MIN2(elements, PVR_BUFFER_VIEW_WIDTH),
+      .height = DIV_ROUND_UP(elements, PVR_BUFFER_VIEW_WIDTH),
       /* PCO uses 8192 elements per row. This pitch is aligned for every
        * texel size and is unused when all elements fit in a single row.
        */

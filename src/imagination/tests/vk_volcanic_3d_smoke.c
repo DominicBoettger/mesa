@@ -1013,6 +1013,7 @@ enum render_probe {
    PROBE_LOAD_RGBA32F,
    PROBE_LOAD_RGBA32UI,
    PROBE_LOAD_R32UI_SPLIT,
+   PROBE_LOAD_RG16F_SPLIT,
    PROBE_LARGE_TEXEL,
 };
 
@@ -1052,16 +1053,18 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    const bool partial = test == PROBE_PARTIAL_CLEAR;
    const bool tiled = test == PROBE_TILE_COORDS;
    const bool xfb = test == PROBE_XFB;
-   const bool load = test >= PROBE_LOAD_RGBA32F && test <= PROBE_LOAD_R32UI_SPLIT;
-   const bool split = test == PROBE_LOAD_R32UI_SPLIT;
+   const bool load = test >= PROBE_LOAD_RGBA32F && test <= PROBE_LOAD_RG16F_SPLIT;
+   const bool split = test == PROBE_LOAD_R32UI_SPLIT || test == PROBE_LOAD_RG16F_SPLIT;
+   const bool rg16f = test == PROBE_LOAD_RG16F_SPLIT;
    const bool texel = test == PROBE_LARGE_TEXEL;
    const VkFormat format = layered ? VK_FORMAT_R8_UNORM :
                            test == PROBE_LOAD_RGBA32F ? VK_FORMAT_R32G32B32A32_SFLOAT :
                            test == PROBE_LOAD_RGBA32UI ? VK_FORMAT_R32G32B32A32_UINT :
+                           rg16f ? VK_FORMAT_R16G16_SFLOAT :
                            split ? VK_FORMAT_R32_UINT : VK_FORMAT_R8G8B8A8_UNORM;
    VkClearColorValue initial = { .uint32 = { 0xdeadbeef, 0x10203040, 0x98765432, 0xfedcba98 } };
    VkClearColorValue drawn = { .uint32 = { 0x12345678, 0x80000001, 0x13579bdf, 0xabcdef01 } };
-   if (test == PROBE_LOAD_RGBA32F) {
+   if (test == PROBE_LOAD_RGBA32F || rg16f) {
       initial = (VkClearColorValue){ .float32 = { 0.5f, -17.25f, 1024.0f, 7.75f } };
       drawn = (VkClearColorValue){ .float32 = { -2.0f, 3.5f, 256.0f, 0.125f } };
    }
@@ -1199,8 +1202,9 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
       modules[1].pCode = large_texel_spv;
       modules[1].codeSize = sizeof(large_texel_spv);
    } else if (load) {
-      modules[1].pCode = test == PROBE_LOAD_RGBA32F ? load_float_spv : load_uint_spv;
-      modules[1].codeSize = test == PROBE_LOAD_RGBA32F ? sizeof(load_float_spv) : sizeof(load_uint_spv);
+      const bool float_load = test == PROBE_LOAD_RGBA32F || rg16f;
+      modules[1].pCode = float_load ? load_float_spv : load_uint_spv;
+      modules[1].codeSize = float_load ? sizeof(load_float_spv) : sizeof(load_uint_spv);
    }
    for (unsigned i = 0; i < 2; i++) {
       stages[i] = (VkPipelineShaderStageCreateInfo){
@@ -1372,7 +1376,14 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
                               x < area.offset.x + area.extent.width && y < area.offset.y + area.extent.height;
                if (load) {
                   bool covered = in_area && (x < scissor.extent.width || (split && x >= 40));
-                  memcpy(expected, covered ? &drawn : &initial, cpp);
+                  if (rg16f) {
+                     /* IEEE-754 binary16: (0.5, -17.25) vs (-2.0, 3.5). */
+                     const uint16_t init_f16[2] = { 0x3800, 0xcc50 };
+                     const uint16_t drawn_f16[2] = { 0xc000, 0x4300 };
+                     memcpy(expected, covered ? drawn_f16 : init_f16, cpp);
+                  } else {
+                     memcpy(expected, covered ? &drawn : &initial, cpp);
+                  }
                } else if (texel) {
                   memcpy(expected, probe_colors[x < 4 ? x : 4], cpp);
                } else if (mip == ici.mipLevels - 1 && l == layers - 1 && in_area) {
@@ -1394,7 +1405,8 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    }
    if ((load || texel) && verify)
       printf("load-texel-etc2 %s pixels=%u mismatches=%u\n",
-             texel ? "16500 texels" : split ? "R32_UINT split" :
+             texel ? "16500 texels" : rg16f ? "R16G16_SFLOAT split" :
+             split ? "R32_UINT split" :
              test == PROBE_LOAD_RGBA32F ? "RGBA32F" : "RGBA32UI", pixels, mismatches);
    else if (!load && !texel)
       printf("%s %s pixels=%u mismatches=%u\n", xfb ? "xfb" : "pvr05-pbe",

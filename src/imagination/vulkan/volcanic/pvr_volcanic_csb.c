@@ -2073,13 +2073,17 @@ uint32_t pvr_volcanic_pack_cr_isp_ctl(uint16_t tiles_in_flight_pipe_ctl,
    return word;
 }
 
-uint32_t pvr_volcanic_pack_pixel_output_ctrl(unsigned accum_bytes)
+uint32_t pvr_volcanic_pack_pixel_output_ctrl(unsigned output_dwords)
 {
    uint32_t word;
-   assert(accum_bytes <= 16);
    pvr_csb_pack (&word, CR_USC_PIXEL_OUTPUT_CTRL, ctrl) {
-      /* Width 0 reserves two output registers, width 1 reserves four. */
-      ctrl.width = accum_bytes > 8;
+      /* Width 0 reserves two output registers, 1 reserves four, 2 reserves eight. */
+      if (output_dwords > 4U)
+         ctrl.width = 2U;
+      else if (output_dwords > 2U)
+         ctrl.width = 1U;
+      else
+         ctrl.width = 0U;
    }
    return word;
 }

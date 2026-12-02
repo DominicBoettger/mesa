@@ -538,7 +538,10 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
          /* The rectangular descriptor includes padding in the last row. */
          nir_def *elements = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
-         index = nir_umin(b, index, nir_iadd_imm(b, elements, -1));
+         nir_def *last = nir_bcsel(b, nir_ieq_imm(b, elements, 0),
+                                   nir_imm_int(b, 0),
+                                   nir_iadd_imm(b, elements, -1));
+         index = nir_umin(b, index, last);
       }
       tex_srcs[nir_tex_src_coord] =
          nir_vec2(b, nir_umod_imm(b, index, PVR_BUFFER_VIEW_WIDTH),
@@ -1226,7 +1229,10 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
                                             .desc_set = desc_set, .binding = binding);
       nir_def *elements = nir_channel(b, meta, PCO_IMAGE_META_BUFFER_ELEMS);
-      coords = nir_umin(b, coords, nir_iadd_imm(b, elements, -1));
+      nir_def *last = nir_bcsel(b, nir_ieq_imm(b, elements, 0),
+                                nir_imm_int(b, 0),
+                                nir_iadd_imm(b, elements, -1));
+      coords = nir_umin(b, coords, last);
    }
 
    if (intr->intrinsic == nir_intrinsic_image_deref_atomic ||
