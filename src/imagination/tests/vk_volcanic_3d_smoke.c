@@ -30,6 +30,7 @@
 #include <vulkan/vulkan.h>
 
 #include "pvr_volcanic_xfb_shader.h"
+#include "pvr_volcanic_load_shaders.h"
 
 /*
  * spirv-val (--target-env vulkan1.2) verified GLSL 450 vertex shader:
@@ -919,11 +920,101 @@ static unsigned check_xfb_probe(const uint32_t *actual)
    return mismatches;
 }
 
+struct probe_buffer {
+   VkBuffer buffer;
+   VkDeviceMemory memory;
+   void *map;
+};
+
+static int probe_buffer_create(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                               VkDevice device, const VkPhysicalDeviceMemoryProperties *props,
+                               VkDeviceSize bytes, VkBufferUsageFlags usage, struct probe_buffer *buf)
+{
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkMapMemory);
+   VkBufferCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = usage,
+   };
+   CHECK_VK(p_vkCreateBuffer(device, &info, NULL, &buf->buffer));
+   VkMemoryRequirements req;
+   p_vkGetBufferMemoryRequirements(device, buf->buffer, &req);
+   VkMemoryAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size, .memoryTypeIndex = coherent_memory_type(props, req),
+   };
+   if (alloc.memoryTypeIndex == UINT32_MAX)
+      return 1;
+   CHECK_VK(p_vkAllocateMemory(device, &alloc, NULL, &buf->memory));
+   CHECK_VK(p_vkBindBufferMemory(device, buf->buffer, buf->memory, 0));
+   CHECK_VK(p_vkMapMemory(device, buf->memory, 0, bytes, 0, &buf->map));
+   return 0;
+}
+
+struct texel_probe {
+   struct probe_buffer buf;
+   VkBufferView view;
+   VkDescriptorSetLayout layout;
+   VkDescriptorPool pool;
+   VkDescriptorSet set;
+};
+
+static const uint32_t probe_indices[] = { 0, 8191, 8192, 8193, 16499 };
+static const uint8_t probe_colors[][4] = {
+   { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 255 },
+   { 255, 255, 0, 255 }, { 0, 255, 255, 255 },
+};
+
+static int create_texel_probe(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                              VkDevice device, const VkPhysicalDeviceMemoryProperties *props,
+                              struct texel_probe *tex)
+{
+   LOAD_DEV(vkCreateBufferView);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkCreateDescriptorPool);
+   LOAD_DEV(vkAllocateDescriptorSets);
+   LOAD_DEV(vkUpdateDescriptorSets);
+   const unsigned bytes = 16500 * 4;
+   if (probe_buffer_create(p_vkGetDeviceProcAddr, device, props, bytes,
+                           VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, &tex->buf))
+      return 1;
+   memset(tex->buf.map, 0, bytes);
+   for (unsigned i = 0; i < sizeof(probe_indices) / sizeof(probe_indices[0]); ++i)
+      memcpy((uint8_t *)tex->buf.map + 4 * probe_indices[i], probe_colors[i], 4);
+   VkBufferViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+      .buffer = tex->buf.buffer, .format = VK_FORMAT_R8G8B8A8_UNORM, .range = bytes };
+   CHECK_VK(p_vkCreateBufferView(device, &view, NULL, &tex->view));
+   VkDescriptorSetLayoutBinding binding = { .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
+   VkDescriptorSetLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1, .pBindings = &binding };
+   CHECK_VK(p_vkCreateDescriptorSetLayout(device, &layout, NULL, &tex->layout));
+   VkDescriptorPoolSize size = { binding.descriptorType, 1 };
+   VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .poolSizeCount = 1, .pPoolSizes = &size, .maxSets = 1 };
+   CHECK_VK(p_vkCreateDescriptorPool(device, &pool, NULL, &tex->pool));
+   VkDescriptorSetAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = tex->pool, .descriptorSetCount = 1, .pSetLayouts = &tex->layout };
+   CHECK_VK(p_vkAllocateDescriptorSets(device, &alloc, &tex->set));
+   VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = tex->set, .descriptorCount = 1, .descriptorType = binding.descriptorType,
+      .pTexelBufferView = &tex->view };
+   p_vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+   return 0;
+}
+
 enum render_probe {
    PROBE_R8_SUBRESOURCE,
    PROBE_PARTIAL_CLEAR,
    PROBE_TILE_COORDS,
    PROBE_XFB,
+   PROBE_LOAD_RGBA32F,
+   PROBE_LOAD_RGBA32UI,
+   PROBE_LOAD_R32UI_SPLIT,
+   PROBE_LOAD_RG16F_SPLIT,
+   PROBE_LARGE_TEXEL,
 };
 
 static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice device,
@@ -962,19 +1053,34 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    const bool partial = test == PROBE_PARTIAL_CLEAR;
    const bool tiled = test == PROBE_TILE_COORDS;
    const bool xfb = test == PROBE_XFB;
-   const VkFormat format = layered ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+   const bool load = test >= PROBE_LOAD_RGBA32F && test <= PROBE_LOAD_RG16F_SPLIT;
+   const bool split = test == PROBE_LOAD_R32UI_SPLIT || test == PROBE_LOAD_RG16F_SPLIT;
+   const bool rg16f = test == PROBE_LOAD_RG16F_SPLIT;
+   const bool texel = test == PROBE_LARGE_TEXEL;
+   const VkFormat format = layered ? VK_FORMAT_R8_UNORM :
+                           test == PROBE_LOAD_RGBA32F ? VK_FORMAT_R32G32B32A32_SFLOAT :
+                           test == PROBE_LOAD_RGBA32UI ? VK_FORMAT_R32G32B32A32_UINT :
+                           rg16f ? VK_FORMAT_R16G16_SFLOAT :
+                           split ? VK_FORMAT_R32_UINT : VK_FORMAT_R8G8B8A8_UNORM;
+   VkClearColorValue initial = { .uint32 = { 0xdeadbeef, 0x10203040, 0x98765432, 0xfedcba98 } };
+   VkClearColorValue drawn = { .uint32 = { 0x12345678, 0x80000001, 0x13579bdf, 0xabcdef01 } };
+   if (test == PROBE_LOAD_RGBA32F || rg16f) {
+      initial = (VkClearColorValue){ .float32 = { 0.5f, -17.25f, 1024.0f, 7.75f } };
+      drawn = (VkClearColorValue){ .float32 = { -2.0f, 3.5f, 256.0f, 0.125f } };
+   }
    const uint32_t size = tiled ? 256 : 64, layers = layered ? 2 : 1;
-   VkRect2D area = partial ? (VkRect2D){ { 7, 11 }, { 43, 37 } } :
+   VkRect2D area = (partial || load) ? (VkRect2D){ { 7, 11 }, { 43, 37 } } :
                              (VkRect2D){ { 0, 0 }, { size, size } };
-   VkRect2D scissor = { { 0, 0 }, { partial ? 29 : size, size } };
+   VkRect2D scissor = { { 0, 0 }, { (partial || load) ? 29 : size, size } };
    VkImageCreateInfo ici = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
       .format = format, .extent = { layered ? 2 * size : size, layered ? 2 * size : size, 1 }, .mipLevels = layered ? 2 : 1, .arrayLayers = layers,
       .samples = VK_SAMPLE_COUNT_1_BIT,
       .tiling = layered ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR,
       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-               (layered ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0),
-      .initialLayout = layered ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED,
+               (layered ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0) |
+               (layered || load ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0),
+      .initialLayout = layered || load ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED,
    };
    VkImage image;
    CHECK_VK(p_vkCreateImage(device, &ici, NULL, &image));
@@ -1037,10 +1143,10 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
       .format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
       .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-      .initialLayout = layered ? VK_IMAGE_LAYOUT_GENERAL : xfb ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED, .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .initialLayout = layered || load ? VK_IMAGE_LAYOUT_GENERAL : xfb ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED, .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
    };
    VkAttachmentDescription attachments[] = { att, att };
-   if (layered)
+   if (layered || load)
       attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
    VkAttachmentReference colors[] = {
       { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }, { 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
@@ -1053,8 +1159,8 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    };
    VkSubpassDependency dep = {
       .srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
-      .srcStageMask = layered ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_HOST_BIT,
-      .srcAccessMask = layered ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_HOST_WRITE_BIT,
+      .srcStageMask = layered || load ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_HOST_BIT,
+      .srcAccessMask = layered || load ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_HOST_WRITE_BIT,
       .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
       .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
    };
@@ -1072,17 +1178,39 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    VkFramebuffer fb;
    CHECK_VK(p_vkCreateFramebuffer(device, &fci, NULL, &fb));
    VkPipelineLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+   struct texel_probe tex = { 0 };
+   if (texel) {
+      if (create_texel_probe(p_vkGetDeviceProcAddr, device, props, &tex))
+         return 1;
+      lci.setLayoutCount = 1;
+      lci.pSetLayouts = &tex.layout;
+   }
    VkPipelineLayout layout;
    CHECK_VK(p_vkCreatePipelineLayout(device, &lci, NULL, &layout));
    VkPipelineShaderStageCreateInfo stages[2];
+   VkShaderModuleCreateInfo modules[] = {
+      { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .pCode = xfb ? xfb_vert_spv : cover_spv,
+        .codeSize = xfb ? sizeof(xfb_vert_spv) : sizeof(cover_spv) },
+      { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .pCode = volcanic_frag_red_spv, .codeSize = sizeof(volcanic_frag_red_spv) },
+   };
+   if (tiled) {
+      modules[1].pCode = coords_spv;
+      modules[1].codeSize = sizeof(coords_spv);
+   } else if (texel) {
+      modules[1].pCode = large_texel_spv;
+      modules[1].codeSize = sizeof(large_texel_spv);
+   } else if (load) {
+      const bool float_load = test == PROBE_LOAD_RGBA32F || rg16f;
+      modules[1].pCode = float_load ? load_float_spv : load_uint_spv;
+      modules[1].codeSize = float_load ? sizeof(load_float_spv) : sizeof(load_uint_spv);
+   }
    for (unsigned i = 0; i < 2; i++) {
-      VkShaderModuleCreateInfo sm = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-         .pCode = !i ? (xfb ? xfb_vert_spv : cover_spv) : tiled ? coords_spv : volcanic_frag_red_spv,
-         .codeSize = !i ? (xfb ? sizeof(xfb_vert_spv) : sizeof(cover_spv)) : tiled ? sizeof(coords_spv) : sizeof(volcanic_frag_red_spv) };
       stages[i] = (VkPipelineShaderStageCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pName = "main",
          .stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT };
-      CHECK_VK(p_vkCreateShaderModule(device, &sm, NULL, &stages[i].module));
+      CHECK_VK(p_vkCreateShaderModule(device, &modules[i], NULL, &stages[i].module));
    }
    VkViewport vp = { 0, 0, size, size, 0, 1 };
    VkPipelineViewportStateCreateInfo viewport = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
@@ -1102,6 +1230,11 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
       .stageCount = 2, .pStages = stages, .layout = layout, .renderPass = pass, .subpass = layered ? 1 : 0,
       .pInputAssemblyState = &ia, .pVertexInputState = &vi, .pViewportState = &viewport,
       .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb };
+   const VkDynamicState scissor_state = VK_DYNAMIC_STATE_SCISSOR;
+   VkPipelineDynamicStateCreateInfo dynamic = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 1, .pDynamicStates = &scissor_state };
+   if (split)
+      pci.pDynamicState = &dynamic;
    VkPipeline pipe;
    CHECK_VK(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, NULL, &pipe));
    if (binary_bytes && check_probe_binary(p_vkGetDeviceProcAddr, device, pipe, 2, binary_bytes))
@@ -1141,24 +1274,54 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
       .image = image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, ici.mipLevels, 0, layers },
    };
-   if (layered) {
+   if (layered || load) {
       LOAD_DEV(vkCmdClearColorImage);
       p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, NULL, 0, NULL, 1, &image_barrier);
       const VkClearColorValue sentinel = { .float32 = { 0x55 / 255.0f } };
-      p_vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_GENERAL, &sentinel,
+      p_vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_GENERAL, load ? &initial : &sentinel,
                              1, &image_barrier.subresourceRange);
    }
    VkClearValue clear[2] = { { .color.float32 = { 0, 1, 0, 1 } },
                              { .color.float32 = { 0, 1, 0, 1 } } };
    VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
       .renderPass = pass, .framebuffer = fb, .renderArea = area, .clearValueCount = layered ? 2 : 1, .pClearValues = clear };
+   VkEvent event = VK_NULL_HANDLE;
+   VkMemoryBarrier2 event_barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+   };
+   VkDependencyInfo wait = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1, .pMemoryBarriers = &event_barrier };
+   if (split) {
+      LOAD_DEV(vkCreateEvent);
+      LOAD_DEV(vkCmdSetEvent2KHR);
+      VkEventCreateInfo info = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+      CHECK_VK(p_vkCreateEvent(device, &info, NULL, &event));
+      p_vkCmdSetEvent2KHR(cmd, event, &wait);
+   }
    p_vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
    if (layered) {
       LOAD_DEV(vkCmdNextSubpass);
       p_vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
    }
    p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   if (texel) {
+      LOAD_DEV(vkCmdBindDescriptorSets);
+      p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &tex.set, 0, NULL);
+   }
+   if (split) {
+      LOAD_DEV(vkCmdSetScissor);
+      LOAD_DEV(vkCmdWaitEvents2KHR);
+      p_vkCmdSetScissor(cmd, 0, 1, &scissor);
+      p_vkCmdDraw(cmd, 3, 1, 0, 0);
+      p_vkCmdWaitEvents2KHR(cmd, 1, &event, &wait);
+      VkRect2D right = { { 40, 0 }, { size - 40, size } };
+      p_vkCmdSetScissor(cmd, 0, 1, &right);
+   }
    if (xfb) {
       if (record_xfb_probe(p_vkGetDeviceProcAddr, device, cmd, pipe, &rp, capture_buffer))
          return 1;
@@ -1183,7 +1346,8 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    bool counters_ok = true;
    unsigned mismatches = 0;
    unsigned pixels = 0;
-   for (unsigned mip = 0; mip < ici.mipLevels; ++mip) {
+   const bool check_pixels = verify || (!load && !texel);
+   for (unsigned mip = 0; check_pixels && mip < ici.mipLevels; ++mip) {
       uint32_t side = ici.extent.width >> mip;
       for (uint32_t l = 0; l < layers; l++) {
          VkImageSubresource resource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, l };
@@ -1195,7 +1359,7 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
             p_vkGetImageSubresourceLayout(device, image, &resource, &storage);
          }
          VkDeviceSize mapped_size = layered ? readback_size : req.size;
-         unsigned cpp = layered ? 1 : 4;
+         unsigned cpp = layered ? 1 : load && !split ? 16 : 4;
          VkDeviceSize row_bytes = (VkDeviceSize)side * cpp;
          if (storage.offset > mapped_size || row_bytes > mapped_size - storage.offset ||
              storage.rowPitch < row_bytes ||
@@ -1206,23 +1370,46 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
          for (uint32_t y = 0; y < side; y++) {
             for (uint32_t x = 0; x < side; x++) {
                const uint8_t *px = (uint8_t *)mapped + storage.offset + y * storage.rowPitch + x * cpp;
-               uint8_t expected[4] = { 0x55, 0x55, 0x55, 0x55 };
+               uint8_t expected[16] = { 0x55, 0x55, 0x55, 0x55 };
                pixels++;
-               if (mip == ici.mipLevels - 1 && l == layers - 1 && x >= (uint32_t)area.offset.x && y >= (uint32_t)area.offset.y &&
-                   x < area.offset.x + area.extent.width && y < area.offset.y + area.extent.height) {
+               bool in_area = x >= (uint32_t)area.offset.x && y >= (uint32_t)area.offset.y &&
+                              x < area.offset.x + area.extent.width && y < area.offset.y + area.extent.height;
+               if (load) {
+                  bool covered = in_area && (x < scissor.extent.width || (split && x >= 40));
+                  if (rg16f) {
+                     /* IEEE-754 binary16: (0.5, -17.25) vs (-2.0, 3.5). */
+                     const uint16_t init_f16[2] = { 0x3800, 0xcc50 };
+                     const uint16_t drawn_f16[2] = { 0xc000, 0x4300 };
+                     memcpy(expected, covered ? drawn_f16 : init_f16, cpp);
+                  } else {
+                     memcpy(expected, covered ? &drawn : &initial, cpp);
+                  }
+               } else if (texel) {
+                  memcpy(expected, probe_colors[x < 4 ? x : 4], cpp);
+               } else if (mip == ici.mipLevels - 1 && l == layers - 1 && in_area) {
                   expected[0] = tiled ? x : x < scissor.extent.width ? 255 : 0;
                   expected[1] = tiled ? y : x < scissor.extent.width ? 0 : 255;
                   expected[2] = tiled ? 255 : 0;
                   expected[3] = 255;
                }
-               if (memcmp(px, expected, cpp) != 0 && mismatches++ == 0)
-                  printf("first mismatch layer=%u x=%u y=%u actual=%02x expected=%02x\n",
-                         l, x, y, px[0], expected[0]);
+               if (memcmp(px, expected, cpp) != 0 && mismatches++ == 0) {
+                  unsigned byte = 0;
+                  while (px[byte] == expected[byte])
+                     byte++;
+                  printf("first mismatch layer=%u x=%u y=%u byte=%u actual=%02x expected=%02x\n",
+                         l, x, y, byte, px[byte], expected[byte]);
+               }
             }
          }
       }
    }
-   printf("%s %s pixels=%u mismatches=%u\n", xfb ? "xfb" : "pvr05-pbe",
+   if ((load || texel) && verify)
+      printf("load-texel-etc2 %s pixels=%u mismatches=%u\n",
+             texel ? "16500 texels" : rg16f ? "R16G16_SFLOAT split" :
+             split ? "R32_UINT split" :
+             test == PROBE_LOAD_RGBA32F ? "RGBA32F" : "RGBA32UI", pixels, mismatches);
+   else if (!load && !texel)
+      printf("%s %s pixels=%u mismatches=%u\n", xfb ? "xfb" : "pvr05-pbe",
           xfb ? "byte-count draw" : layered ? "R8 layer 1 mip 1 attachment 1" : partial ? "partial clear and draw" : "256x256 EOT",
           pixels, mismatches);
    if (xfb) {
@@ -1238,6 +1425,22 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    for (unsigned i = 0; i < 2; i++)
       p_vkDestroyShaderModule(device, stages[i].module, NULL);
    p_vkDestroyPipelineLayout(device, layout, NULL);
+   if (split) {
+      LOAD_DEV(vkDestroyEvent);
+      p_vkDestroyEvent(device, event, NULL);
+   }
+   if (texel) {
+      LOAD_DEV(vkDestroyDescriptorPool);
+      LOAD_DEV(vkDestroyDescriptorSetLayout);
+      LOAD_DEV(vkDestroyBufferView);
+      LOAD_DEV(vkDestroyBuffer);
+      p_vkDestroyDescriptorPool(device, tex.pool, NULL);
+      p_vkDestroyDescriptorSetLayout(device, tex.layout, NULL);
+      p_vkDestroyBufferView(device, tex.view, NULL);
+      p_vkUnmapMemory(device, tex.buf.memory);
+      p_vkDestroyBuffer(device, tex.buf.buffer, NULL);
+      p_vkFreeMemory(device, tex.buf.memory, NULL);
+   }
    p_vkDestroyFramebuffer(device, fb, NULL);
    p_vkDestroyRenderPass(device, pass, NULL);
    for (unsigned i = 0; i < fci.attachmentCount; i++)
@@ -1253,6 +1456,112 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    }
    p_vkFreeMemory(device, mem, NULL);
    return !counters_ok || (verify && mismatches != 0);
+}
+
+static int probe_etc2(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice device,
+                      VkQueue queue, VkCommandBuffer cmd,
+                      const VkPhysicalDeviceMemoryProperties *props)
+{
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkCmdPipelineBarrier);
+   LOAD_DEV(vkCmdCopyBufferToImage);
+   LOAD_DEV(vkCmdBlitImage);
+   LOAD_DEV(vkCmdCopyImageToBuffer);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkUnmapMemory);
+   LOAD_DEV(vkFreeMemory);
+
+   /* Individual mode, vertical subblocks, table 0, selector 0:
+    * base colors 0 and 136, plus the ETC intensity modifier of 2.
+    */
+   const uint8_t block[8] = { 0x08, 0x08, 0x08, 0, 0, 0, 0, 0 };
+   enum { width = 8, height = 4, image_bytes = width * height * 4 };
+   struct probe_buffer staging;
+   if (probe_buffer_create(p_vkGetDeviceProcAddr, device, props,
+                           sizeof(block) + 2 * image_bytes,
+                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           &staging))
+      return 1;
+   memcpy(staging.map, block, sizeof(block));
+   memset((uint8_t *)staging.map + sizeof(block), 0xcc, 2 * image_bytes);
+   VkImage images[2];
+   VkDeviceMemory memory[2];
+   VkImageMemoryBarrier barriers[2];
+   for (unsigned i = 0; i < 2; i++) {
+      VkImageCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+         .format = i ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
+         .extent = { i ? width : 4, height, 1 }, .mipLevels = 1, .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      };
+      CHECK_VK(p_vkCreateImage(device, &info, NULL, &images[i]));
+      VkMemoryRequirements req;
+      p_vkGetImageMemoryRequirements(device, images[i], &req);
+      VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = req.size, .memoryTypeIndex = (uint32_t)__builtin_ctz(req.memoryTypeBits) };
+      CHECK_VK(p_vkAllocateMemory(device, &alloc, NULL, &memory[i]));
+      CHECK_VK(p_vkBindImageMemory(device, images[i], memory[i], 0));
+      barriers[i] = (VkImageMemoryBarrier){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = images[i], .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+      };
+   }
+   VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+   CHECK_VK(p_vkBeginCommandBuffer(cmd, &begin));
+   p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 0, NULL, 0, NULL, 2, barriers);
+   VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                              .imageExtent = { 4, 4, 1 } };
+   p_vkCmdCopyBufferToImage(cmd, staging.buffer, images[0], VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+   VkMemoryBarrier transfer = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+      .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+   };
+   VkImageBlit blit = {
+      .srcSubresource = copy.imageSubresource, .dstSubresource = copy.imageSubresource,
+      .srcOffsets = { { 0, 0, 0 }, { 4, 4, 1 } }, .dstOffsets = { { 0, 0, 0 }, { width, height, 1 } },
+   };
+   for (unsigned i = 0; i < 2; ++i) {
+      p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &transfer, 0, NULL, 0, NULL);
+      p_vkCmdBlitImage(cmd, images[0], VK_IMAGE_LAYOUT_GENERAL, images[1], VK_IMAGE_LAYOUT_GENERAL,
+                       1, &blit, i ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+      p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &transfer, 0, NULL, 0, NULL);
+      copy.bufferOffset = sizeof(block) + i * image_bytes;
+      copy.imageExtent.width = width;
+      p_vkCmdCopyImageToBuffer(cmd, images[1], VK_IMAGE_LAYOUT_GENERAL, staging.buffer, 1, &copy);
+   }
+   if (probe_submit(p_vkGetDeviceProcAddr, device, cmd, queue))
+      return 1;
+   unsigned mismatches = 0;
+   const uint8_t linear[width] = { 2, 2, 2, 36, 104, 138, 138, 138 };
+   for (unsigned i = 0; i < 2; i++) {
+      const uint8_t *pixels = (const uint8_t *)staging.map + sizeof(block) + i * image_bytes;
+      for (unsigned j = 0; j < width * height; j++) {
+         unsigned x = j % width;
+         uint8_t gray = i ? linear[x] : x < 4 ? 2 : 138;
+         const uint8_t expected[] = { gray, gray, gray, 255 };
+         mismatches += memcmp(pixels + j * 4, expected, 4) != 0;
+      }
+      p_vkDestroyImage(device, images[i], NULL);
+      p_vkFreeMemory(device, memory[i], NULL);
+   }
+   p_vkUnmapMemory(device, staging.memory);
+   p_vkDestroyBuffer(device, staging.buffer, NULL);
+   p_vkFreeMemory(device, staging.memory, NULL);
+   printf("ETC2 nearest and linear pixels=%u mismatches=%u\n", 2 * width * height, mismatches);
+   return mismatches != 0;
 }
 
 static int probe_iadd(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice device,
@@ -1395,7 +1704,7 @@ int main(int argc, char **argv)
          dump_cs = true;
       } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
          printf("Usage: %s [--icd <libvulkan_powervr_mesa.so>] "
-                "[--mode clear|triangle|both|vbo-color|quad|quad-vbo40|quad-texpds|quad-smp|pvr05-pbe|pvr02-iadd|xfb] "
+                "[--mode clear|triangle|both|vbo-color|quad|quad-vbo40|quad-texpds|quad-smp|pvr05-pbe|pvr02-iadd|xfb|load-texel-etc2] "
                 "[--width N] [--height N] "
                 "[--require-binary] [--verify-pixels] [--dump-ppm <path>] "
                 "[--dump-cs]\n",
@@ -1418,11 +1727,12 @@ int main(int argc, char **argv)
    const bool run_pbe = strcmp(mode, "pvr05-pbe") == 0;
    const bool run_iadd = strcmp(mode, "pvr02-iadd") == 0;
    const bool run_xfb = strcmp(mode, "xfb") == 0;
+   const bool run_load = strcmp(mode, "load-texel-etc2") == 0;
    if (!run_clear && !run_tri && !run_vbo && !run_quad && !run_variant &&
-       !run_pbe && !run_iadd && !run_xfb) {
+       !run_pbe && !run_iadd && !run_xfb && !run_load) {
       fprintf(stderr,
               "FAIL: invalid --mode '%s' "
-              "(expected clear|triangle|both|vbo-color|quad|quad-vbo40|quad-texpds|quad-smp|pvr05-pbe|pvr02-iadd|xfb)\n",
+              "(expected clear|triangle|both|vbo-color|quad|quad-vbo40|quad-texpds|quad-smp|pvr05-pbe|pvr02-iadd|xfb|load-texel-etc2)\n",
               mode);
       return 1;
    }
@@ -1532,6 +1842,8 @@ int main(int argc, char **argv)
              props2.properties.limits.maxFramebufferWidth,
              props2.properties.limits.maxFramebufferHeight);
 
+      if (run_load && !strstr(props2.properties.deviceName, "DXT-48-1536"))
+         continue;
       if (props2.properties.vendorID == 0x1010U ||
           strstr(props2.properties.deviceName, "PowerVR") != NULL) {
          pdev = pdevs[i];
@@ -1548,16 +1860,20 @@ int main(int argc, char **argv)
 
    const char *dev_exts[] = {
       VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME,
-      VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
+      run_load ? VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME : VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
    };
    VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb_feature = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
       .transformFeedback = VK_TRUE,
    };
+   VkPhysicalDeviceSynchronization2Features sync2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+      .synchronization2 = VK_TRUE,
+   };
    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pep_feat = {
       .sType =
          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
-      .pNext = run_xfb ? &xfb_feature : NULL,
+      .pNext = run_xfb ? (void *)&xfb_feature : run_load ? (void *)&sync2 : NULL,
       .pipelineExecutableInfo = VK_TRUE,
    };
    const float queue_prio = 1.0f;
@@ -1572,7 +1888,7 @@ int main(int argc, char **argv)
       .pNext = &pep_feat,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue_ci,
-      .enabledExtensionCount = run_xfb ? 2 : 1,
+      .enabledExtensionCount = run_xfb || run_load ? 2 : 1,
       .ppEnabledExtensionNames = dev_exts,
    };
 
@@ -1666,7 +1982,7 @@ int main(int argc, char **argv)
    CHECK_VK(p_vkAllocateCommandBuffers(device, &cb_alloc, &cmd));
 
    size_t total_usc_bytes = 0;
-   if (run_iadd || run_pbe || run_xfb) {
+   if (run_iadd || run_pbe || run_xfb || run_load) {
       size_t *binary_bytes = require_binary ? &total_usc_bytes : NULL;
       int status = 0;
       if (run_iadd) {
@@ -1675,6 +1991,21 @@ int main(int argc, char **argv)
       } else if (run_xfb) {
          status = probe_render(p_vkGetDeviceProcAddr, device, queue, cmd, &mem_props,
                                PROBE_XFB, verify_pixels, binary_bytes);
+      } else if (run_load) {
+         for (enum render_probe test = PROBE_LOAD_RGBA32F; test <= PROBE_LARGE_TEXEL && !status; ++test) {
+            CHECK_VK(p_vkResetCommandBuffer(cmd, 0));
+            status = probe_render(p_vkGetDeviceProcAddr, device, queue, cmd, &mem_props,
+                                  test, verify_pixels, binary_bytes);
+         }
+         LOAD_INST(vkGetPhysicalDeviceFormatProperties);
+         VkFormatProperties format_props;
+         p_vkGetPhysicalDeviceFormatProperties(pdev, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, &format_props);
+         if (!status && (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
+            CHECK_VK(p_vkResetCommandBuffer(cmd, 0));
+            status = probe_etc2(p_vkGetDeviceProcAddr, device, queue, cmd, &mem_props);
+         } else if (!status) {
+            printf("ETC2 optimal BLIT_SRC disabled\n");
+         }
       } else {
          for (enum render_probe test = PROBE_R8_SUBRESOURCE;
               test <= PROBE_TILE_COORDS && !status; ++test) {

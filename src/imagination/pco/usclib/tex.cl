@@ -247,7 +247,7 @@ usclib_volcanic_tex_state_address(uint2 tex_word1)
 
    VOLCANIC_TEXSTATE_IMAGE_WORD1_unpack(word1, &image_struct1);
 
-   uint64_t addr = image_struct1.texaddr;
+   uint64_t addr = image_struct1.texaddr | ((uint64_t)image_struct1.texaddr_top << 47);
 
    return (uint2)(addr & 0xffffffff, addr >> 32);
 }

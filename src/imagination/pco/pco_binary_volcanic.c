@@ -4740,9 +4740,11 @@ static bool vemit_reg_copy(struct vemit_ctx *vc,
    }
    /* Pixel output write -> ISA_PSB_WR direct POUTWRITE. */
    if (dst.bank == PCO_VOLCANIC_BANK_POUT) {
-      if (neg || abs || flr) {
-         struct pco_volcanic_reg tmp = vemit_alloc_int(vc);
-         if (!vemit_reg_copy(vc, cc, tmp, src, neg, abs, flr))
+      if (neg || abs || flr || src.bank == PCO_VOLCANIC_BANK_SLOT ||
+          src.bank == PCO_VOLCANIC_BANK_SC) {
+         struct pco_volcanic_reg tmp;
+         if (!vemit_alloc_scratch_temp(vc, &tmp) ||
+             !vemit_reg_copy(vc, cc, tmp, src, neg, abs, flr))
             return false;
          src = tmp;
       }

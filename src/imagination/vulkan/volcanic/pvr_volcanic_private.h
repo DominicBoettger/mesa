@@ -489,6 +489,7 @@ struct pvr_volcanic_sub_cmd {
    VkRect2D render_area;
    VkSampleCountFlagBits samples;
    VkFormat color_format;
+   uint32_t usc_pixel_output_ctrl;
    uint32_t color_clear_mask;
    uint32_t color_load_mask;
    uint32_t color_store_mask;

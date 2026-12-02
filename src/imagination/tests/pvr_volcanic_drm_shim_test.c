@@ -21,6 +21,8 @@
 #include "pvr_descriptor_set.h"
 #include "pvr_image.h"
 #include "pvr_winsys.h"
+#include "pco/pco_volcanic_isa.h"
+#include "volcanic/pvr_volcanic_private.h"
 
 /*
  * spirv-val verified GLSL 450 compute shader:
@@ -393,7 +395,7 @@ static void check_descriptor_templates(PFN_vkGetDeviceProcAddr p_vkGetDeviceProc
    VkDescriptorUpdateTemplateEntry entries[3] = { 0 };
    for (unsigned i = 0; i < 2; i++) {
       VkBufferViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-         .buffer = buffer, .format = VK_FORMAT_R32_UINT, .offset = i * 256, .range = 256 };
+         .buffer = buffer, .format = VK_FORMAT_R32_UINT, .offset = i * 256, .range = i ? 16500 * 4 : 256 };
       assert(p_vkCreateBufferView(device, &view_info, NULL, &data.views[i]) == VK_SUCCESS);
       entries[i] = (VkDescriptorUpdateTemplateEntry){
          .dstBinding = i, .descriptorType = bindings[i].descriptorType, .descriptorCount = 1,
@@ -419,10 +421,57 @@ static void check_descriptor_templates(PFN_vkGetDeviceProcAddr p_vkGetDeviceProc
    p_vkUpdateDescriptorSetWithTemplate(device, set, templ, &data);
    for (unsigned i = 0; i < 2; i++) {
       struct pvr_buffer_view *view = (void *)(uintptr_t)data.views[i];
-      assert(view->image_state.meta[PCO_IMAGE_META_BUFFER_ELEMS] == 64);
+      struct VOLCANIC_TEXSTATE_IMAGE_WORD0 w0 = pvr_csb_unpack(&view->image_state.words[0], TEXSTATE_IMAGE_WORD0);
+      struct VOLCANIC_TEXSTATE_STRIDE_IMAGE_WORD1 w1 = pvr_csb_unpack(&view->image_state.words[1], TEXSTATE_STRIDE_IMAGE_WORD1);
+      assert(w0.textype == VOLCANIC_TEXSTATE_TEXTYPE_STRIDE && w0.width == (i ? 8191 : 63));
+      assert(w0.height == (i ? 2 : 0) && w1.stride == 8191);
+      assert(view->image_state.meta[PCO_IMAGE_META_BUFFER_ELEMS] == (i ? 16500 : 64));
       assert(!memcmp(storage + driver_set->layout->bindings[i].offset,
                      &view->image_state, sizeof(view->image_state)));
    }
+   /* A spec-valid zero-element view over a 3-byte buffer (VK_WHOLE_SIZE) must
+    * pack a non-zero 1x1 STRIDE descriptor so upload_texel_buffer still stages
+    * it, while retaining zero elements in metadata.
+    */
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkFreeMemory);
+   VkBufferCreateInfo tiny_ci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 3,
+      .usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+   };
+   VkBuffer tiny_buf = VK_NULL_HANDLE;
+   assert(p_vkCreateBuffer(device, &tiny_ci, NULL, &tiny_buf) == VK_SUCCESS);
+   VkMemoryRequirements tiny_req;
+   p_vkGetBufferMemoryRequirements(device, tiny_buf, &tiny_req);
+   VkMemoryAllocateInfo tiny_alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = tiny_req.size,
+      .memoryTypeIndex = (uint32_t)__builtin_ctz(tiny_req.memoryTypeBits),
+   };
+   VkDeviceMemory tiny_mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &tiny_alloc, NULL, &tiny_mem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, tiny_buf, tiny_mem, 0) == VK_SUCCESS);
+   VkBufferViewCreateInfo empty_view_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+      .buffer = tiny_buf, .format = VK_FORMAT_R32_UINT,
+      .offset = 0, .range = VK_WHOLE_SIZE,
+   };
+   VkBufferView empty_view_handle = VK_NULL_HANDLE;
+   assert(p_vkCreateBufferView(device, &empty_view_info, NULL, &empty_view_handle) == VK_SUCCESS);
+   struct pvr_buffer_view *empty_view = (void *)(uintptr_t)empty_view_handle;
+   assert(empty_view->image_state.words[0] != 0);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD0 ew0 = pvr_csb_unpack(&empty_view->image_state.words[0], TEXSTATE_IMAGE_WORD0);
+   assert(ew0.textype == VOLCANIC_TEXSTATE_TEXTYPE_STRIDE && ew0.width == 0 && ew0.height == 0);
+   assert(empty_view->image_state.meta[PCO_IMAGE_META_BUFFER_ELEMS] == 0);
+   p_vkDestroyBufferView(device, empty_view_handle, NULL);
+   p_vkDestroyBuffer(device, tiny_buf, NULL);
+   p_vkFreeMemory(device, tiny_mem, NULL);
+
    const uint8_t expected[] = { 0x55, 0x55, 0x55, 0x55, 1, 3, 5, 7, 0x55, 0x55, 0x55, 0x55 };
    assert(!memcmp(storage + driver_set->layout->bindings[2].offset, expected, sizeof(expected)));
    p_vkDestroyDescriptorUpdateTemplate(device, templ, NULL);
@@ -613,12 +662,13 @@ struct transfer_test_image {
 };
 
 static struct transfer_test_image
-make_transfer_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+make_test_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
                     VkDevice device,
                     VkFormat format,
                     VkExtent3D extent,
                     uint32_t mips,
-                    uint32_t layers)
+                    uint32_t layers,
+                    VkImageUsageFlags usage)
 {
    LOAD_DEV(vkCreateImage);
    LOAD_DEV(vkGetImageMemoryRequirements);
@@ -636,8 +686,7 @@ make_transfer_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       .arrayLayers = layers,
       .samples = VK_SAMPLE_COUNT_1_BIT,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .usage = usage,
    };
    assert(p_vkCreateImage(device, &info, NULL, &img.image) == VK_SUCCESS);
    VkMemoryRequirements req;
@@ -658,6 +707,222 @@ make_transfer_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    img.mapped = mapped;
    memset(img.mapped, 0xa5, img.size);
    return img;
+}
+
+/* Inspect the recorded load shader on the shim, which does not execute USC. */
+static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice device,
+                            const VkCommandBufferAllocateInfo *allocate)
+{
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkCreateRenderPass);
+   LOAD_DEV(vkCreateFramebuffer);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkCmdBeginRenderPass);
+   LOAD_DEV(vkCmdEndRenderPass);
+   LOAD_DEV(vkCreateEvent);
+   LOAD_DEV(vkDestroyEvent);
+   LOAD_DEV(vkCmdSetEvent2KHR);
+   LOAD_DEV(vkCmdWaitEvents2KHR);
+   LOAD_DEV(vkCmdClearAttachments);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkDestroyFramebuffer);
+   LOAD_DEV(vkDestroyRenderPass);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkUnmapMemory);
+   LOAD_DEV(vkFreeMemory);
+   const struct {
+      VkFormat format;
+      uint32_t outputs, packmode;
+   } cases[] = {
+      { VK_FORMAT_R32_UINT, 1, VOLCANIC_PBESTATE_PACKMODE_U32 },
+      { VK_FORMAT_R32_SINT, 1, VOLCANIC_PBESTATE_PACKMODE_S32 },
+      { VK_FORMAT_R32_SFLOAT, 1, VOLCANIC_PBESTATE_PACKMODE_F32 },
+      { VK_FORMAT_R16G16_UINT, 1, VOLCANIC_PBESTATE_PACKMODE_U16U16 },
+      { VK_FORMAT_R16G16_SFLOAT, 1, VOLCANIC_PBESTATE_PACKMODE_F16F16 },
+      { VK_FORMAT_R8G8B8A8_UINT, 1, VOLCANIC_PBESTATE_PACKMODE_U8U8U8U8 },
+      { VK_FORMAT_R32G32B32_UINT, 3, VOLCANIC_PBESTATE_PACKMODE_U32U32U32 },
+      { VK_FORMAT_R32G32B32_SINT, 3, VOLCANIC_PBESTATE_PACKMODE_S32S32S32 },
+      { VK_FORMAT_R32G32B32_SFLOAT, 3, VOLCANIC_PBESTATE_PACKMODE_F32F32F32 },
+      { VK_FORMAT_R32G32B32A32_UINT, 4, VOLCANIC_PBESTATE_PACKMODE_U32U32U32U32 },
+      { VK_FORMAT_R32G32B32A32_SINT, 4, VOLCANIC_PBESTATE_PACKMODE_S32S32S32S32 },
+      { VK_FORMAT_R32G32B32A32_SFLOAT, 4, VOLCANIC_PBESTATE_PACKMODE_F32F32F32F32 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const bool split = cases[i].format == VK_FORMAT_R32_UINT;
+      struct transfer_test_image img = make_test_image(p_vkGetDeviceProcAddr, device, cases[i].format,
+                                                       (VkExtent3D){32, 32, 1}, 1, 1,
+                                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+      VkImageViewCreateInfo iv = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = img.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = cases[i].format,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+      VkImageView view;
+      assert(p_vkCreateImageView(device, &iv, NULL, &view) == VK_SUCCESS);
+      VkAttachmentDescription att = { .format = cases[i].format, .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = split ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .finalLayout = VK_IMAGE_LAYOUT_GENERAL };
+      VkAttachmentReference color = { 0, VK_IMAGE_LAYOUT_GENERAL };
+      VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+         .colorAttachmentCount = 1, .pColorAttachments = &color };
+      VkRenderPassCreateInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+         .attachmentCount = 1, .pAttachments = &att, .subpassCount = 1, .pSubpasses = &subpass };
+      VkRenderPass pass;
+      assert(p_vkCreateRenderPass(device, &rp, NULL, &pass) == VK_SUCCESS);
+      VkFramebufferCreateInfo fb_info = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = pass, .attachmentCount = 1, .pAttachments = &view, .width = 32, .height = 32, .layers = 1 };
+      VkFramebuffer fb;
+      assert(p_vkCreateFramebuffer(device, &fb_info, NULL, &fb) == VK_SUCCESS);
+      VkCommandBuffer cmd;
+      assert(p_vkAllocateCommandBuffers(device, allocate, &cmd) == VK_SUCCESS);
+      VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+      assert(p_vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+      VkClearValue value = { .color.uint32 = { 0xdeadbeef } };
+      VkRenderPassBeginInfo render = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = pass, .framebuffer = fb, .renderArea.extent = {32, 32},
+         .clearValueCount = 1, .pClearValues = &value };
+      VkDependencyInfo wait = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+      VkEvent event = VK_NULL_HANDLE;
+      if (split) {
+         VkEventCreateInfo info = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+         assert(p_vkCreateEvent(device, &info, NULL, &event) == VK_SUCCESS);
+         p_vkCmdSetEvent2KHR(cmd, event, &wait);
+      }
+      p_vkCmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
+      if (split) {
+         p_vkCmdWaitEvents2KHR(cmd, 1, &event, &wait);
+         VkClearAttachment clear = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                     .clearValue.color.uint32 = { 0x12345678 } };
+         VkClearRect rect = { .rect.extent = {8, 8}, .layerCount = 1 };
+         p_vkCmdClearAttachments(cmd, 1, &clear, 1, &rect);
+      }
+      struct pvr_volcanic_cmd_buffer *driver_cmd = pvr_volcanic_cmd_buffer_from_handle(cmd);
+      const struct pvr_volcanic_sub_cmd *job = driver_cmd->current_sub_cmd;
+      assert(job && job->type == PVR_SUB_CMD_TYPE_GRAPHICS && job->color_load_mask == 1);
+      unsigned outputs = cases[i].outputs;
+      assert(job->usc_pixel_output_ctrl == (outputs > 2));
+      struct VOLCANIC_PBESTATE_STATE_WORD1 w1 = pvr_csb_unpack(&job->pbe_state_words[1], PBESTATE_STATE_WORD1);
+      struct VOLCANIC_PBESTATE_STATE_WORD2 w2 = pvr_csb_unpack(&job->pbe_state_words[2], PBESTATE_STATE_WORD2);
+      assert(w1.packmode == cases[i].packmode && !w1.norm && !w1.gamma);
+      const uint32_t expected_src_fmt =
+         cases[i].format == VK_FORMAT_R16G16_SFLOAT
+            ? VOLCANIC_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL
+            : VOLCANIC_PBESTATE_SOURCE_FORMAT_8_OR_RAW_PER_CHANNEL;
+      assert(w2.source_format == expected_src_fmt && !w2.source_pos);
+      const uint32_t texformat[] = { VOLCANIC_TEXSTATE_FORMAT_U32, VOLCANIC_TEXSTATE_FORMAT_U32U32,
+                                     VOLCANIC_TEXSTATE_FORMAT_U32U32U32, VOLCANIC_TEXSTATE_FORMAT_U32U32U32U32 };
+      unsigned descriptors = 0;
+      list_for_each_entry(struct pvr_bo, bo, &driver_cmd->bo_list, link) {
+         if (bo->vma->heap != driver_cmd->device->heaps.texture_state_heap)
+            continue;
+         const uint64_t *words = bo->bo->map;
+         struct VOLCANIC_TEXSTATE_IMAGE_WORD0 image = pvr_csb_unpack(&words[4], TEXSTATE_IMAGE_WORD0);
+         assert(image.texformat == texformat[outputs - 1]);
+         ++descriptors;
+      }
+      assert(descriptors == 1);
+      struct pco_volcanic_smp smp;
+      unsigned len;
+      assert(pco_volcanic_decode_smp(job->bgnd_usc_words + 2, job->bgnd_usc_dwords - 2, &smp, &len));
+      assert(!smp.fcnorm && smp.chan + 1u == outputs && len == 3);
+      unsigned pos = 8; /* Coordinate setup, SMP, OLCHK and fence wait. */
+      for (unsigned o = 0; o < outputs; ++o) {
+         struct pco_volcanic_psb_wr wr;
+         assert(pco_volcanic_decode_psb_wr(job->bgnd_usc_words + pos, job->bgnd_usc_dwords - pos, &wr, &len));
+         assert(wr.wr_mode == 1 && wr.pout == o && wr.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                wr.src0.index == o && wr.end_flag == (o + 1 == outputs));
+         pos += len;
+         if (o + 1 < outputs) {
+            /* Drain Desched-Fence D0 (CTRL.NOP) between consecutive PSB.WRs. */
+            assert(pos + 2 <= job->bgnd_usc_dwords);
+            assert(job->bgnd_usc_words[pos] == 0x0000029cU &&
+                   job->bgnd_usc_words[pos + 1] == 0x80040000U);
+            pos += 2;
+         }
+      }
+      assert(pos + 1 == job->bgnd_usc_dwords);
+      p_vkCmdEndRenderPass(cmd);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, allocate->commandPool, 1, &cmd);
+      if (split)
+         p_vkDestroyEvent(device, event, NULL);
+      p_vkDestroyFramebuffer(device, fb, NULL);
+      p_vkDestroyRenderPass(device, pass, NULL);
+      p_vkDestroyImageView(device, view, NULL);
+      p_vkUnmapMemory(device, img.memory);
+      p_vkDestroyImage(device, img.image, NULL);
+      p_vkFreeMemory(device, img.memory, NULL);
+   }
+
+   /* Verify multi-attachment alignment (R32_UINT @ loc 0 + RGBA32UI @ loc 1
+    * -> pout0 + align gap + pout2..pout5 = 6 dwords -> width=2 / 8 output regs).
+    */
+   {
+      struct transfer_test_image img0 = make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_R32_UINT,
+                                                        (VkExtent3D){32, 32, 1}, 1, 1,
+                                                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+      struct transfer_test_image img1 = make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_R32G32B32A32_UINT,
+                                                        (VkExtent3D){32, 32, 1}, 1, 1,
+                                                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+      VkImageView views[2];
+      const VkFormat fmts[2] = { VK_FORMAT_R32_UINT, VK_FORMAT_R32G32B32A32_UINT };
+      const VkImage imgs[2] = { img0.image, img1.image };
+      for (unsigned a = 0; a < 2; ++a) {
+         VkImageViewCreateInfo iv = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = imgs[a], .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmts[a],
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+         assert(p_vkCreateImageView(device, &iv, NULL, &views[a]) == VK_SUCCESS);
+      }
+      VkAttachmentDescription atts[2] = {
+         { .format = fmts[0], .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+           .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = VK_IMAGE_LAYOUT_GENERAL,
+           .finalLayout = VK_IMAGE_LAYOUT_GENERAL },
+         { .format = fmts[1], .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+           .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = VK_IMAGE_LAYOUT_GENERAL,
+           .finalLayout = VK_IMAGE_LAYOUT_GENERAL },
+      };
+      VkAttachmentReference colors[2] = {
+         { 0, VK_IMAGE_LAYOUT_GENERAL },
+         { 1, VK_IMAGE_LAYOUT_GENERAL },
+      };
+      VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+         .colorAttachmentCount = 2, .pColorAttachments = colors };
+      VkRenderPassCreateInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+         .attachmentCount = 2, .pAttachments = atts, .subpassCount = 1, .pSubpasses = &subpass };
+      VkRenderPass pass;
+      assert(p_vkCreateRenderPass(device, &rp, NULL, &pass) == VK_SUCCESS);
+      VkFramebufferCreateInfo fb_info = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = pass, .attachmentCount = 2, .pAttachments = views, .width = 32, .height = 32, .layers = 1 };
+      VkFramebuffer fb;
+      assert(p_vkCreateFramebuffer(device, &fb_info, NULL, &fb) == VK_SUCCESS);
+      VkCommandBuffer cmd;
+      assert(p_vkAllocateCommandBuffers(device, allocate, &cmd) == VK_SUCCESS);
+      VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+      assert(p_vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+      VkClearValue values[2] = { 0 };
+      VkRenderPassBeginInfo render = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = pass, .framebuffer = fb, .renderArea.extent = {32, 32},
+         .clearValueCount = 2, .pClearValues = values };
+      p_vkCmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
+      struct pvr_volcanic_cmd_buffer *driver_cmd = pvr_volcanic_cmd_buffer_from_handle(cmd);
+      const struct pvr_volcanic_sub_cmd *job = driver_cmd->current_sub_cmd;
+      assert(job && job->usc_pixel_output_ctrl == 2U);
+      p_vkCmdEndRenderPass(cmd);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, allocate->commandPool, 1, &cmd);
+      p_vkDestroyFramebuffer(device, fb, NULL);
+      p_vkDestroyRenderPass(device, pass, NULL);
+      for (unsigned a = 0; a < 2; ++a)
+         p_vkDestroyImageView(device, views[a], NULL);
+      p_vkUnmapMemory(device, img0.memory);
+      p_vkDestroyImage(device, img0.image, NULL);
+      p_vkFreeMemory(device, img0.memory, NULL);
+      p_vkUnmapMemory(device, img1.memory);
+      p_vkDestroyImage(device, img1.image, NULL);
+      p_vkFreeMemory(device, img1.memory, NULL);
+   }
 }
 
 static void
@@ -700,31 +965,32 @@ check_transfer_regions(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       data[i] = (uint8_t)(i * 37 + 1);
    memcpy(expected_buffer, data, sizeof(expected_buffer));
 
+   const VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    struct transfer_test_image images[] = {
-      make_transfer_image(p_vkGetDeviceProcAddr,
+      make_test_image(p_vkGetDeviceProcAddr,
                           device,
                           VK_FORMAT_R32G32B32A32_SFLOAT,
                           (VkExtent3D){ 8, 4, 1 },
                           3,
-                          3),
-      make_transfer_image(p_vkGetDeviceProcAddr,
+                          3, transfer),
+      make_test_image(p_vkGetDeviceProcAddr,
                           device,
                           VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
                           (VkExtent3D){ 11, 11, 1 },
                           1,
-                          2),
-      make_transfer_image(p_vkGetDeviceProcAddr,
+                          2, transfer),
+      make_test_image(p_vkGetDeviceProcAddr,
                           device,
                           VK_FORMAT_R8G8B8A8_UNORM,
                           (VkExtent3D){ 4, 3, 2 },
                           1,
-                          1),
-      make_transfer_image(p_vkGetDeviceProcAddr,
+                          1, transfer),
+      make_test_image(p_vkGetDeviceProcAddr,
                           device,
                           VK_FORMAT_R8G8B8A8_UNORM,
                           (VkExtent3D){ 4, 3, 2 },
                           1,
-                          1),
+                          1, transfer),
    };
    VkCommandBufferAllocateInfo cb_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -1207,7 +1473,7 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
    VkBuffer buf = VK_NULL_HANDLE;
    const VkBufferCreateInfo buf_ci = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = 4096,
+      .size = 256 + 16500 * 4,
       .usage = VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
@@ -1975,8 +2241,18 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
           qwords, pixel_bytes);
    p_vkUnmapMemory(device, buf_mem);
 
-   if (mode == LEGACY && !test_wgid)
+   if (mode == LEGACY && !test_wgid) {
+      LOAD_INST(vkGetPhysicalDeviceFormatProperties);
+      for (VkFormat fmt = VK_FORMAT_BC1_RGB_UNORM_BLOCK; fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; ++fmt) {
+         VkFormatProperties properties;
+         p_vkGetPhysicalDeviceFormatProperties(pdev, fmt, &properties);
+         bool etc2 = fmt >= VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK && fmt <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK;
+         assert(!!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) == etc2);
+         assert(!(properties.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT));
+      }
+      check_load_jobs(p_vkGetDeviceProcAddr, device, &cb_alloc);
       check_transfer_regions(p_vkGetDeviceProcAddr, device, queue, cpool, buf, buf_mem);
+   }
 
    if (mode == LEGACY && !test_wgid)
       check_xfb_commands(p_vkGetDeviceProcAddr, device, queue, &cb_alloc, &rp_begin,

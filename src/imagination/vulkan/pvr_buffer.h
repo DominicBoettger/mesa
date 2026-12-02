@@ -35,8 +35,6 @@ struct pvr_buffer {
    pvr_dev_addr_t dev_addr;
 };
 
-#define PVR_BUFFER_VIEW_WIDTH 8192U
-
 struct pvr_buffer_view {
    struct vk_buffer_view vk;
 

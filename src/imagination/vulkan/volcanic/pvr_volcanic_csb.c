@@ -261,7 +261,10 @@ uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
  * (src0 constant-folded to 0 at -O2; correct at -O0, correct when
  * called across TUs, correct standalone). Treat as opaque so callers
  * really reload the out-parameters. repr: pvr_volcanic_csbgen_test. */
-__attribute__((noipa)) void
+#if __has_attribute(noipa)
+__attribute__((noipa))
+#endif
+void
 pvr_volcanic_pack_pds_doutd_dma(uint32_t dest_offset_dwords,
                                       uint32_t bsize_dwords,
                                       pvr_dev_addr_t src_addr,
@@ -2067,6 +2070,21 @@ uint32_t pvr_volcanic_pack_cr_isp_ctl(uint16_t tiles_in_flight_pipe_ctl,
       ctl.upass_and_mode_ctl = upass_and_mode_ctl;
    }
 
+   return word;
+}
+
+uint32_t pvr_volcanic_pack_pixel_output_ctrl(unsigned output_dwords)
+{
+   uint32_t word;
+   pvr_csb_pack (&word, CR_USC_PIXEL_OUTPUT_CTRL, ctrl) {
+      /* Width 0 reserves two output registers, 1 reserves four, 2 reserves eight. */
+      if (output_dwords > 4U)
+         ctrl.width = 2U;
+      else if (output_dwords > 2U)
+         ctrl.width = 1U;
+      else
+         ctrl.width = 0U;
+   }
    return word;
 }
 

@@ -245,6 +245,26 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
    return NULL;
 }
 
+/* Pixel layout produced by _mesa_unpack_etc2_format. */
+enum pipe_format pvr_volcanic_decoded_blit_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_ETC2_RGB8:
+   case PIPE_FORMAT_ETC2_RGB8A1:
+   case PIPE_FORMAT_ETC2_RGBA8:
+      return PIPE_FORMAT_R8G8B8A8_UNORM;
+   case PIPE_FORMAT_ETC2_SRGB8:
+   case PIPE_FORMAT_ETC2_SRGB8A1:
+   case PIPE_FORMAT_ETC2_SRGBA8:
+      return PIPE_FORMAT_R8G8B8A8_SRGB;
+   case PIPE_FORMAT_ETC2_R11_UNORM: return PIPE_FORMAT_R16_UNORM;
+   case PIPE_FORMAT_ETC2_R11_SNORM: return PIPE_FORMAT_R16_SNORM;
+   case PIPE_FORMAT_ETC2_RG11_UNORM: return PIPE_FORMAT_R16G16_UNORM;
+   case PIPE_FORMAT_ETC2_RG11_SNORM: return PIPE_FORMAT_R16G16_SNORM;
+   default: return PIPE_FORMAT_NONE;
+   }
+}
+
 static VkFormatFeatureFlags2
 pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                                VkFormat vk_format,
@@ -284,7 +304,9 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
 
          if (ycbcr_info) {
             flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT;
-         } else {
+         } else if (pdevice->dev_info.ident.arch != PVR_DEVICE_ARCH_VOLCANIC ||
+                    !vk_format_is_block_compressed(vk_format) ||
+                    pvr_volcanic_decoded_blit_format(vk_format_to_pipe_format(vk_format)) != PIPE_FORMAT_NONE) {
             flags |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
          }
       } else if (!vk_format_is_block_compressed(vk_format)) {

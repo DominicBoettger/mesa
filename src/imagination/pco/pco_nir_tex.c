@@ -534,10 +534,18 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       params.sampler_dim = tex->sampler_dim;
+      nir_def *index = tex_srcs[nir_tex_src_coord];
+      if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+         /* The rectangular descriptor includes padding in the last row. */
+         nir_def *elements = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+         nir_def *last = nir_bcsel(b, nir_ieq_imm(b, elements, 0),
+                                   nir_imm_int(b, 0),
+                                   nir_iadd_imm(b, elements, -1));
+         index = nir_umin(b, index, last);
+      }
       tex_srcs[nir_tex_src_coord] =
-         nir_vec2(b,
-                  nir_umod_imm(b, tex_srcs[nir_tex_src_coord], 8192),
-                  nir_udiv_imm(b, tex_srcs[nir_tex_src_coord], 8192));
+         nir_vec2(b, nir_umod_imm(b, index, PVR_BUFFER_VIEW_WIDTH),
+                  nir_udiv_imm(b, index, PVR_BUFFER_VIEW_WIDTH));
    } else if (data->common.image_2d_view_of_3d && tex->op != nir_texop_lod &&
               tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
       tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
@@ -1215,6 +1223,18 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    if (coords)
       coords = nir_trim_vector(b, coords, num_coord_comps);
 
+   const bool volcanic_buffer = image_dim == GLSL_SAMPLER_DIM_BUF &&
+                                dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   if (volcanic_buffer) {
+      nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
+                                            .desc_set = desc_set, .binding = binding);
+      nir_def *elements = nir_channel(b, meta, PCO_IMAGE_META_BUFFER_ELEMS);
+      nir_def *last = nir_bcsel(b, nir_ieq_imm(b, elements, 0),
+                                nir_imm_int(b, 0),
+                                nir_iadd_imm(b, elements, -1));
+      coords = nir_umin(b, coords, last);
+   }
+
    if (intr->intrinsic == nir_intrinsic_image_deref_atomic ||
        intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
       nir_atomic_op atomic_op = nir_intrinsic_atomic_op(intr);
@@ -1327,8 +1347,13 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          twiddled_offset = nir_iadd(b, twiddled_offset, array_offset);
       }
 
-      /* Offset the address by the co-ordinates. */
-      nir_def *base_addr = usclib_tex_state_address(b, tex_state);
+      /* Buffer atomics use the linear byte address in STRIDE_IMAGE_WORD1.
+       * The shared heap index occupies WORD0 and does not affect WORD1.
+       */
+      nir_def *base_addr = volcanic_buffer
+                              ? usclib_volcanic_tex_state_address(b, nir_channels(b, tex_state, 0xc))
+                              : usclib_tex_state_address(b, tex_state);
+      data->common.uses.usclib = true;
       nir_def *base_addr_lo = nir_channel(b, base_addr, 0);
       nir_def *base_addr_hi = nir_channel(b, base_addr, 1);
 
@@ -1363,8 +1388,6 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       nir_def *addr_data = nir_vec3(b, addr_lo, addr_hi, dma_data);
 
-      data->common.uses.usclib = true;
-
       nir_def *atomic =
          nir_global_atomic_pco(b,
                                intr->num_components,
@@ -1391,8 +1414,8 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    if (image_dim == GLSL_SAMPLER_DIM_BUF) {
       image_dim = GLSL_SAMPLER_DIM_2D;
       coords = nir_vec2(b,
-                        nir_umod_imm(b, coords, 8192),
-                        nir_udiv_imm(b, coords, 8192));
+                        nir_umod_imm(b, coords, PVR_BUFFER_VIEW_WIDTH),
+                        nir_udiv_imm(b, coords, PVR_BUFFER_VIEW_WIDTH));
    }
    /* Special case; lower image cube to arrayed 2d textures. */
    else if (image_dim == GLSL_SAMPLER_DIM_CUBE) {

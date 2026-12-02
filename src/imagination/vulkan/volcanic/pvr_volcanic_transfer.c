@@ -20,12 +20,14 @@
 #include "pvr_buffer.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
+#include "pvr_formats.h"
 #include "pvr_image.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_volcanic_private.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/texcompress_etc.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -685,8 +687,32 @@ static struct linear_taps blit_linear_taps(const struct blit_axis *axis, int32_t
    };
 }
 
-static void blit_linear_pixel(const struct transfer_surface *src, uint32_t layer,
-                              enum pipe_format src_format, enum pipe_format dst_format,
+struct blit_source {
+   const struct transfer_surface *surface;
+   enum pipe_format stored, decoded;
+   const uint8_t *last_block;
+   alignas(16) uint8_t block[4 * 4 * 4];
+};
+
+static void blit_unpack_pixel(struct blit_source *src, uint32_t layer,
+                              uint32_t x, uint32_t y, uint32_t z, void *rgba)
+{
+   const struct transfer_surface *s = src->surface;
+   const uint8_t *p = surface_ptr(s, layer, z, y / s->bh, x / s->bw);
+   if (src->stored != src->decoded) {
+      unsigned cpp = util_format_get_blocksize(src->decoded);
+      if (src->last_block != p) {
+         _mesa_unpack_etc2_format(src->block, 4 * cpp, p, s->bytes,
+                                  4, 4, src->stored, false);
+         src->last_block = p;
+      }
+      p = src->block + ((y % 4) * 4 + (x % 4)) * cpp;
+   }
+   util_format_unpack_rgba(src->decoded, rgba, p, 1);
+}
+
+static void blit_linear_pixel(struct blit_source *src, uint32_t layer,
+                              enum pipe_format dst_format,
                               struct linear_taps x, struct linear_taps y,
                               struct linear_taps z, uint8_t *dst)
 {
@@ -698,8 +724,7 @@ static void blit_linear_pixel(const struct transfer_surface *src, uint32_t layer
             if (!weight)
                continue;
             float tap[4];
-            util_format_unpack_rgba(src_format, tap,
-                                    surface_ptr(src, layer, z.texel[k], y.texel[j], x.texel[i]), 1);
+            blit_unpack_pixel(src, layer, x.texel[i], y.texel[j], z.texel[k], tap);
             for (unsigned c = 0; c < 4; ++c)
                rgba[c] += weight * tap[c];
          }
@@ -719,10 +744,19 @@ static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
 
    enum pipe_format sf = vk_format_to_pipe_format(src->image->vk.format);
    enum pipe_format df = vk_format_to_pipe_format(dst->image->vk.format);
+   struct blit_source source = { .surface = &s, .stored = sf, .decoded = sf };
+   VkExtent3D src_extent = s.extent;
+   if (util_format_is_compressed(sf)) {
+      source.decoded = pvr_volcanic_decoded_blit_format(sf);
+      if (source.decoded == PIPE_FORMAT_NONE)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      src_extent = vk_image_mip_level_extent(&src->image->vk, r->srcSubresource.mipLevel);
+   }
+
    bool linear = filter == VK_FILTER_LINEAR;
    bool convert = sf != df || linear;
    if ((!linear && filter != VK_FILTER_NEAREST) ||
-       s.bw != 1 || s.bh != 1 || d.bw != 1 || d.bh != 1)
+       (source.decoded == sf && (s.bw != 1 || s.bh != 1)) || d.bw != 1 || d.bh != 1)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if (convert) {
       const struct util_format_pack_description *pack = util_format_pack_description(df);
@@ -730,7 +764,7 @@ static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
           util_format_is_pure_uint(sf) != util_format_is_pure_uint(df) ||
           util_format_is_pure_sint(sf) != util_format_is_pure_sint(df) ||
           (linear && util_format_is_pure_integer(sf)) ||
-          !util_format_unpack_description(sf)->unpack_rgba ||
+          !util_format_unpack_description(source.decoded)->unpack_rgba ||
           (util_format_is_pure_uint(df) ? !pack->pack_rgba_uint :
            util_format_is_pure_sint(df) ? !pack->pack_rgba_sint : !pack->pack_rgba_float))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -741,14 +775,14 @@ static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
    if (!blit_axis_init(&ax,
                        so[0].x,
                        so[1].x,
-                       s.extent.width,
+                       src_extent.width,
                        doff[0].x,
                        doff[1].x,
                        d.extent.width) ||
        !blit_axis_init(&ay,
                        so[0].y,
                        so[1].y,
-                       s.extent.height,
+                       src_extent.height,
                        doff[0].y,
                        doff[1].y,
                        d.extent.height) ||
@@ -777,16 +811,16 @@ static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
             for (int32_t x = ax.first; x < ax.end; x++) {
                uint8_t *dp = surface_ptr(&d, l, z, y, x);
                if (linear) {
-                  blit_linear_pixel(&s, l, sf, df, blit_linear_taps(&ax, x),
+                  blit_linear_pixel(&source, l, df, blit_linear_taps(&ax, x),
                                     yt, zt, dp);
                } else {
-                  const uint8_t *sp = surface_ptr(&s, l, zt.texel[0], yt.texel[0], blit_sample(&ax, x));
+                  uint32_t sx = blit_sample(&ax, x);
                   if (convert) {
                      VkClearColorValue rgba;
-                     util_format_unpack_rgba(sf, &rgba, sp, 1);
+                     blit_unpack_pixel(&source, l, sx, yt.texel[0], zt.texel[0], &rgba);
                      util_format_pack_rgba(df, dp, &rgba, 1);
                   } else {
-                     memcpy(dp, sp, s.copy_bytes);
+                     memcpy(dp, surface_ptr(&s, l, zt.texel[0], yt.texel[0], sx), s.copy_bytes);
                   }
                }
             }
