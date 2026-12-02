@@ -6524,6 +6524,65 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       break;
    }
 
+   case PCO_OP_FDSX:
+   case PCO_OP_FDSXF:
+   case PCO_OP_FDSY:
+   case PCO_OP_FDSYF: {
+      if (instr->dest[0].bits != PCO_BITS_32 || instr->src[0].bits != PCO_BITS_32)
+         return false;
+      struct pco_volcanic_reg dst, s0;
+      if (!vmap_ref(vc, instr->dest[0], &dst) ||
+          !vmap_ref(vc, instr->src[0], &s0))
+         return false;
+      /* Materialize source modifiers or any non-{TEMP,VI,SH,SC} source (including
+       * INTERNAL, SLOT, and SR) into a TEMP so hardware quad-derivative exchange
+       * never consumes an INTERNAL/SLOT register even after generic staging.
+       */
+      if (instr->src[0].neg || instr->src[0].abs ||
+          (s0.bank != PCO_VOLCANIC_BANK_TEMP &&
+           s0.bank != PCO_VOLCANIC_BANK_VI &&
+           s0.bank != PCO_VOLCANIC_BANK_SH &&
+           s0.bank != PCO_VOLCANIC_BANK_SC)) {
+         struct pco_volcanic_reg tmp;
+         if (!vemit_alloc_scratch_temp(vc, &tmp) ||
+             !vemit_reg_copy(vc, cc, tmp, s0, instr->src[0].neg,
+                             instr->src[0].abs, false))
+            return false;
+         s0 = tmp;
+      }
+      if (!vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &s0))
+         return false;
+      if (s0.bank == PCO_VOLCANIC_BANK_INTERNAL ||
+          s0.bank == PCO_VOLCANIC_BANK_SLOT)
+         return false;
+      /* Volcanic ISA_FOP op 3/4 compute fine X/Y quad derivatives from src0
+       * (op 5/6 are quad-swap X/Y). Fine precision satisfies both coarse and
+       * fine SPIR-V/GLSL derivative requirements.
+       */
+      const enum pco_volcanic_fop_op fop =
+         (instr->op == PCO_OP_FDSX || instr->op == PCO_OP_FDSXF)
+            ? PCO_VOLCANIC_FOP_FDSX_FINE
+            : PCO_VOLCANIC_FOP_FDSY_FINE;
+      const struct pco_volcanic_reg sc0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+      struct pco_volcanic_fop f = {
+         .op = fop,
+         .cc = cc,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .dst0 = dst,
+         .dst1 = pco_vreg_none(),
+         .src0 = s0,
+         .src1 = sc0,
+         .src2 = sc0,
+         .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+      };
+      if (!vemit_fop(vc, f))
+         return false;
+      break;
+   }
+
    case PCO_OP_FFLR:
    case PCO_OP_FCEIL: {
       struct pco_volcanic_reg dst, src;
@@ -8959,26 +9018,13 @@ imadd64_unfolded:
       break;
    }
 
-   case PCO_OP_SAVMSK: {
-      /* Volcanic lowers SAVMSK to reading coverage mask special registers sr54/sr55. */
-      if (!pco_ref_is_null(instr->dest[0])) {
-         struct pco_volcanic_reg d0;
-         if (!vmap_ref(vc, instr->dest[0], &d0) ||
-             !vemit_reg_copy(vc, cc, d0,
-                             pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_COV_MASK0),
-                             false, false, false))
-            return false;
-      }
-      if (instr->num_dests > 1 && !pco_ref_is_null(instr->dest[1])) {
-         struct pco_volcanic_reg d1;
-         if (!vmap_ref(vc, instr->dest[1], &d1) ||
-             !vemit_reg_copy(vc, cc, d1,
-                             pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_COV_MASK1),
-                             false, false, false))
-            return false;
-      }
-      break;
-   }
+   case PCO_OP_SAVMSK:
+      /* Volcanic coverage-mask SR read (sr54/sr55) is not yet verified on
+       * DXT-48-1536 silicon and triggers a 3D DM HWR; fail closed before
+       * submission instead of emitting an unverified SR read.
+       */
+      mesa_loge("pco-volcanic: unsupported PCO op 'savmsk' (failing closed)");
+      return false;
 
    case PCO_OP_EMITPIX: {
       /* Volcanic EOT PBE writeout: CTRL.WOP (0x8000021c) followed by

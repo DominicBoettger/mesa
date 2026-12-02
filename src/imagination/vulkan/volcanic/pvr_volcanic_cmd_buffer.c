@@ -3227,8 +3227,21 @@ static bool pvr_volcanic_build_stage_sh_pds(
    if (fragment && !pvr_volcanic_write_static_sampler(cmd_buffer, sh_buf, total_sh_dw,
                                                       pipe->graphics.fs_ia_sampler, true))
       return false;
-   if (meta_count > 0U && meta_start < total_sh_dw)
-      sh_buf[meta_start] = 0U;
+   if (meta_count > 0U && meta_start < total_sh_dw) {
+      uint32_t fs_meta = 0U;
+      const uint32_t smask =
+         (pipe ? pipe->graphics.sample_mask : 0xffffU) &
+         ((1U << PVR_FS_META_SAMPLE_MASK_LENGTH) - 1U);
+      if (pipe && pipe->graphics.alpha_to_one)
+         fs_meta |= BITFIELD_BIT(PVR_FS_META_ALPHA_TO_ONE_OFFSET);
+      fs_meta |= 0xffU << PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET;
+      fs_meta |= smask << PVR_FS_META_SAMPLE_MASK_OFFSET;
+      if (pipe && pipe->graphics.alpha_to_coverage)
+         fs_meta |= BITFIELD_BIT(PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET);
+      if (pipe && pipe->graphics.fs_sample_rate)
+         fs_meta |= BITFIELD_BIT(PVR_FS_META_SAMPLE_SHADING);
+      sh_buf[meta_start] = fs_meta;
+   }
    if (push_const_count > 0U && push_const_start < total_sh_dw) {
       const uint32_t pc_dw =
          MIN2(push_const_count, total_sh_dw - push_const_start);

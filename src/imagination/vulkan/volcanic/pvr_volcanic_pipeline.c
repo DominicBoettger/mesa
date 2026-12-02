@@ -818,6 +818,47 @@ static void pvr_volcanic_setup_vertex_data(
    pvr_volcanic_alloc_shader_constants(data, nir->info.stage);
 }
 
+static bool pvr_volcanic_pipeline_has_depth_stencil(
+   const VkGraphicsPipelineCreateInfo *info)
+{
+   if (!info)
+      return true;
+
+   if (info->renderPass != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, info->renderPass);
+      const struct pvr_volcanic_subpass *subpass = &pass->subpasses[info->subpass];
+      return subpass->depth_stencil_attachment != VK_ATTACHMENT_UNUSED;
+   }
+
+   const VkPipelineRenderingCreateInfo *rendering =
+      vk_find_struct_const(info->pNext, PIPELINE_RENDERING_CREATE_INFO);
+   if (!rendering)
+      return true;
+
+   return rendering->depthAttachmentFormat != VK_FORMAT_UNDEFINED ||
+          rendering->stencilAttachmentFormat != VK_FORMAT_UNDEFINED;
+}
+
+static bool pvr_volcanic_pipeline_is_single_sampled_pass(
+   const VkGraphicsPipelineCreateInfo *info)
+{
+   if (!info)
+      return false;
+
+   if (info->renderPass != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, info->renderPass);
+      return pass->max_samples <= VK_SAMPLE_COUNT_1_BIT;
+   }
+
+   return true;
+}
+
+static bool pvr_volcanic_is_single_dword_unorm_rt(VkFormat format)
+{
+   return format == VK_FORMAT_R8G8B8A8_UNORM ||
+          format == VK_FORMAT_B8G8R8A8_UNORM;
+}
+
 static void pvr_volcanic_init_fragment_data(
    pco_data *data,
    struct pvr_volcanic_pipeline *pipeline,
@@ -833,9 +874,36 @@ static void pvr_volcanic_init_fragment_data(
       (info && info->pMultisampleState)
          ? (info->pMultisampleState->alphaToCoverageEnable == VK_TRUE)
          : false;
+   data->fs.uses.alpha_to_one =
+      (info && info->pMultisampleState)
+         ? (info->pMultisampleState->alphaToOneEnable == VK_TRUE)
+         : false;
+   pipeline->graphics.alpha_to_coverage = data->fs.uses.alpha_to_coverage;
+   pipeline->graphics.alpha_to_one = data->fs.uses.alpha_to_one;
+   pipeline->graphics.sample_shading_enable =
+      (info && info->pMultisampleState &&
+       info->pMultisampleState->sampleShadingEnable == VK_TRUE &&
+       info->pMultisampleState->minSampleShading > 0.0f);
 
    uint32_t rt_count = pipeline->graphics.color_attachment_count;
    rt_count = MIN2(rt_count, PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+
+   /* Color-only discard emulation (direct demote tracking + translucent PSB_RD/PSB_WR)
+    * is sound only when no depth/stencil aspect exists, both pipeline and render
+    * pass are 1x sampled, no A2C, and at most RT0 with a proven single-dword
+    * packed UNORM accumulator format.
+    */
+   const bool has_depth_stencil = pvr_volcanic_pipeline_has_depth_stencil(info);
+   const bool single_sampled_pass =
+      pvr_volcanic_pipeline_is_single_sampled_pass(info);
+   data->fs.uses.color_only_discard =
+      !has_depth_stencil &&
+      single_sampled_pass &&
+      data->fs.rasterization_samples <= 1U &&
+      !data->fs.uses.alpha_to_coverage &&
+      rt_count <= 1U &&
+      (rt_count == 0U ||
+       pvr_volcanic_is_single_dword_unorm_rt(pipeline->graphics.color_formats[0]));
 
    if (info && info->pDynamicState) {
       for (unsigned i = 0; i < info->pDynamicState->dynamicStateCount; i++) {
@@ -910,6 +978,28 @@ static void pvr_volcanic_init_fragment_data(
    }
 }
 
+static bool pvr_volcanic_nir_uses_intrinsic(const nir_shader *nir,
+                                            nir_intrinsic_op op)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == op)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool pvr_volcanic_nir_uses_fs_meta(const nir_shader *nir)
+{
+   return pvr_volcanic_nir_uses_intrinsic(nir, nir_intrinsic_load_fs_meta_pco);
+}
+
 static void pvr_volcanic_setup_fragment_data(pco_data *data,
                                              const pco_data *vs,
                                              nir_shader *nir,
@@ -975,6 +1065,7 @@ static void pvr_volcanic_setup_fragment_data(pco_data *data,
     */
    if (!data->fs.uses.no_isp_feedback ||
        data->fs.meta_present.color_write_enable ||
+       pvr_volcanic_nir_uses_fs_meta(nir) ||
        (nir->info.inputs_read & VARYING_BIT_POS) ||
        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD) ||
        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
@@ -2544,6 +2635,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       if (result == VK_SUCCESS && fs_nir) {
          pco_postprocess_nir(ctx, fs_nir, &fs_data);
          pvr_volcanic_setup_fragment_data(&fs_data, &vs_data, fs_nir, pipeline->layout);
+         if (pvr_volcanic_nir_uses_intrinsic(fs_nir, nir_intrinsic_load_packed_sample_location_pco) &&
+             fs_data.fs.sample_locations.count == 0U) {
+            mesa_loge("pvr/volcanic: gl_SamplePosition requires sample-location shared table (unsupported)");
+            result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+            goto fail;
+         }
          if (capture_ir) {
             pipeline->graphics.fs_nir_str = nir_shader_as_str(fs_nir, NULL);
             if (!pipeline->graphics.fs_nir_str) {
@@ -2567,6 +2664,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_entry_offset = sdata->common.entry_offset;
          pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
          pipeline->graphics.fs_uses_z = sdata->fs.uses.z;
+         pipeline->graphics.is_translucent |= sdata->fs.uses.fbfetch;
          /* Record per-set FS shared-register descriptor ranges and the
           * fs.meta range for the draw-time SH upload (draw walks every
           * used set 0..3, not just set 0). */
@@ -2595,7 +2693,11 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_scratch_size = sdata->common.scratch;
          pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
          pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
-         const bool sample_rate = sdata->fs.uses.sample_shading && sdata->fs.rasterization_samples > 1;
+         const bool sample_rate =
+            (sdata->fs.uses.sample_shading ||
+             pipeline->graphics.sample_shading_enable) &&
+            sdata->fs.rasterization_samples > 1;
+         pipeline->graphics.fs_sample_rate = sample_rate;
          result = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate);
          if (result == VK_SUCCESS)
             result = pvr_volcanic_upload_coeff_pds(device, pipeline);
