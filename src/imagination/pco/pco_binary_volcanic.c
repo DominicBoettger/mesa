@@ -6522,6 +6522,57 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       break;
    }
 
+   case PCO_OP_FDSX:
+   case PCO_OP_FDSXF:
+   case PCO_OP_FDSY:
+   case PCO_OP_FDSYF: {
+      struct pco_volcanic_reg dst, s0;
+      if (!vmap_ref(vc, instr->dest[0], &dst) ||
+          !vmap_ref(vc, instr->src[0], &s0))
+         return false;
+      /* Materialize source modifiers or non-TEMP lane sources into a TEMP so
+       * hardware quad-derivative exchange always reads a per-lane float value.
+       */
+      if (instr->src[0].neg || instr->src[0].abs ||
+          s0.bank == PCO_VOLCANIC_BANK_INTERNAL ||
+          s0.bank == PCO_VOLCANIC_BANK_SLOT) {
+         struct pco_volcanic_reg tmp;
+         if (!vemit_alloc_scratch_temp(vc, &tmp) ||
+             !vemit_reg_copy(vc, cc, tmp, s0, instr->src[0].neg,
+                             instr->src[0].abs, false))
+            return false;
+         s0 = tmp;
+      }
+      if (!vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &s0))
+         return false;
+      /* Volcanic ISA_FOP op 3/4 compute fine X/Y quad derivatives from src0
+       * (op 5/6 are quad-swap X/Y). Fine precision satisfies both coarse and
+       * fine SPIR-V/GLSL derivative requirements.
+       */
+      const enum pco_volcanic_fop_op fop =
+         (instr->op == PCO_OP_FDSX || instr->op == PCO_OP_FDSXF)
+            ? PCO_VOLCANIC_FOP_FDSX_FINE
+            : PCO_VOLCANIC_FOP_FDSY_FINE;
+      const struct pco_volcanic_reg sc0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+      struct pco_volcanic_fop f = {
+         .op = fop,
+         .cc = cc,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .dst0 = dst,
+         .dst1 = pco_vreg_none(),
+         .src0 = s0,
+         .src1 = sc0,
+         .src2 = sc0,
+         .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+      };
+      if (!vemit_fop(vc, f))
+         return false;
+      break;
+   }
+
    case PCO_OP_FFLR:
    case PCO_OP_FCEIL: {
       struct pco_volcanic_reg dst, src;

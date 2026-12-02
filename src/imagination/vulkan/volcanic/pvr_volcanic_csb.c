@@ -887,7 +887,11 @@ void pvr_volcanic_emit_vertex_pds_vbo_multi(
          (uint32_t)(dmas[i].buffer_addr.addr & 0xffffffffU);
       prog_out->data[2U * q_addr + 1U] =
          (uint32_t)(dmas[i].buffer_addr.addr >> 32);
-      const bool is_last = (i + 1U == n && !sysvals);
+      /* On Volcanic, DDMAD and DOUTW track completion independently: both
+       * the final DDMAD and the final DOUTW must set LAST (bit 31) or the
+       * geometry DM stalls waiting for the unclosed unit.
+       */
+      const bool is_last = (i + 1U == n);
       prog_out->data[2U * q_ctrl + 0U] =
          (is_last ? 0x80000000U : 0U) |
          ((dmas[i].dst_vi_offset & 0x1fffU) << 13) |

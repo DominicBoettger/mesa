@@ -1617,10 +1617,11 @@ int main(void)
       vs.has_vertex_id = true;
       pvr_volcanic_emit_vertex_pds_vbo_multi(sixteen, 16, &vs, (uint32_t)-5, 9, &p3);
       assert(p3.code_size_dw == 19 && p3.data_size_dw == 88);
+      assert(p3.data[76] == ((16U << 13) | 1)); /* penultimate DDMAD last=0 */
       assert(p3.data[78] == sixteen[15].buffer_addr.addr);
-      assert(p3.data[80] == ((17U << 13) | 1));
+      assert(p3.data[80] == (0x80000000U | (17U << 13) | 1)); /* final DDMAD last=1 */
       assert(p3.data[84] == (uint32_t)-5 && p3.data[85] == 9);
-      assert(p3.data[86] == 1 && p3.data[87] == (0x80000000U | 2));
+      assert(p3.data[86] == 1 && p3.data[87] == (0x80000000U | 2)); /* final DOUTW last=1 */
 
       vs.has_instance_id = true;
       vs.instance_id_reg = 2;
