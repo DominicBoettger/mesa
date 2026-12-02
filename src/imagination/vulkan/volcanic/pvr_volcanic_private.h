@@ -113,6 +113,7 @@ struct pvr_volcanic_pipeline {
          VkSampleMask sample_mask;
          bool alpha_to_coverage;
          bool alpha_to_one;
+         bool sample_shading_enable;
          bool fs_sample_rate;
          VkPrimitiveTopology topology;
          VkCullModeFlags cull_mode;

@@ -880,6 +880,10 @@ static void pvr_volcanic_init_fragment_data(
          : false;
    pipeline->graphics.alpha_to_coverage = data->fs.uses.alpha_to_coverage;
    pipeline->graphics.alpha_to_one = data->fs.uses.alpha_to_one;
+   pipeline->graphics.sample_shading_enable =
+      (info && info->pMultisampleState &&
+       info->pMultisampleState->sampleShadingEnable == VK_TRUE &&
+       info->pMultisampleState->minSampleShading > 0.0f);
 
    uint32_t rt_count = pipeline->graphics.color_attachment_count;
    rt_count = MIN2(rt_count, PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
@@ -974,7 +978,8 @@ static void pvr_volcanic_init_fragment_data(
    }
 }
 
-static bool pvr_volcanic_nir_uses_fs_meta(const nir_shader *nir)
+static bool pvr_volcanic_nir_uses_intrinsic(const nir_shader *nir,
+                                            nir_intrinsic_op op)
 {
    nir_foreach_function_impl (impl, nir) {
       nir_foreach_block (block, impl) {
@@ -982,12 +987,17 @@ static bool pvr_volcanic_nir_uses_fs_meta(const nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_load_fs_meta_pco)
+            if (intr->intrinsic == op)
                return true;
          }
       }
    }
    return false;
+}
+
+static bool pvr_volcanic_nir_uses_fs_meta(const nir_shader *nir)
+{
+   return pvr_volcanic_nir_uses_intrinsic(nir, nir_intrinsic_load_fs_meta_pco);
 }
 
 static void pvr_volcanic_setup_fragment_data(pco_data *data,
@@ -2625,6 +2635,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       if (result == VK_SUCCESS && fs_nir) {
          pco_postprocess_nir(ctx, fs_nir, &fs_data);
          pvr_volcanic_setup_fragment_data(&fs_data, &vs_data, fs_nir, pipeline->layout);
+         if (pvr_volcanic_nir_uses_intrinsic(fs_nir, nir_intrinsic_load_packed_sample_location_pco) &&
+             fs_data.fs.sample_locations.count == 0U) {
+            mesa_loge("pvr/volcanic: gl_SamplePosition requires sample-location shared table (unsupported)");
+            result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+            goto fail;
+         }
          if (capture_ir) {
             pipeline->graphics.fs_nir_str = nir_shader_as_str(fs_nir, NULL);
             if (!pipeline->graphics.fs_nir_str) {
@@ -2677,7 +2693,10 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_scratch_size = sdata->common.scratch;
          pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
          pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
-         const bool sample_rate = sdata->fs.uses.sample_shading && sdata->fs.rasterization_samples > 1;
+         const bool sample_rate =
+            (sdata->fs.uses.sample_shading ||
+             pipeline->graphics.sample_shading_enable) &&
+            sdata->fs.rasterization_samples > 1;
          pipeline->graphics.fs_sample_rate = sample_rate;
          result = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate);
          if (result == VK_SUCCESS)

@@ -1819,6 +1819,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (!internal && !no_isp_feedback)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
 
+      if (!internal && (!no_isp_feedback || data->fs.uses.alpha_to_one))
+         NIR_PASS(_, nir, pco_nir_lower_alpha_to_one);
+
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
 
       nir_opt_peephole_select_options peep_opts = {
