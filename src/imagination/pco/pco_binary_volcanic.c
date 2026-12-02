@@ -4485,6 +4485,22 @@ static bool vemit_stage_int32_src0(struct vemit_ctx *vc,
  * VA high words or small integer offsets), and stages SH src1 into INTERNAL
  * via shipping INT.IADD iN = sc0 + shM when writing TEMP.
  */
+/* Compute WorkGroupID spill loads clobber INTERNAL i0 (128*sr9+sr56).
+ * Stage any CS/CF operand into a scratch TEMP before populating INTERNAL.
+ */
+static bool vemit_stage_cs_cf(struct vemit_ctx *vc,
+                              enum pco_volcanic_cc cc,
+                              struct pco_volcanic_reg *reg)
+{
+   if (reg->bank != PCO_VOLCANIC_BANK_CS && reg->bank != PCO_VOLCANIC_BANK_CF)
+      return true;
+   struct pco_volcanic_reg tmp;
+   if (!vemit_alloc_scratch_temp(vc, &tmp) || !vemit_mov_simple(vc, cc, tmp, *reg))
+      return false;
+   *reg = tmp;
+   return true;
+}
+
 static bool vemit_int_add(struct vemit_ctx *vc,
                           enum pco_volcanic_cc cc,
                           enum pco_volcanic_int_fmt fmt,
@@ -4542,6 +4558,9 @@ static bool vemit_int_add(struct vemit_ctx *vc,
          a = tmp;
       }
    }
+
+   if (!vemit_stage_cs_cf(vc, cc, &a) || !vemit_stage_cs_cf(vc, cc, &b))
+      return false;
 
    if (!vemit_stage_int32_src0(vc, cc, &a) ||
        !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &b))
@@ -4607,6 +4626,10 @@ static bool vemit_int_mul_or_mad_ext(struct vemit_ctx *vc,
                                      bool c_abs)
 {
    uint32_t dummy;
+   if (!vemit_stage_cs_cf(vc, cc, &a) ||
+       !vemit_stage_cs_cf(vc, cc, &b) ||
+       (is_mad && !vemit_stage_cs_cf(vc, cc, &c)))
+      return false;
    if (is_mad && dst.bank == PCO_VOLCANIC_BANK_TEMP &&
        a.bank == PCO_VOLCANIC_BANK_SH && c.bank == PCO_VOLCANIC_BANK_SH &&
        !vslot_encode(int_src2_ranges, ARRAY_SIZE(int_src2_ranges), b, &dummy)) {
