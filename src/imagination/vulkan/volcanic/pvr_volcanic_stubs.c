@@ -20,53 +20,6 @@
 #include "pvr_macros.h"
 #include "util/log.h"
 
-void PVR_PER_ARCH(CmdBindTransformFeedbackBuffersEXT)(
-   VkCommandBuffer commandBuffer,
-   uint32_t firstBinding,
-   uint32_t bindingCount,
-   const VkBuffer *pBuffers,
-   const VkDeviceSize *pOffsets,
-   const VkDeviceSize *pSizes)
-{
-   (void)commandBuffer;
-   (void)firstBinding;
-   (void)bindingCount;
-   (void)pBuffers;
-   (void)pOffsets;
-   (void)pSizes;
-   pvr_finishme("Volcanic CmdBindTransformFeedbackBuffersEXT unimplemented");
-}
-
-void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
-   VkCommandBuffer commandBuffer,
-   uint32_t firstCounterBuffer,
-   uint32_t counterBufferCount,
-   const VkBuffer *pCounterBuffers,
-   const VkDeviceSize *pCounterBufferOffsets)
-{
-   (void)commandBuffer;
-   (void)firstCounterBuffer;
-   (void)counterBufferCount;
-   (void)pCounterBuffers;
-   (void)pCounterBufferOffsets;
-   pvr_finishme("Volcanic CmdBeginTransformFeedbackEXT unimplemented");
-}
-
-void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
-   VkCommandBuffer commandBuffer,
-   uint32_t firstCounterBuffer,
-   uint32_t counterBufferCount,
-   const VkBuffer *pCounterBuffers,
-   const VkDeviceSize *pCounterBufferOffsets)
-{
-   (void)commandBuffer;
-   (void)firstCounterBuffer;
-   (void)counterBufferCount;
-   (void)pCounterBuffers;
-   (void)pCounterBufferOffsets;
-   pvr_finishme("Volcanic CmdEndTransformFeedbackEXT unimplemented");
-}
-
 void PVR_PER_ARCH(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
                                             VkQueryPool queryPool,
                                             uint32_t query,
@@ -125,34 +78,6 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
    pvr_finishme("Volcanic CmdCopyQueryPoolResults unimplemented");
 }
 
-void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
-                                   VkBuffer buffer,
-                                   VkDeviceSize offset,
-                                   uint32_t drawCount,
-                                   uint32_t stride)
-{
-   (void)commandBuffer;
-   (void)buffer;
-   (void)offset;
-   (void)drawCount;
-   (void)stride;
-   pvr_finishme("Volcanic CmdDrawIndirect unimplemented");
-}
-
-void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
-                                          VkBuffer buffer,
-                                          VkDeviceSize offset,
-                                          uint32_t drawCount,
-                                          uint32_t stride)
-{
-   (void)commandBuffer;
-   (void)buffer;
-   (void)offset;
-   (void)drawCount;
-   (void)stride;
-   pvr_finishme("Volcanic CmdDrawIndexedIndirect unimplemented");
-}
-
 void PVR_PER_ARCH(GetRenderingAreaGranularity)(
    VkDevice device,
    const VkRenderingAreaInfoKHR *pRenderingAreaInfo,
@@ -180,34 +105,6 @@ void PVR_PER_ARCH(CmdClearDepthStencilImage)(
    (void)rangeCount;
    (void)pRanges;
    pvr_finishme("Volcanic CmdClearDepthStencilImage unimplemented");
-}
-
-void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
-                                               uint32_t drawCount,
-                                               uint32_t firstInstance,
-                                               VkBuffer counterBuffer,
-                                               VkDeviceSize counterBufferOffset,
-                                               uint32_t counterOffset,
-                                               uint32_t vertexStride)
-{
-   (void)commandBuffer;
-   (void)drawCount;
-   (void)firstInstance;
-   (void)counterBuffer;
-   (void)counterBufferOffset;
-   (void)counterOffset;
-   (void)vertexStride;
-   pvr_finishme("Volcanic CmdDrawIndirectByteCountEXT unimplemented");
-}
-
-void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
-                                      uint32_t commandBufferCount,
-                                      const VkCommandBuffer *pCommandBuffers)
-{
-   (void)commandBuffer;
-   (void)commandBufferCount;
-   (void)pCommandBuffers;
-   pvr_finishme("Volcanic CmdExecuteCommands unimplemented");
 }
 
 void PVR_PER_ARCH(CmdPushDescriptorSet2KHR)(

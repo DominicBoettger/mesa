@@ -876,7 +876,6 @@ void pvr_volcanic_emit_vertex_pds_vbo_multi(
    /* Packet 55 §2.6 layout: data[0]=0, strides at data[1..N], QWORDs from
     * q_base = DIV_ROUND_UP(1+N, 2). */
    const uint32_t q_base = DIV_ROUND_UP(1U + n, 2U);
-   prog_out->data[0] = 0U;
    for (uint32_t i = 0U; i < n; i++)
       prog_out->data[1U + i] = dmas[i].stride;
 
@@ -907,15 +906,27 @@ void pvr_volcanic_emit_vertex_pds_vbo_multi(
       unsigned bases = (4 + dw) / 2;
       prog_out->data[dw++] = base_vertex;
       prog_out->data[dw++] = base_instance;
+      unsigned instance_source = PVR_VOLCANIC_PDS_REG64_TEMP_BASE;
+      if (info->instance_id && info->has_instance_id) {
+         instance_source = (4 + dw) / 2;
+         prog_out->data[dw++] = 0;
+         prog_out->data[dw++] = info->instance_id;
+      }
+      unsigned draw_source = 2; /* data[0] is the zero DOUTU control word. */
+      if (info->draw_id && info->has_draw_id) {
+         draw_source = (4 + dw) / 2;
+         prog_out->data[dw++] = info->draw_id;
+         prog_out->data[dw++] = 0;
+      }
       const struct {
          bool used;
          unsigned vi, source, component;
       } values[] = {
          { info->has_vertex_id, info->vertex_id_reg, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, 0 },
-         { info->has_instance_id, info->instance_id_reg, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, 1 },
+         { info->has_instance_id, info->instance_id_reg, instance_source, 1 },
          { info->has_base_vertex, info->base_vertex_reg, bases, 0 },
          { info->has_base_instance, info->base_instance_reg, bases, 1 },
-         { info->has_draw_id, info->draw_id_reg, 2, 0 }, /* data[0] = 0 */
+         { info->has_draw_id, info->draw_id_reg, draw_source, 0 },
       };
       for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
          if (!values[i].used)

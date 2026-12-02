@@ -121,6 +121,22 @@ static void pvr_volcanic_write_image(
              sizeof(iview->image_state[0]));
 }
 
+static void pvr_volcanic_write_buffer_view(
+   struct pvr_descriptor_set *set,
+   const struct pvr_descriptor_set_layout_binding *binding,
+   uint32_t elem,
+   VkBufferView view)
+{
+   VK_FROM_HANDLE(pvr_buffer_view, bview, view);
+   uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
+   if (dst) {
+      if (bview)
+         memcpy(dst, &bview->image_state, sizeof(bview->image_state));
+      else
+         memset(dst, 0, sizeof(bview->image_state));
+   }
+}
+
 static void pvr_volcanic_write_combined(
    struct pvr_descriptor_set *set,
    const struct pvr_descriptor_set_layout_binding *binding,
@@ -186,6 +202,22 @@ static bool pvr_volcanic_descriptor_element(
    return false;
 }
 
+static void pvr_volcanic_write_inline_block(
+   struct pvr_descriptor_set *set,
+   const struct pvr_descriptor_set_layout_binding *binding,
+   uint32_t element,
+   const uint8_t *data,
+   uint32_t size)
+{
+   while (size && pvr_volcanic_descriptor_element(set->layout, &binding, &element)) {
+      const uint32_t count = MIN2(size, binding->descriptor_count - element);
+      memcpy(pvr_volcanic_desc_dst(set, binding, element), data, count);
+      data += count;
+      size -= count;
+      element += count;
+   }
+}
+
 void PVR_PER_ARCH(UpdateDescriptorSets)(
    VkDevice _device,
    uint32_t descriptorWriteCount,
@@ -207,12 +239,26 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       const struct pvr_descriptor_set_layout_binding *binding =
          &layout->bindings[write->dstBinding];
 
+      if (write->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         const VkWriteDescriptorSetInlineUniformBlock *block =
+            vk_find_struct_const(write->pNext, WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
+         pvr_volcanic_write_inline_block(set, binding, write->dstArrayElement,
+                                         block->pData, write->descriptorCount);
+         continue;
+      }
+
       uint32_t elem = write->dstArrayElement;
       for (uint32_t j = 0; j < write->descriptorCount; j++, elem++) {
          if (!pvr_volcanic_descriptor_element(layout, &binding, &elem))
             break;
 
          switch (write->descriptorType) {
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+            pvr_volcanic_write_buffer_view(set, binding, elem, write->pTexelBufferView[j]);
+            break;
+         }
+
          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
          case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -317,6 +363,12 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
          &set->layout->bindings[entry->binding];
       const uint8_t *data = (const uint8_t *)pData + entry->offset;
 
+      if (entry->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         pvr_volcanic_write_inline_block(set, binding, entry->array_element,
+                                         data, entry->array_count);
+         continue;
+      }
+
       uint32_t elem = entry->array_element;
       for (uint32_t j = 0; j < entry->array_count; j++, elem++) {
          if (!pvr_volcanic_descriptor_element(set->layout, &binding, &elem))
@@ -324,6 +376,14 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
          const void *elem_data = data + j * entry->stride;
 
          switch (entry->type) {
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+            VkBufferView view;
+            memcpy(&view, elem_data, sizeof(view));
+            pvr_volcanic_write_buffer_view(set, binding, elem, view);
+            break;
+         }
+
          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
          case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:

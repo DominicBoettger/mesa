@@ -39,6 +39,7 @@
 #include "pvr_rogue_fw.h"
 #include "pvr_types.h"
 #include "util/macros.h"
+#include "util/simple_mtx.h"
 #include "util/vma.h"
 #include "vk_sync.h"
 #include "vk_sync_timeline.h"
@@ -120,6 +121,9 @@ enum pvr_winsys_bo_type {
 
 struct pvr_winsys_bo {
    struct pvr_winsys *ws;
+   /* A live mapping holds one BO reference until its last user exits. */
+   simple_mtx_t map_mtx;
+   uint32_t map_count;
    void *map;
    uint64_t size;
 
@@ -405,6 +409,10 @@ struct pvr_winsys_ops {
 
    VkResult (*buffer_get_fd)(struct pvr_winsys_bo *bo, int *const fd_out);
 
+   VkResult (*buffer_cpu_sync)(struct pvr_winsys_bo *bo,
+                               bool start,
+                               bool read,
+                               bool write);
    VkResult (*buffer_map)(struct pvr_winsys_bo *bo, void *addr);
    VkResult (*buffer_unmap)(struct pvr_winsys_bo *bo, bool reserve);
 

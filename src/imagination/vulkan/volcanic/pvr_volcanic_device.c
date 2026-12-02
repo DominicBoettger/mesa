@@ -25,6 +25,8 @@
 #include "pvr_winsys.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
+#include "vk_cmd_enqueue_entrypoints.h"
+#include "vk_common_entrypoints.h"
 #include "vk_log.h"
 #include "wsi_common.h"
 
@@ -599,9 +601,24 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
       goto err_winsys_destroy;
    }
 
-   vk_device_dispatch_table_from_entrypoints(&dispatch_table,
+   vk_device_dispatch_table_from_entrypoints(&device->volcanic.command_dispatch,
                                              &PVR_PER_ARCH(device_entrypoints),
                                              true);
+   vk_device_dispatch_table_from_entrypoints(&device->volcanic.command_dispatch,
+                                             &pvr_device_entrypoints,
+                                             false);
+   vk_device_dispatch_table_from_entrypoints(&device->volcanic.command_dispatch,
+                                             &wsi_device_entrypoints,
+                                             false);
+
+   vk_device_dispatch_table_from_entrypoints(&device->volcanic.command_dispatch,
+                                             &vk_common_device_entrypoints, false);
+   vk_device_dispatch_table_from_entrypoints(&dispatch_table,
+                                             &vk_cmd_enqueue_unless_primary_device_entrypoints,
+                                             true);
+   vk_device_dispatch_table_from_entrypoints(&dispatch_table,
+                                             &PVR_PER_ARCH(device_entrypoints),
+                                             false);
    vk_device_dispatch_table_from_entrypoints(&dispatch_table,
                                              &pvr_device_entrypoints,
                                              false);
@@ -617,6 +634,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_free_device;
 
+   device->vk.command_dispatch_table = &device->volcanic.command_dispatch;
    device->instance = instance;
    device->pdevice = pdevice;
    device->ws = ws;

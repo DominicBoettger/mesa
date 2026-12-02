@@ -21,6 +21,19 @@
 
 int main(void)
 {
+   assert(pvr_volcanic_instance_attribute_index(5, 7, 0) == 5);
+   assert(pvr_volcanic_instance_attribute_index(5, 7, 1) == 12);
+   assert(pvr_volcanic_instance_attribute_index(5, 7, 3) == 7);
+
+   const struct pvr_format_table formats = pvr_arch_get_format_table();
+   assert(formats.formats[PIPE_FORMAT_R8_UNORM].pbe_packmode == VOLCANIC_PBESTATE_PACKMODE_U8);
+   assert(formats.formats[PIPE_FORMAT_R8_SINT].pbe_packmode == VOLCANIC_PBESTATE_PACKMODE_S8);
+   assert(formats.formats[PIPE_FORMAT_R8G8_UINT].pbe_packmode == VOLCANIC_PBESTATE_PACKMODE_U8U8);
+   assert(formats.formats[PIPE_FORMAT_R16_FLOAT].pbe_packmode == VOLCANIC_PBESTATE_PACKMODE_F16);
+   assert(formats.formats[PIPE_FORMAT_R10G10B10A2_UINT].pbe_packmode == VOLCANIC_PBESTATE_PACKMODE_U32);
+   assert(formats.formats[PIPE_FORMAT_R16G16B16A16_FLOAT].pbe_packmode == VOLCANIC_PBESTATE_PACKMODE_F16F16F16F16);
+   assert(formats.formats[PIPE_FORMAT_R32G32B32A32_FLOAT].pbe_packmode == VOLCANIC_PBESTATE_PACKMODE_F32F32F32F32);
+
    /* 1. Volcanic CDM compute kernel packing (ext block type, 8b unified, common size). */
    const struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = true,
@@ -1609,6 +1622,15 @@ int main(void)
       assert(p3.data[84] == (uint32_t)-5 && p3.data[85] == 9);
       assert(p3.data[86] == 1 && p3.data[87] == (0x80000000U | 2));
 
+      vs.has_instance_id = true;
+      vs.instance_id_reg = 2;
+      vs.instance_id = 7;
+      vs.has_draw_id = true;
+      vs.draw_id_reg = 3;
+      vs.draw_id = 11;
+      pvr_volcanic_emit_vertex_pds_vbo_multi(sixteen, 16, &vs, 0, 5, &p3);
+      assert(p3.data[0] == 0 && p3.data[85] == 5);
+      assert(p3.data[87] == 7 && p3.data[88] == 11);
    }
 
    /* Packet 54 §2.3: PASSTYPE_TRANSLUCENT + disable_tri_merge via _ex. */

@@ -105,7 +105,7 @@ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
       .cb_data = data,
    };
 
-   unsigned size[nir_preamble_num_classes] = { 0u };
+   unsigned size[nir_preamble_num_classes] = { data->common.preamble.count };
    bool progress = false;
 
    NIR_PASS(progress, shader, nir_opt_preamble, &options, size);

@@ -281,8 +281,8 @@ enum drm_pvr_heap_id {
 	 */
 	DRM_PVR_HEAP_PDS_INDIRECT,
 	/**
-	 * @DRM_PVR_HEAP_VDM_DCE: Volcanic <32 GiB VDM/DCE component stream heap
-	 * (base 0x00_1000_0000, 4 GiB). Size is 0 on Rogue devices.
+	 * @DRM_PVR_HEAP_VDM_DCE: Volcanic VDM/DCE component stream heap
+	 * (base 0xEB_0000_0000, 4 GiB). Size is 0 on Rogue devices.
 	 */
 	DRM_PVR_HEAP_VDM_DCE,
 	/**
