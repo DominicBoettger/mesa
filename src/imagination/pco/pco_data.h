@@ -147,6 +147,7 @@ typedef struct _pco_fs_data {
       bool alpha_to_coverage;
       bool olchk_skip;
       bool no_isp_feedback;
+      bool color_only_discard;
    } uses;
 
    struct {

@@ -1787,6 +1787,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       const bool is_volcanic =
          ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
       const bool writes_sample_mask =
@@ -1794,12 +1795,21 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
           BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0;
       const bool writes_depth =
          (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) != 0;
+      const bool color_only_discard =
+         is_volcanic && !internal && data->fs.uses.color_only_discard &&
+         data->fs.rasterization_samples <= 1U &&
+         !writes_sample_mask && !data->fs.uses.alpha_to_coverage &&
+         !writes_depth && !nir->info.writes_memory &&
+         data->fs.z_replicate == ~0u;
       const bool no_isp_feedback =
          is_volcanic && !internal &&
-         !writes_sample_mask && !nir->info.fs.uses_discard &&
+         !writes_sample_mask &&
+         (!nir->info.fs.uses_discard || color_only_discard) &&
          !data->fs.uses.alpha_to_coverage && !writes_depth &&
          !nir->info.writes_memory && data->fs.z_replicate == ~0u;
       data->fs.uses.no_isp_feedback = no_isp_feedback;
+      data->fs.uses.color_only_discard =
+         no_isp_feedback && color_only_discard && nir->info.fs.uses_discard;
 
       if (!internal && !no_isp_feedback)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);

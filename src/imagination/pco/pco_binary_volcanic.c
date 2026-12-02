@@ -6526,6 +6526,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
    case PCO_OP_FDSXF:
    case PCO_OP_FDSY:
    case PCO_OP_FDSYF: {
+      if (instr->dest[0].bits != PCO_BITS_32 || instr->src[0].bits != PCO_BITS_32)
+         return false;
       struct pco_volcanic_reg dst, s0;
       if (!vmap_ref(vc, instr->dest[0], &dst) ||
           !vmap_ref(vc, instr->src[0], &s0))

@@ -1623,6 +1623,19 @@ int main(void)
       assert(p3.data[84] == (uint32_t)-5 && p3.data[85] == 9);
       assert(p3.data[86] == 1 && p3.data[87] == (0x80000000U | 2)); /* final DOUTW last=1 */
 
+      /* Boundary coverage: n == 0 and n == 1 with sysvals enabled. */
+      struct pvr_volcanic_compute_pds_prog p0_sv = { 0 };
+      pvr_volcanic_emit_vertex_pds_vbo_multi(NULL, 0U, &vs, 3U, 4U, &p0_sv);
+      assert(p0_sv.code_size_dw == 3U && p0_sv.data_size_dw == 8U);
+      assert(p0_sv.data[6] == 1U && p0_sv.data[7] == (0x80000000U | 2U));
+
+      struct pvr_volcanic_compute_pds_prog p1_sv = { 0 };
+      pvr_volcanic_emit_vertex_pds_vbo_multi(&one, 1U, &vs, 3U, 4U, &p1_sv);
+      assert(p1_sv.code_size_dw == 4U && p1_sv.data_size_dw == 12U);
+      assert(p1_sv.data[4] ==
+             (0x80000000U | (one.dst_vi_offset << 13) | one.copy_dwords)); /* sole DDMAD last=1 */
+      assert(p1_sv.data[10] == 1U && p1_sv.data[11] == (0x80000000U | 2U)); /* final DOUTW last=1 */
+
       vs.has_instance_id = true;
       vs.instance_id_reg = 2;
       vs.instance_id = 7;

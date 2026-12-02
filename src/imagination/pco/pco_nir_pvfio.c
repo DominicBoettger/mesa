@@ -632,18 +632,76 @@ static bool handle_early_frag(nir_shader *shader, struct pfo_state *state)
    return true;
 }
 
+static bool track_volcanic_discard_intr(nir_builder *b,
+                                        nir_intrinsic_instr *intr,
+                                        void *cb_data)
+{
+   nir_deref_instr *discarded_deref = cb_data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_demote:
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_store_deref(b, discarded_deref, nir_imm_true(b), 1);
+      return true;
+   case nir_intrinsic_demote_if: {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *cur = nir_load_deref(b, discarded_deref);
+      nir_def *upd = nir_ior(b, cur, intr->src[0].ssa);
+      nir_store_deref(b, discarded_deref, upd, 1);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+/* On Volcanic color-only 1x UNORM draws without a depth/stencil aspect,
+ * preserve the previous packed accumulator color for demoted invocations
+ * without emitting ISP feedback or SAVMSK (hardware coverage already masks
+ * uncovered quad helper lanes on PSB_WR). Must run after sink_outputs() so
+ * all stores reside in the reconverged exit block after every demote.
+ */
+static bool handle_volcanic_color_only_discard(nir_shader *shader,
+                                               struct pfo_state *state)
+{
+   if (!state->stores.size)
+      return false;
+
+   nir_function_impl *entrypoint = nir_shader_get_entrypoint(shader);
+   nir_variable *discarded_var =
+      nir_local_variable_create(entrypoint, glsl_bool_type(), "volcanic_discarded");
+   nir_builder b = nir_builder_at(nir_before_impl(entrypoint));
+   nir_deref_instr *discarded_deref = nir_build_deref_var(&b, discarded_var);
+   nir_store_deref(&b, discarded_deref, nir_imm_false(&b), 1);
+
+   nir_shader_intrinsics_pass(shader,
+                              track_volcanic_discard_intr,
+                              nir_metadata_control_flow,
+                              discarded_deref);
+
+   b.cursor = nir_before_instr(
+      &(*(nir_intrinsic_instr **)util_dynarray_begin(&state->stores))->instr);
+   nir_def *discarded = nir_load_deref(&b, discarded_deref);
+
+   util_dynarray_foreach (&state->stores, nir_intrinsic_instr *, store) {
+      cond_disable_frag_store(&b, *store, discarded);
+   }
+
+   return true;
+}
+
 static bool sink_outputs(nir_shader *shader, struct pfo_state *state)
 {
    bool progress = false;
 
-   nir_instr *after_instr = nir_block_last_instr(
-      nir_impl_last_block(nir_shader_get_entrypoint(shader)));
+   nir_cursor cursor =
+      nir_after_block(nir_impl_last_block(nir_shader_get_entrypoint(shader)));
 
    util_dynarray_foreach (&state->stores, nir_intrinsic_instr *, store) {
       nir_instr *instr = &(*store)->instr;
 
-      progress |= nir_instr_move(nir_after_instr(after_instr), instr);
-      after_instr = instr;
+      progress |= nir_instr_move(cursor, instr);
+      cursor = nir_after_instr(instr);
    }
 
    return progress;
@@ -841,10 +899,12 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    if (!shader->info.internal && !fs->uses.no_isp_feedback)
       progress |= lower_isp_fb(&b, &state);
 
-   if (shader->info.fs.early_fragment_tests)
-      progress |= handle_early_frag(shader, &state);
-
    progress |= sink_outputs(shader, &state);
+
+   if (fs->uses.color_only_discard)
+      progress |= handle_volcanic_color_only_discard(shader, &state);
+   else if (shader->info.fs.early_fragment_tests)
+      progress |= handle_early_frag(shader, &state);
 
    if (!shader->info.internal)
       progress |= z_replicate(shader, &state);
