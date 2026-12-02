@@ -105,6 +105,43 @@ pco_nir_lower_volcanic_fp16_instr(nir_builder *b,
                                   nir_alu_instr *alu,
                                   UNUSED void *cb_data)
 {
+   if (alu->op == nir_op_ufind_msb && alu->src[0].src.ssa->bit_size == 32) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *zero = nir_imm_int(b, 0);
+      nir_def *v = x;
+      nir_def *r = zero;
+
+      nir_def *s16 = nir_ushr_imm(b, v, 16);
+      nir_def *c16 = nir_ine(b, s16, zero);
+      r = nir_bcsel(b, c16, nir_imm_int(b, 16), zero);
+      v = nir_bcsel(b, c16, s16, v);
+
+      nir_def *s8 = nir_ushr_imm(b, v, 8);
+      nir_def *c8 = nir_ine(b, s8, zero);
+      r = nir_ior(b, r, nir_bcsel(b, c8, nir_imm_int(b, 8), zero));
+      v = nir_bcsel(b, c8, s8, v);
+
+      nir_def *s4 = nir_ushr_imm(b, v, 4);
+      nir_def *c4 = nir_ine(b, s4, zero);
+      r = nir_ior(b, r, nir_bcsel(b, c4, nir_imm_int(b, 4), zero));
+      v = nir_bcsel(b, c4, s4, v);
+
+      nir_def *s2 = nir_ushr_imm(b, v, 2);
+      nir_def *c2 = nir_ine(b, s2, zero);
+      r = nir_ior(b, r, nir_bcsel(b, c2, nir_imm_int(b, 2), zero));
+      v = nir_bcsel(b, c2, s2, v);
+
+      nir_def *s1 = nir_ushr_imm(b, v, 1);
+      nir_def *c1 = nir_ine(b, s1, zero);
+      r = nir_ior(b, r, nir_bcsel(b, c1, nir_imm_int(b, 1), zero));
+
+      nir_def *res = nir_bcsel(b, nir_ieq(b, x, zero), nir_imm_int(b, -1), r);
+      nir_def_rewrite_uses(&alu->def, res);
+      nir_instr_remove(&alu->instr);
+      return true;
+   }
+
    if (alu->op == nir_op_i2f16 || alu->op == nir_op_u2f16) {
       b->cursor = nir_before_instr(&alu->instr);
       nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
