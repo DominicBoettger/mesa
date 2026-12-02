@@ -874,7 +874,8 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
     * the stores
     */
    if (!shader->info.internal &&
-       !(fs->uses.no_isp_feedback && fs->meta.count == 0)) {
+       !(fs->uses.no_isp_feedback && fs->meta.count == 0 &&
+         !fs->uses.alpha_to_one)) {
       progress |= nir_shader_intrinsics_pass(shader,
                                              lower_alpha_to_one,
                                              nir_metadata_control_flow,

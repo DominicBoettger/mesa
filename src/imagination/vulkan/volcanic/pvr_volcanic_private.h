@@ -111,6 +111,9 @@ struct pvr_volcanic_pipeline {
          VkFormat color_formats[8];
 
          VkSampleMask sample_mask;
+         bool alpha_to_coverage;
+         bool alpha_to_one;
+         bool fs_sample_rate;
          VkPrimitiveTopology topology;
          VkCullModeFlags cull_mode;
          VkFrontFace front_face;

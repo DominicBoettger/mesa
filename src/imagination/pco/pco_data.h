@@ -145,6 +145,7 @@ typedef struct _pco_fs_data {
       bool sample_shading;
       bool sample_locations;
       bool alpha_to_coverage;
+      bool alpha_to_one;
       bool olchk_skip;
       bool no_isp_feedback;
       bool color_only_discard;

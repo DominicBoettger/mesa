@@ -839,6 +839,20 @@ static bool pvr_volcanic_pipeline_has_depth_stencil(
           rendering->stencilAttachmentFormat != VK_FORMAT_UNDEFINED;
 }
 
+static bool pvr_volcanic_pipeline_is_single_sampled_pass(
+   const VkGraphicsPipelineCreateInfo *info)
+{
+   if (!info)
+      return false;
+
+   if (info->renderPass != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, info->renderPass);
+      return pass->max_samples <= VK_SAMPLE_COUNT_1_BIT;
+   }
+
+   return true;
+}
+
 static bool pvr_volcanic_is_single_dword_unorm_rt(VkFormat format)
 {
    return format == VK_FORMAT_R8G8B8A8_UNORM ||
@@ -860,17 +874,27 @@ static void pvr_volcanic_init_fragment_data(
       (info && info->pMultisampleState)
          ? (info->pMultisampleState->alphaToCoverageEnable == VK_TRUE)
          : false;
+   data->fs.uses.alpha_to_one =
+      (info && info->pMultisampleState)
+         ? (info->pMultisampleState->alphaToOneEnable == VK_TRUE)
+         : false;
+   pipeline->graphics.alpha_to_coverage = data->fs.uses.alpha_to_coverage;
+   pipeline->graphics.alpha_to_one = data->fs.uses.alpha_to_one;
 
    uint32_t rt_count = pipeline->graphics.color_attachment_count;
    rt_count = MIN2(rt_count, PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
 
    /* Color-only discard emulation (direct demote tracking + translucent PSB_RD/PSB_WR)
-    * is sound only when no depth/stencil aspect exists, samples == 1, no A2C,
-    * and at most RT0 with a proven single-dword packed UNORM accumulator format.
+    * is sound only when no depth/stencil aspect exists, both pipeline and render
+    * pass are 1x sampled, no A2C, and at most RT0 with a proven single-dword
+    * packed UNORM accumulator format.
     */
    const bool has_depth_stencil = pvr_volcanic_pipeline_has_depth_stencil(info);
+   const bool single_sampled_pass =
+      pvr_volcanic_pipeline_is_single_sampled_pass(info);
    data->fs.uses.color_only_discard =
       !has_depth_stencil &&
+      single_sampled_pass &&
       data->fs.rasterization_samples <= 1U &&
       !data->fs.uses.alpha_to_coverage &&
       rt_count <= 1U &&
@@ -2654,6 +2678,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
          pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
          const bool sample_rate = sdata->fs.uses.sample_shading && sdata->fs.rasterization_samples > 1;
+         pipeline->graphics.fs_sample_rate = sample_rate;
          result = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate);
          if (result == VK_SUCCESS)
             result = pvr_volcanic_upload_coeff_pds(device, pipeline);

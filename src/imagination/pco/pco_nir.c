@@ -1795,10 +1795,15 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
           BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0;
       const bool writes_depth =
          (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) != 0;
+      const bool reads_coverage_or_helper =
+         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN) ||
+         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_HELPER_INVOCATION) ||
+         nir->info.fs.uses_sample_shading;
       const bool color_only_discard =
          is_volcanic && !internal && data->fs.uses.color_only_discard &&
          data->fs.rasterization_samples <= 1U &&
-         !writes_sample_mask && !data->fs.uses.alpha_to_coverage &&
+         !writes_sample_mask && !reads_coverage_or_helper &&
+         !data->fs.uses.alpha_to_coverage &&
          !writes_depth && !nir->info.writes_memory &&
          data->fs.z_replicate == ~0u;
       const bool no_isp_feedback =
