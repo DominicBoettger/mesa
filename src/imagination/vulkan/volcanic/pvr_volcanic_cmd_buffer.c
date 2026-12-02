@@ -417,6 +417,9 @@ void pvr_volcanic_cmd_buffer_reset_state(
           sizeof(cmd_buffer->shared_load_code_offsets));
    cmd_buffer->shared_regs_upload = (struct pvr_volcanic_upload_chunk){ 0 };
    cmd_buffer->shared_pds_upload = (struct pvr_volcanic_upload_chunk){ 0 };
+   vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->attachments);
+   cmd_buffer->attachments = NULL;
+   cmd_buffer->render_sub_cmd = NULL;
    cmd_buffer->current_sub_cmd = NULL;
    cmd_buffer->compute_pipeline = NULL;
    cmd_buffer->draw.gfx_pipeline = NULL;
@@ -1250,6 +1253,33 @@ pvr_volcanic_write_static_sampler(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return true;
 }
 
+/* The sampler consumes a heap index. Buffer-size queries consume the
+ * element count directly from the metadata in shared registers.
+ */
+static bool upload_texel_buffer(struct pvr_volcanic_cmd_buffer *cmd,
+                                const struct pvr_image_descriptor *desc,
+                                uint32_t *shared)
+{
+   memcpy(shared, desc, sizeof(*desc));
+   uint32_t elements = desc->meta[PCO_IMAGE_META_BUFFER_ELEMS];
+   if (!elements)
+      return true;
+
+   struct pvr_winsys_heap *heap = cmd->device->heaps.texture_state_heap;
+   if (!heap)
+      heap = cmd->device->heaps.general_heap;
+   uint64_t words[4] = { desc->words[0], desc->words[1] };
+   pvr_csb_pack (&words[2], TEXSTATE_BUFFER_IMAGE_WORD2, w2) {
+      w2.buffer_width_m1 = elements - 1;
+   }
+   struct pvr_bo *bo = pvr_volcanic_cmd_alloc_transient_bo_in_heap(
+      cmd, heap, sizeof(words), 128, words);
+   if (!bo)
+      return false;
+   shared[0] = (bo->vma->dev_addr.addr - heap->base_addr.addr) >> 4;
+   return true;
+}
+
 static VkResult pvr_volcanic_emit_compute_shared_load(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -1410,6 +1440,24 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
          memcpy(&sh_img[range.start],
                 set->mapping,
                 range.count * sizeof(uint32_t));
+         /* Inline uniform blocks are already in the copied bytes. Point
+          * the sampler at a TEXSTATE allocation for each live texel view.
+          */
+         for (unsigned b = 0; b < set->layout->binding_count; ++b) {
+            const struct pvr_descriptor_set_layout_binding *binding = &set->layout->bindings[b];
+            if (binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
+                binding->type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+               continue;
+            for (unsigned e = 0; e < binding->descriptor_count; ++e) {
+               size_t offset = binding->offset + (size_t)e * binding->stride;
+               if (offset + binding->stride > range.count * sizeof(uint32_t))
+                  break;
+               const void *desc = (const uint8_t *)set->mapping + offset;
+               if (!upload_texel_buffer(cmd_buffer, desc,
+                                        sh_img + range.start + offset / sizeof(uint32_t)))
+                  return cmd_buffer->status;
+            }
+         }
       }
 
       const pco_range dyn = pipeline->compute.dynamic_desc_set_ranges[s];
@@ -2578,7 +2626,7 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
    return n;
 }
 
-static uint32_t pvr_volcanic_build_bgnd_load_usc(uint32_t out[static 24])
+static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, uint32_t out[static 32])
 {
    uint32_t n = 0U;
    uint32_t w[4];
@@ -2587,6 +2635,9 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(uint32_t out[static 24])
    /* Pack screen-space pixel coordinates (sr27=x, sr29=y) into r0 (sf=W0). */
    out[n++] = 0x4301e1e0U;
    out[n++] = 0xd091a13aU;
+
+   const bool raw = bytes > 4 && bytes % 4 == 0;
+   const unsigned outputs = DIV_ROUND_UP(bytes, 4);
 
    /* Sample all 4 normalized channels (R,G,B,A) from color0 into r0..r3 via
     * indirect TEXSTATE descriptor at sh0 (+0x20 image, +0x00 sampler, sh4=lod).
@@ -2600,9 +2651,9 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(uint32_t out[static 24])
       .fence_set = 0U,
       .dmn = 1U,
       .lodm = 1U,
-      .chan = 3U,
+      .chan = raw ? outputs - 1 : 3,
       .sb_mode = 3U,
-      .fcnorm = true,
+      .fcnorm = !raw,
       .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
@@ -2610,7 +2661,7 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(uint32_t out[static 24])
       .lod = pco_vreg(PCO_VOLCANIC_BANK_SH, 4U),
       .img_off = { 1U, 0U, 0U, 0U },
    }, w);
-   assert(len == 3U && n + len <= 24U);
+   assert(len == 3U && n + len <= 32U);
    memcpy(&out[n], w, len * sizeof(uint32_t));
    n += len;
 
@@ -2621,52 +2672,54 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(uint32_t out[static 24])
    out[n++] = 0x0000029cU;
    out[n++] = 0x80040000U;
 
-   /* MOV PCK U8888 (conv_fmt=59 scale=1, burst_count=4): pack r0..r3 -> r4. */
-   len = pco_volcanic_encode_mov(&(struct pco_volcanic_mov){
-      .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
-      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
-      .sf = 1U,
-      .fence_set = 1U,
-      .fence_wait = 0U,
-      .elem_size = 0U,
-      .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4U),
-      .src = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-      .bst_len = pco_vreg_none(),
-      .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
-      .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, 59U),
-      .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4U),
-   }, w);
-   assert(len > 0U && n + len <= 24U);
-   memcpy(&out[n], w, len * sizeof(uint32_t));
-   n += len;
+   for (unsigned i = 0; i < outputs; ++i) {
+      if (!raw) {
+         /* U8888 for narrow targets, U1616 for each pair in RGB16. */
+         unsigned channels = bytes == 6 ? 2 : 4;
+         len = pco_volcanic_encode_mov(&(struct pco_volcanic_mov){
+            .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
+            .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+            .sf = 1U,
+            .fence_set = 1U,
+            .fence_wait = 0U,
+            .elem_size = 0U,
+            .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4U),
+            .src = pco_vreg(PCO_VOLCANIC_BANK_TEMP, i * channels),
+            .bst_len = pco_vreg_none(),
+            .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
+            .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, bytes == 6 ? 57U : 59U),
+            .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, channels),
+         }, w);
+         assert(len > 0U && n + len <= 32U);
+         memcpy(&out[n], w, len * sizeof(uint32_t));
+         n += len;
 
-   /* Drain MOV PCK Desched-Fence D0 before POUTWRITE reads r4. */
-   out[n++] = 0x0000029cU;
-   out[n++] = 0x80040000U;
+         /* Drain MOV PCK Desched-Fence D0 before POUTWRITE reads r4. */
+         out[n++] = 0x0000029cU;
+         out[n++] = 0x80040000U;
+      }
 
-   /* ISA_PSB_WR wr_mode=1 (POUTWRITE), pout0 <- r4, sf=D0 (fence_set=1),
-    * fw=0 (D0 already drained), end_flag=1.
-    */
-   len = pco_volcanic_encode_psb_wr(&(struct pco_volcanic_psb_wr){
-      .cc = PCO_VOLCANIC_CC_ALWAYS,
-      .sf = PCO_VOLCANIC_SF_1,
-      .fence_set = 1U,
-      .fence_wait = 0U,
-      .wr_mode = 1U,
-      .end_flag = true,
-      .fmt_src0 = 2U,
-      .fmt_src1 = 1U,
-      .write_mask = 2U,
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4U),
-      .src1 = pco_vreg_none(),
-      .pout = 0U,
-   }, w);
-   assert(len > 0U && n + len <= 24U);
-   memcpy(&out[n], w, len * sizeof(uint32_t));
-   n += len;
+      len = pco_volcanic_encode_psb_wr(&(struct pco_volcanic_psb_wr){
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = PCO_VOLCANIC_SF_1,
+         .fence_set = 1U,
+         .fence_wait = 0U,
+         .wr_mode = 1U,
+         .end_flag = i + 1 == outputs,
+         .fmt_src0 = 2U,
+         .fmt_src1 = 1U,
+         .write_mask = 2U,
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, raw ? i : 4U),
+         .src1 = pco_vreg_none(),
+         .pout = i,
+      }, w);
+      assert(len > 0U && n + len <= 32U);
+      memcpy(&out[n], w, len * sizeof(uint32_t));
+      n += len;
+   }
 
    /* CTRL.END (0x8000031c) */
-   assert(n + 1U <= 24U);
+   assert(n + 1U <= 32U);
    out[n++] = 0x8000031cU;
 
    return n;
@@ -2770,6 +2823,8 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
 
+   cmd_buffer->render_sub_cmd = sub_cmd;
+   cmd_buffer->color_view = color0_iview;
    sub_cmd->rt_dataset = rt_dataset;
    sub_cmd->fb_width = width;
    sub_cmd->fb_height = height;
@@ -2976,13 +3031,33 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
        (sub_cmd->color_load_mask & 1U) != 0U && color0_iview &&
        device->heaps.texture_state_heap != NULL) {
       const struct pvr_image_view *color0 = color0_iview;
-      uint8_t tex_block[64] = { 0 };
+      uint64_t tex_block[8] = { 0 };
       /* +0x00..+0x0f: sampler descriptor. */
       const uint64_t sampler_words[2] = { 0x0112401fffffefffULL, 0ULL };
       memcpy(tex_block, sampler_words, 16U);
       /* +0x20..+0x3f: color0 IMAGE_WORD0..3 (exact VA/stride/dims/format). */
-      memcpy(tex_block + 0x20, color0->image_state[0].words, 16U);
-      memcpy(tex_block + 0x30, color0->image_state[0].meta, 16U);
+      memcpy(tex_block + 4, color0->image_state[0].words, 16U);
+      memcpy(tex_block + 6, color0->image_state[0].meta, 16U);
+      const unsigned bytes = vk_format_get_blocksize(color0->vk.format);
+      if (bytes > 4) {
+         /* Fetch the stored accumulator bits directly. RGB16 needs a
+          * three-channel fetch to preserve the six-byte texel stride.
+          */
+         pvr_cmd_struct(TEXSTATE_IMAGE_WORD0) image =
+            pvr_csb_unpack(&tex_block[4], TEXSTATE_IMAGE_WORD0);
+         switch (bytes) {
+         case 6: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U16U16U16; break;
+         case 8: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U32U32; break;
+         case 12: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U32U32U32; break;
+         case 16: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U32U32U32U32; break;
+         default: UNREACHABLE("unsupported wide render target");
+         }
+         image.swiz0 = VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_0;
+         image.swiz1 = VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_1;
+         image.swiz2 = VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_2;
+         image.swiz3 = VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_3;
+         pvr_cmd_pack(TEXSTATE_IMAGE_WORD0)(&tex_block[4], &image);
+      }
       struct pvr_bo *tex_bo = pvr_volcanic_cmd_alloc_transient_bo_in_heap(
          cmd_buffer, device->heaps.texture_state_heap, 64U, 32U, tex_block);
       if (tex_bo) {
@@ -3007,9 +3082,9 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
             if (res == VK_SUCCESS) {
                list_addtail(&tex_up.pvr_bo->link,
                             &cmd_buffer->suballoc_bo_list);
-               uint32_t bgnd_load_usc[24] = { 0 };
+               uint32_t bgnd_load_usc[32] = { 0 };
                const uint32_t bgnd_load_dwords =
-                  pvr_volcanic_build_bgnd_load_usc(bgnd_load_usc);
+                  pvr_volcanic_build_bgnd_load_usc(bytes, bgnd_load_usc);
                struct pvr_suballoc_bo *bgnd_usc_bo = NULL;
                res = pvr_gpu_upload_usc(device,
                                         bgnd_load_usc,
@@ -3154,7 +3229,6 @@ static bool pvr_volcanic_build_stage_sh_pds(
                                        : device->heaps.general_heap;
 
    for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
-      (void)desc_set_sh_count;
       (void)desc_set_dyn_sh_count;
       if (!desc_set_used[s])
          continue;
@@ -3170,12 +3244,21 @@ static bool pvr_volcanic_build_stage_sh_pds(
          continue;
       const uint32_t sh_base = desc_set_sh_start[s];
       const uint32_t dyn_sh_base = desc_set_dyn_sh_start[s];
+      assert(sh_base <= total_sh_dw);
+      const unsigned set_dw = MIN2(desc_set_sh_count[s], total_sh_dw - sh_base);
       for (uint32_t b = 0U; b < layout->binding_count; b++) {
          const struct pvr_descriptor_set_layout_binding *bind =
             &layout->bindings[b];
          const bool is_dynamic = (bind->dynamic_buffer_idx != ~0U);
          if (!is_dynamic && bind->offset == ~0U)
             continue;
+         if (bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            if (set && set->mapping &&
+                bind->offset + (size_t)bind->descriptor_count <= set_dw * sizeof(uint32_t))
+               memcpy((uint8_t *)(sh_buf + sh_base) + bind->offset,
+                      (const uint8_t *)set->mapping + bind->offset, bind->descriptor_count);
+            continue;
+         }
          for (uint32_t elem = 0U; elem < bind->descriptor_count; elem++) {
             if (is_dynamic) {
                const uint32_t dst_dw =
@@ -3210,6 +3293,15 @@ static bool pvr_volcanic_build_stage_sh_pds(
             const uint32_t dst_dw = sh_base + src_off / 4U;
             const bool words_fit = dst_dw < total_sh_dw;
             switch (bind->type) {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+               if (set && set->mapping &&
+                   src_off + (size_t)bind->stride <= set_dw * sizeof(uint32_t)) {
+                  const void *desc = (const uint8_t *)set->mapping + src_off;
+                  if (!upload_texel_buffer(cmd_buffer, desc, sh_buf + dst_dw))
+                     return false;
+               }
+               break;
             case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
             case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
                if (words_fit && dst_dw + 4U <= total_sh_dw) {
@@ -4281,86 +4373,100 @@ static void pvr_volcanic_emit_dce_draw_common(
    pvr_csb_clear_relocation_mark(&sub_cmd->control_stream);
 }
 
+static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
+{
+   const struct pvr_volcanic_render_pass *pass = cmd->render_pass;
+   const struct pvr_volcanic_framebuffer *fb = cmd->draw.framebuffer;
+   const struct pvr_volcanic_subpass *sp = &pass->subpasses[cmd->subpass_idx];
+   struct pvr_volcanic_sub_cmd *sub =
+      pvr_volcanic_cmd_buffer_start_sub_cmd(cmd, PVR_SUB_CMD_TYPE_GRAPHICS);
+   if (!sub)
+      return;
+
+   sub->render_area = cmd->render_area;
+   sub->samples = fb->samples;
+   sub->clear_value_count = sp->color_attachment_count;
+   const struct pvr_image_view *color0 = NULL;
+   for (unsigned i = 0; i < sp->color_attachment_count; ++i) {
+      unsigned index = sp->color_attachments[i];
+      if (index == VK_ATTACHMENT_UNUSED)
+         continue;
+      struct pvr_volcanic_attachment_state *state = &cmd->attachments[index];
+      const struct pvr_volcanic_render_pass_attachment *att = &pass->attachments[index];
+      if (state->used || att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+         sub->color_load_mask |= BITFIELD_BIT(i);
+      } else if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         sub->color_clear_mask |= BITFIELD_BIT(i);
+         sub->clear_values[i] = state->clear;
+      }
+      state->used = true;
+      if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE)
+         sub->color_store_mask |= BITFIELD_BIT(i);
+      if (i == 0)
+         color0 = state->view;
+   }
+   if (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
+      unsigned index = sp->depth_stencil_attachment;
+      const struct pvr_volcanic_render_pass_attachment *ds = &pass->attachments[index];
+      if (!cmd->attachments[index].used) {
+         sub->depth_clear = ds->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         sub->stencil_clear = ds->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         cmd->attachments[index].used = true;
+      }
+   }
+   if (fb->rt_dataset)
+      p_atomic_inc(&fb->rt_dataset->ref_count);
+   pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, fb->rt_dataset, color0,
+                                          fb->width, fb->height);
+}
+
 void PVR_PER_ARCH(CmdBeginRenderPass2)(
    VkCommandBuffer commandBuffer,
    const VkRenderPassBeginInfo *pRenderPassBegin,
    const VkSubpassBeginInfo *pSubpassBeginInfo)
 {
-   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, pRenderPassBegin->renderPass);
    VK_FROM_HANDLE(pvr_volcanic_framebuffer, fb, pRenderPassBegin->framebuffer);
 
-   (void)pSubpassBeginInfo;
-
-   cmd_buffer->render_pass = pass;
-   cmd_buffer->draw.framebuffer = fb;
-   cmd_buffer->in_render_pass = true;
-
-   struct pvr_volcanic_sub_cmd *sub_cmd =
-      pvr_volcanic_cmd_buffer_start_sub_cmd(cmd_buffer,
-                                            PVR_SUB_CMD_TYPE_GRAPHICS);
-   if (sub_cmd) {
-      const uint32_t w = fb ? fb->width : pRenderPassBegin->renderArea.extent.width;
-      const uint32_t h = fb ? fb->height : pRenderPassBegin->renderArea.extent.height;
-
-      sub_cmd->render_area = pRenderPassBegin->renderArea;
-      sub_cmd->samples = fb ? fb->samples
-                            : (pass ? pass->max_samples : VK_SAMPLE_COUNT_1_BIT);
-      sub_cmd->color_clear_mask = 0U;
-      sub_cmd->color_load_mask = 0U;
-      sub_cmd->color_store_mask = 0U;
-      sub_cmd->depth_clear = false;
-      sub_cmd->stencil_clear = false;
-      const struct pvr_volcanic_subpass *subpass = &pass->subpasses[0];
-      const struct pvr_image_view *color0 = NULL;
-      sub_cmd->clear_value_count = subpass->color_attachment_count;
-      for (uint32_t i = 0; i < subpass->color_attachment_count; ++i) {
-         uint32_t index = subpass->color_attachments[i];
-         if (index == VK_ATTACHMENT_UNUSED)
-            continue;
-         const struct pvr_volcanic_render_pass_attachment *att = &pass->attachments[index];
-         if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-            sub_cmd->color_clear_mask |= BITFIELD_BIT(i);
-            sub_cmd->clear_values[i] = pRenderPassBegin->pClearValues[index];
-         } else if (att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
-            sub_cmd->color_load_mask |= BITFIELD_BIT(i);
-         }
-         if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE)
-            sub_cmd->color_store_mask |= BITFIELD_BIT(i);
-         if (i == 0) {
-            const VkRenderPassAttachmentBeginInfo *views =
-               vk_find_struct_const(pRenderPassBegin->pNext, RENDER_PASS_ATTACHMENT_BEGIN_INFO);
-            color0 = views && views->attachmentCount
-                        ? pvr_image_view_from_handle(views->pAttachments[index])
-                        : fb->attachments[index];
-         }
+   if (cmd->status != VK_SUCCESS)
+      return;
+   cmd->render_pass = pass;
+   cmd->draw.framebuffer = fb;
+   cmd->in_render_pass = true;
+   cmd->subpass_idx = 0;
+   cmd->render_area = pRenderPassBegin->renderArea;
+   if (pass->attachment_count) {
+      cmd->attachments = vk_zalloc(&cmd->vk.pool->alloc,
+                                   sizeof(*cmd->attachments) * pass->attachment_count,
+                                   8, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      if (!cmd->attachments) {
+         cmd->status = VK_ERROR_OUT_OF_HOST_MEMORY;
+         return;
       }
-      if (subpass->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
-         const struct pvr_volcanic_render_pass_attachment *ds =
-            &pass->attachments[subpass->depth_stencil_attachment];
-         sub_cmd->depth_clear = ds->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
-         sub_cmd->stencil_clear = ds->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
-      }
-
-      if (fb && fb->rt_dataset)
-         p_atomic_inc(&fb->rt_dataset->ref_count);
-      pvr_volcanic_setup_render_pass_pbe_isp(
-         cmd_buffer,
-         sub_cmd,
-         fb ? fb->rt_dataset : NULL,
-         color0,
-         w,
-         h);
    }
+   const VkRenderPassAttachmentBeginInfo *views =
+      vk_find_struct_const(pRenderPassBegin->pNext, RENDER_PASS_ATTACHMENT_BEGIN_INFO);
+   for (unsigned i = 0; i < pass->attachment_count; ++i) {
+      cmd->attachments[i].view = views && views->attachmentCount
+                                    ? pvr_image_view_from_handle(views->pAttachments[i])
+                                    : fb->attachments[i];
+      if (i < pRenderPassBegin->clearValueCount)
+         cmd->attachments[i].clear = pRenderPassBegin->pClearValues[i];
+   }
+   begin_subpass(cmd);
 }
 
 void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
                                    const VkSubpassBeginInfo *pSubpassBeginInfo,
                                    const VkSubpassEndInfo *pSubpassEndInfo)
 {
-   (void)commandBuffer;
-   (void)pSubpassBeginInfo;
-   (void)pSubpassEndInfo;
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd, commandBuffer);
+   if (cmd->status != VK_SUCCESS ||
+       pvr_volcanic_cmd_buffer_end_sub_cmd(cmd) != VK_SUCCESS)
+      return;
+   ++cmd->subpass_idx;
+   begin_subpass(cmd);
 }
 
 void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
@@ -4370,6 +4476,9 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
 
    (void)pSubpassEndInfo;
    pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
+   vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->attachments);
+   cmd_buffer->attachments = NULL;
+   cmd_buffer->render_sub_cmd = NULL;
    cmd_buffer->in_render_pass = false;
    cmd_buffer->render_pass = NULL;
    cmd_buffer->draw.framebuffer = NULL;
@@ -4730,7 +4839,38 @@ struct pvr_volcanic_indirect_draw {
    uint32_t counter_offset;
    int32_t vertex_offset;
    bool indexed;
+   bool xfb_active;
 };
+
+/* Events and CPU-expanded draws can interrupt both kinds of render pass.
+ * Resume from the attachment contents left by the preceding graphics job.
+ */
+static struct pvr_volcanic_sub_cmd *
+ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
+{
+   if (cmd->status != VK_SUCCESS || !cmd->in_render_pass)
+      return NULL;
+   if (cmd->current_sub_cmd && cmd->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+      return cmd->current_sub_cmd;
+
+   const struct pvr_volcanic_sub_cmd *prev = cmd->render_sub_cmd;
+   if (!prev)
+      return NULL;
+   struct pvr_volcanic_sub_cmd *sub =
+      pvr_volcanic_cmd_buffer_start_sub_cmd(cmd, PVR_SUB_CMD_TYPE_GRAPHICS);
+   if (!sub)
+      return NULL;
+   sub->render_area = prev->render_area;
+   sub->samples = prev->samples;
+   sub->color_load_mask = cmd->color_view ? 1 : 0;
+   sub->color_store_mask = prev->color_store_mask;
+   if (prev->rt_dataset)
+      p_atomic_inc(&prev->rt_dataset->ref_count);
+   pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, prev->rt_dataset,
+                                          cmd->color_view, prev->fb_width,
+                                          prev->fb_height);
+   return cmd->status == VK_SUCCESS ? sub : NULL;
+}
 
 static struct pvr_volcanic_indirect_draw *
 record_draw_op(struct pvr_volcanic_cmd_buffer *cmd, enum pvr_volcanic_draw_op op)
@@ -4738,7 +4878,18 @@ record_draw_op(struct pvr_volcanic_cmd_buffer *cmd, enum pvr_volcanic_draw_op op
    struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
    if (cmd->status != VK_SUCCESS)
       return NULL;
-   assert(sub && sub->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+   if (sub && sub->has_xfb_writes &&
+       (op == PVR_VOLCANIC_DRAW_INDIRECT || op == PVR_VOLCANIC_DRAW_BYTE_COUNT)) {
+      if (pvr_volcanic_cmd_buffer_end_sub_cmd(cmd) != VK_SUCCESS)
+         return NULL;
+   }
+   sub = ensure_graphics_sub_cmd(cmd);
+   if (!sub)
+      return NULL;
+   /* A begin only reads counters. Captured draws and end-counter writes
+    * must finish before another draw reads its arguments on the CPU.
+    */
+   sub->has_xfb_writes |= cmd->xfb.active;
    struct pvr_volcanic_indirect_draw *draw =
       util_dynarray_grow(&sub->indirect_draws, struct pvr_volcanic_indirect_draw, 1);
    if (!draw) {
@@ -4747,6 +4898,7 @@ record_draw_op(struct pvr_volcanic_cmd_buffer *cmd, enum pvr_volcanic_draw_op op
    }
    *draw = (struct pvr_volcanic_indirect_draw){
       .op = op,
+      .xfb_active = cmd->xfb.active,
       .state = cmd->draw,
       .dynamic = cmd->vk.dynamic_graphics_state,
       .stream_offset = sub->control_stream.deferred_cs_mem.size,
@@ -4760,6 +4912,8 @@ static void record_direct_draw(struct pvr_volcanic_cmd_buffer *cmd, bool indexed
                                int32_t vertex_offset, uint32_t first_instance)
 {
    if (!cmd->xfb.active) {
+      if (!ensure_graphics_sub_cmd(cmd))
+         return;
       pvr_volcanic_draw(cmd, indexed, count, instances, first, vertex_offset, first_instance, 0);
       return;
    }
@@ -4890,9 +5044,8 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
 static VkResult read_xfb_counter(struct pvr_volcanic_cmd_buffer *work,
                                  struct pvr_volcanic_counter_ref ref, uint32_t *value)
 {
-   /* Within a pass the producer and consumer expand together. Publish
-    * to memory only after geometry completion, forwarding the newest
-    * value when a later begin or byte-count draw reads the same word.
+   /* Consecutive end/begin operations can expand in the same job.
+    * Forward its pending counter write until geometry has completed.
     */
    const struct pvr_winsys_vma *vma = ref.buffer->vma;
    if (!vma || !vma->bo)
@@ -4960,6 +5113,7 @@ static VkResult expand_xfb_counters(struct pvr_volcanic_cmd_buffer *work,
 static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
                                          const struct pvr_volcanic_indirect_draw *draw)
 {
+   work->xfb.active = draw->xfb_active;
    work->draw = draw->state;
    work->vk.dynamic_graphics_state = draw->dynamic;
    memcpy(work->xfb.buffers, draw->bindings, sizeof(draw->bindings));
@@ -5117,15 +5271,15 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
                                        const VkClearRect *pRects)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
-   struct pvr_volcanic_sub_cmd *sub_cmd = cmd_buffer->current_sub_cmd;
    struct pvr_device *device = cmd_buffer->device;
 
-   if (!cmd_buffer->in_render_pass || !sub_cmd ||
-       sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
-       attachmentCount == 0U || !pAttachments ||
+   if (attachmentCount == 0U || !pAttachments ||
        rectCount == 0U || !pRects)
       return;
 
+   struct pvr_volcanic_sub_cmd *sub_cmd = ensure_graphics_sub_cmd(cmd_buffer);
+   if (!sub_cmd)
+      return;
    const uint32_t fb_w = sub_cmd->fb_width;
    const uint32_t fb_h = sub_cmd->fb_height;
    if (fb_w == 0U || fb_h == 0U)

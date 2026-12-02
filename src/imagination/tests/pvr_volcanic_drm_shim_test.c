@@ -213,6 +213,7 @@ static void check_xfb_commands(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    LOAD_DEV(vkCmdEndTransformFeedbackEXT);
    LOAD_DEV(vkCmdDrawIndexed);
    LOAD_DEV(vkCmdDrawIndirectByteCountEXT);
+   LOAD_DEV(vkCmdDrawIndirect);
    LOAD_DEV(vkCmdPipelineBarrier);
    LOAD_DEV(vkQueueSubmit);
    LOAD_DEV(vkQueueWaitIdle);
@@ -288,6 +289,31 @@ static void check_xfb_commands(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    p_vkCmdDrawIndirectByteCountEXT(cmd, 2, 1, buffer, captured, 72, 8);
    p_vkCmdEndTransformFeedbackEXT(cmd, 0, 1, &buffer, &replayed);
    p_vkCmdEndRenderPass(cmd);
+   /* Keep capture active across an indirect split, then use the published
+    * byte counter as vertexCount in a second indirect argument record.
+    */
+   VkDeviceSize args = 64, produced_args = 80, final_counter = 96;
+   VkDeviceSize ranges[] = { 512, 768 };
+   p_vkCmdBeginRenderPass(cmd, pass, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   p_vkCmdBindTransformFeedbackBuffersEXT(cmd, 0, 1, &buffer, &ranges[0], &size);
+   p_vkCmdBeginTransformFeedbackEXT(cmd, 0, 0, NULL, NULL);
+   p_vkCmdDrawIndexed(cmd, 8, 1, 0, 0, 0);
+   p_vkCmdDrawIndirect(cmd, buffer, args, 1, sizeof(VkDrawIndirectCommand));
+   p_vkCmdEndTransformFeedbackEXT(cmd, 0, 1, &buffer, &produced_args);
+   const VkMemoryBarrier counter_barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT,
+      .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+   };
+   p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
+                          VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0,
+                          1, &counter_barrier, 0, NULL, 0, NULL);
+   p_vkCmdBindTransformFeedbackBuffersEXT(cmd, 0, 1, &buffer, &ranges[1], &size);
+   p_vkCmdBeginTransformFeedbackEXT(cmd, 0, 0, NULL, NULL);
+   p_vkCmdDrawIndirect(cmd, buffer, produced_args, 1, sizeof(VkDrawIndirectCommand));
+   p_vkCmdEndTransformFeedbackEXT(cmd, 0, 1, &buffer, &final_counter);
+   p_vkCmdEndRenderPass(cmd);
    barrier.srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
    p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -306,11 +332,17 @@ static void check_xfb_commands(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       { 0, 72, 0 }, /* counterOffset equals the byte count. */
    };
    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      VkDrawIndirectCommand input = { 3, 1, 0, 0 };
+      memcpy((uint8_t *)mapped + args, &input, sizeof(input));
+      input.vertexCount = 0;
+      memcpy((uint8_t *)mapped + produced_args, &input, sizeof(input));
+      mapped[final_counter / 4] = 0;
       mapped[1] = cases[i].start;
       mapped[2] = mapped[3] = UINT32_MAX;
       assert(p_vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
       assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
       assert(mapped[2] == cases[i].end && mapped[3] == cases[i].replay);
+      assert(mapped[produced_args / 4] == 96 && mapped[final_counter / 4] == 120);
    }
    p_vkUnmapMemory(device, memory);
    p_vkFreeCommandBuffers(device, allocate->commandPool, 1, &cmd);
@@ -387,6 +419,7 @@ static void check_descriptor_templates(PFN_vkGetDeviceProcAddr p_vkGetDeviceProc
    p_vkUpdateDescriptorSetWithTemplate(device, set, templ, &data);
    for (unsigned i = 0; i < 2; i++) {
       struct pvr_buffer_view *view = (void *)(uintptr_t)data.views[i];
+      assert(view->image_state.meta[PCO_IMAGE_META_BUFFER_ELEMS] == 64);
       assert(!memcmp(storage + driver_set->layout->bindings[i].offset,
                      &view->image_state, sizeof(view->image_state)));
    }
@@ -1059,12 +1092,17 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       .pQueuePriorities = &queue_prio,
    };
    const char *enabled_extensions[] = { VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME,
+                                       VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
                                        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
                                        VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
                                        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME };
+   const VkPhysicalDeviceSynchronization2Features sync2_feature = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+      .synchronization2 = VK_TRUE,
+   };
    const VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable_feature = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
-      .pipelineExecutableInfo = VK_TRUE,
+      .pNext = (void *)&sync2_feature, .pipelineExecutableInfo = VK_TRUE,
    };
    const VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb_feature = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
@@ -1416,12 +1454,20 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       .colorAttachmentCount = 1,
       .pColorAttachments = &att_ref,
    };
+   const VkSubpassDependency counter_dependency = {
+      .srcSubpass = 0, .dstSubpass = 0,
+      .srcStageMask = VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
+      .srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT,
+      .dstStageMask = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+   };
    const VkRenderPassCreateInfo rp_ci = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
       .attachmentCount = 1,
       .pAttachments = &att,
       .subpassCount = 1,
       .pSubpasses = &subpass,
+      .dependencyCount = 1, .pDependencies = &counter_dependency,
    };
    VkRenderPass rpass = VK_NULL_HANDLE;
    res = p_vkCreateRenderPass(device, &rp_ci, NULL, &rpass);
@@ -1675,6 +1721,34 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
    p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                           0, 1, &index_barrier, 0, NULL, 0, NULL);
+   LOAD_DEV(vkCreateEvent);
+   LOAD_DEV(vkDestroyEvent);
+   LOAD_DEV(vkCmdSetEvent2KHR);
+   LOAD_DEV(vkCmdWaitEvents2KHR);
+   VkEvent event;
+   const VkEventCreateInfo event_info = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+   assert(p_vkCreateEvent(device, &event_info, NULL, &event) == VK_SUCCESS);
+   const VkMemoryBarrier2 draw_barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo dependency = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1, .pMemoryBarriers = &draw_barrier,
+   };
+   p_vkCmdSetEvent2KHR(cmd, event, &dependency);
+   p_vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
+   p_vkCmdBindIndexBuffer(cmd, buf, 3840, VK_INDEX_TYPE_UINT16);
+   p_vkCmdWaitEvents2KHR(cmd, 1, &event, &dependency);
+   p_vkCmdDrawIndirect(cmd, buf, 3904, 2, sizeof(draws[0]));
+   p_vkCmdWaitEvents2KHR(cmd, 1, &event, &dependency);
+   p_vkCmdDrawIndexedIndirect(cmd, buf, 3968, 1, sizeof(indexed));
+   p_vkCmdEndRenderPass(cmd);
+
    VkCommandBuffer secondary;
    assert(p_vkAllocateCommandBuffers(device, &sec_alloc, &secondary) == VK_SUCCESS);
    VkCommandBufferInheritanceInfo inheritance = {
@@ -1817,7 +1891,10 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
    uint64_t handle = 0;
    unsigned qwords = 0;
    bool strip_restart = false, saw_sample_mask = false, saw_draws = false;
+   bool resumed_draw = false, resumed_indexed_draw = false;
    while (fgets(packet_line, sizeof(packet_line), render_packets)) {
+      resumed_draw |= strstr(packet_line, " draws=7 ") != NULL;
+      resumed_indexed_draw |= strstr(packet_line, " draws=2 ") != NULL;
       /* One indexed draw, 4+3 indirect instances, two indexed indirect
        * instances and 700 clear rectangles.
        */
@@ -1838,6 +1915,7 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
          }
       }
    }
+   assert(resumed_draw && resumed_indexed_draw);
    assert(strip_restart && saw_sample_mask && saw_draws);
    assert(qwords > 65536 / 8 && handle >> 32 == qwords);
    fclose(render_packets);
@@ -1905,6 +1983,7 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
                          &gp_ci, buf, buf_mem);
 
    /* Clean teardown. */
+   p_vkDestroyEvent(device, event, NULL);
    p_vkDestroySemaphore(device, sem_sig, NULL);
    p_vkDestroyFence(device, fence, NULL);
    p_vkDestroyCommandPool(device, cpool, NULL);

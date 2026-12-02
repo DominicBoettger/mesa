@@ -67,6 +67,21 @@ test(
 )
 
 if with_imagination_vk and with_tools.contains('drm-shim')
+  # The generic DRM shim does not implement PRIME. Exercise the real BO
+  # cache and map paths with a fixed PRIME handle and observable sync ioctls.
+  pvr_drm_bo_reimport_test = executable(
+    'pvr_drm_bo_reimport_test',
+    files('pvr_drm_bo_reimport_test.c', '../vulkan/winsys/powervr/pvr_drm_bo.c'),
+    include_directories : [
+      include_directories('../vulkan', '../vulkan/winsys'),
+      inc_imagination, inc_include, inc_src,
+    ],
+    dependencies : [dep_libdrm, dep_valgrind, idep_mesautil, idep_vulkan_runtime],
+    c_args : [imagination_c_args, '-ffunction-sections'],
+    link_args : ['-Wl,--gc-sections,--wrap=drmPrimeFDToHandle,--wrap=drmIoctl,--wrap=ioctl'],
+  )
+  test('pvr_drm_bo_reimport', pvr_drm_bo_reimport_test, suite : ['imagination'])
+
   pvr_volcanic_drm_shim_test = executable(
     'pvr_volcanic_drm_shim_test',
     files('pvr_volcanic_drm_shim_test.c'),

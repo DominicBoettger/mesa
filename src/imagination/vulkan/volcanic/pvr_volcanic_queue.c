@@ -864,7 +864,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
 static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                              struct pvr_volcanic_cmd_buffer *recorded,
-                                             struct pvr_volcanic_sub_cmd *source)
+                                             struct pvr_volcanic_sub_cmd *source,
+                                             uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS])
 {
    struct pvr_device *device = queue->device;
    if (queue->volcanic_wait_sync) {
@@ -874,6 +875,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
          return result;
    }
    struct pvr_volcanic_cmd_buffer work = { 0 };
+   memcpy(work.xfb.offsets, xfb_offsets, sizeof(work.xfb.offsets));
    VkResult result = pvr_volcanic_expand_indirect_draws(&work, recorded, source);
    if (result == VK_SUCCESS) {
       struct pvr_volcanic_sub_cmd *sub =
@@ -887,6 +889,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
    }
    if (result == VK_SUCCESS)
       result = pvr_volcanic_write_xfb_counters(&work);
+   memcpy(xfb_offsets, work.xfb.offsets, sizeof(work.xfb.offsets));
    pvr_volcanic_cmd_buffer_reset_state(&work);
    return result;
 }
@@ -934,6 +937,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                       struct pvr_volcanic_cmd_buffer,
                       vk);
 
+      uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS] = { 0 };
       list_for_each_entry (struct pvr_volcanic_sub_cmd,
                            sub_cmd,
                            &cmd_buffer->sub_cmds,
@@ -962,7 +966,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             if (result != VK_SUCCESS)
                return result;
          } else if (sub_cmd->indirect_draws.size) {
-            result = pvr_volcanic_submit_indirect(queue, cmd_buffer, sub_cmd);
+            result = pvr_volcanic_submit_indirect(queue, cmd_buffer, sub_cmd, xfb_offsets);
             if (result != VK_SUCCESS)
                return result;
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&

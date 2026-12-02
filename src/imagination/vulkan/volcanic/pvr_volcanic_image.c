@@ -265,7 +265,8 @@ VkResult PVR_PER_ARCH(CreateBufferView)(
    pvr_volcanic_pack_tex_image_words(&tex_info, words);
    bview->image_state.words[0] = words[0];
    bview->image_state.words[1] = words[1];
-   memcpy(bview->image_state.meta, &words[2], 16U);
+   memset(bview->image_state.meta, 0, sizeof(bview->image_state.meta));
+   bview->image_state.meta[PCO_IMAGE_META_BUFFER_ELEMS] = bview->vk.elements;
 
    *pView = pvr_buffer_view_to_handle(bview);
    return VK_SUCCESS;

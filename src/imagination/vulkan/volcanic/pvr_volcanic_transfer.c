@@ -221,7 +221,6 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
       op->dst_image = pBlitImageInfo->dstImage;
       op->blit_region = pBlitImageInfo->pRegions[i];
       op->blit_filter = pBlitImageInfo->filter;
-      (void)op->blit_filter;
    }
 }
 
@@ -311,7 +310,7 @@ struct transfer_surface {
    VkExtent3D extent;
    uint32_t layers;
    unsigned bw, bh, bytes, copy_bytes, component_offset;
-   uint64_t row_pitch, depth_pitch, layer_pitch;
+   uint64_t row_pitch, depth_pitch, layer_pitch, sample_pitch;
    bool twiddled;
 };
 
@@ -376,6 +375,7 @@ static bool image_surface(const struct transfer_map *map,
    s->row_pitch = layout.rowPitch;
    s->depth_pitch = layout.depthPitch;
    s->layer_pitch = layout.arrayPitch;
+   s->sample_pitch = layout.size / image->vk.samples;
    s->twiddled = image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
 
    if (!range_fits(layout.offset, layout.size, map->size) ||
@@ -384,7 +384,7 @@ static bool image_surface(const struct transfer_map *map,
           (map->size - layout.offset - layout.size) / layout.arrayPitch ||
        (uint64_t)s->extent.width * s->bytes > s->row_pitch || !s->row_pitch ||
        s->extent.height > s->depth_pitch / s->row_pitch || !s->depth_pitch ||
-       s->extent.depth > layout.size / s->depth_pitch)
+       s->extent.depth > s->sample_pitch / s->depth_pitch)
       return false;
 
    if (s->twiddled) {
@@ -394,7 +394,7 @@ static bool image_surface(const struct transfer_map *map,
       uint64_t width = MAX2(util_next_power_of_two(s->extent.width), 4);
       uint64_t height = MAX2(util_next_power_of_two(s->extent.height), 4);
       uint64_t depth = MAX2(util_next_power_of_two(s->extent.depth), 4);
-      if (width * height > layout.size / s->bytes / depth)
+      if (width * height > s->sample_pitch / s->bytes / depth)
          return false;
    }
 
@@ -481,7 +481,7 @@ static VkResult exec_image_copy(const VkImageCopy2 *r,
    struct transfer_surface s, d;
    if (!image_surface(src, &r->srcSubresource, &s) ||
        !image_surface(dst, &r->dstSubresource, &d) ||
-       s.copy_bytes != d.copy_bytes)
+       s.copy_bytes != d.copy_bytes || src->image->vk.samples != dst->image->vk.samples)
       return VK_ERROR_UNKNOWN;
 
    /* The extent is expressed in source texels for size-compatible formats
@@ -501,16 +501,21 @@ static VkResult exec_image_copy(const VkImageCopy2 *r,
        slices > (dst_3d ? d.extent.depth - doff.z : d.layers))
       return VK_ERROR_UNKNOWN;
 
-   for (uint32_t i = 0; i < slices; i++) {
-      VkOffset3D src_pos = { so.x, so.y, so.z + (src_3d ? i : 0) };
-      VkOffset3D dst_pos = { doff.x, doff.y, doff.z + (dst_3d ? i : 0) };
-      copy_slice(&s,
-                 &d,
-                 src_pos,
-                 dst_pos,
-                 src_3d ? 0 : i,
-                 dst_3d ? 0 : i,
-                 extent);
+   uint8_t *src_base = s.base, *dst_base = d.base;
+   for (unsigned sample = 0; sample < src->image->vk.samples; ++sample) {
+      s.base = src_base + sample * s.sample_pitch;
+      d.base = dst_base + sample * d.sample_pitch;
+      for (uint32_t i = 0; i < slices; i++) {
+         VkOffset3D src_pos = { so.x, so.y, so.z + (src_3d ? i : 0) };
+         VkOffset3D dst_pos = { doff.x, doff.y, doff.z + (dst_3d ? i : 0) };
+         copy_slice(&s,
+                    &d,
+                    src_pos,
+                    dst_pos,
+                    src_3d ? 0 : i,
+                    dst_3d ? 0 : i,
+                    extent);
+      }
    }
    return VK_SUCCESS;
 }
@@ -615,26 +620,17 @@ static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
       struct transfer_surface s;
       if (!image_surface(dst, &sub, &s))
          return VK_ERROR_UNKNOWN;
-      for (uint32_t l = 0; l < layers; l++)
-         for (uint32_t z = 0; z < s.extent.depth; z++)
-            for (uint32_t y = 0; y < s.extent.height; y++)
-               for (uint32_t x = 0; x < s.extent.width; x++)
-                  memcpy(surface_ptr(&s, l, z, y, x), pixel_bytes, s.bytes);
+      uint8_t *base = s.base;
+      for (unsigned sample = 0; sample < image->samples; ++sample) {
+         s.base = base + sample * s.sample_pitch;
+         for (uint32_t l = 0; l < layers; l++)
+            for (uint32_t z = 0; z < s.extent.depth; z++)
+               for (uint32_t y = 0; y < s.extent.height; y++)
+                  for (uint32_t x = 0; x < s.extent.width; x++)
+                     memcpy(surface_ptr(&s, l, z, y, x), pixel_bytes, s.bytes);
+      }
    }
    return VK_SUCCESS;
-}
-static bool pvr_volcanic_is_bgra(VkFormat fmt)
-{
-   return fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB ||
-          fmt == VK_FORMAT_B8G8R8A8_UINT || fmt == VK_FORMAT_B8G8R8A8_SNORM ||
-          fmt == VK_FORMAT_B8G8R8A8_SINT;
-}
-
-static bool pvr_volcanic_is_rgba(VkFormat fmt)
-{
-   return fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB ||
-          fmt == VK_FORMAT_R8G8B8A8_UINT || fmt == VK_FORMAT_R8G8B8A8_SNORM ||
-          fmt == VK_FORMAT_R8G8B8A8_SINT;
 }
 
 struct blit_axis {
@@ -671,7 +667,48 @@ static uint32_t blit_sample(const struct blit_axis *axis, int32_t dst)
           (2 * i + 1) * axis->src_length / (2 * axis->dst_length);
 }
 
-static VkResult exec_blit(const VkImageBlit2 *r,
+struct linear_taps {
+   uint32_t texel[2];
+   float weight[2];
+};
+
+static struct linear_taps blit_linear_taps(const struct blit_axis *axis, int32_t dst)
+{
+   int32_t i = axis->reverse ? axis->end - 1 - dst : dst - axis->first;
+   double center = ((double)i + 0.5) * axis->src_length / axis->dst_length - 0.5;
+   center = CLAMP(center, 0.0, (double)(axis->src_length - 1));
+   uint32_t low = (uint32_t)center;
+   float fraction = center - low;
+   return (struct linear_taps){
+      .texel = { axis->src_min + low, axis->src_min + MIN2(low + 1, axis->src_length - 1) },
+      .weight = { 1.0f - fraction, fraction },
+   };
+}
+
+static void blit_linear_pixel(const struct transfer_surface *src, uint32_t layer,
+                              enum pipe_format src_format, enum pipe_format dst_format,
+                              struct linear_taps x, struct linear_taps y,
+                              struct linear_taps z, uint8_t *dst)
+{
+   float rgba[4] = { 0 };
+   for (unsigned k = 0; k < 2; ++k) {
+      for (unsigned j = 0; j < 2; ++j) {
+         for (unsigned i = 0; i < 2; ++i) {
+            float weight = x.weight[i] * y.weight[j] * z.weight[k];
+            if (!weight)
+               continue;
+            float tap[4];
+            util_format_unpack_rgba(src_format, tap,
+                                    surface_ptr(src, layer, z.texel[k], y.texel[j], x.texel[i]), 1);
+            for (unsigned c = 0; c < 4; ++c)
+               rgba[c] += weight * tap[c];
+         }
+      }
+   }
+   util_format_pack_rgba(dst_format, dst, rgba, 1);
+}
+
+static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
                           const struct transfer_map *src,
                           const struct transfer_map *dst)
 {
@@ -680,12 +717,24 @@ static VkResult exec_blit(const VkImageBlit2 *r,
        !image_surface(dst, &r->dstSubresource, &d))
       return VK_ERROR_UNKNOWN;
 
-   VkFormat sf = src->image->vk.format, df = dst->image->vk.format;
-   if (s.bw != 1 || s.bh != 1 || d.bw != 1 || d.bh != 1 ||
-       s.copy_bytes != d.copy_bytes || (sf != df && s.copy_bytes != 4))
+   enum pipe_format sf = vk_format_to_pipe_format(src->image->vk.format);
+   enum pipe_format df = vk_format_to_pipe_format(dst->image->vk.format);
+   bool linear = filter == VK_FILTER_LINEAR;
+   bool convert = sf != df || linear;
+   if ((!linear && filter != VK_FILTER_NEAREST) ||
+       s.bw != 1 || s.bh != 1 || d.bw != 1 || d.bh != 1)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   bool swap_rb = (pvr_volcanic_is_bgra(sf) && pvr_volcanic_is_rgba(df)) ||
-                  (pvr_volcanic_is_rgba(sf) && pvr_volcanic_is_bgra(df));
+   if (convert) {
+      const struct util_format_pack_description *pack = util_format_pack_description(df);
+      if (r->srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+          util_format_is_pure_uint(sf) != util_format_is_pure_uint(df) ||
+          util_format_is_pure_sint(sf) != util_format_is_pure_sint(df) ||
+          (linear && util_format_is_pure_integer(sf)) ||
+          !util_format_unpack_description(sf)->unpack_rgba ||
+          (util_format_is_pure_uint(df) ? !pack->pack_rgba_uint :
+           util_format_is_pure_sint(df) ? !pack->pack_rgba_sint : !pack->pack_rgba_float))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
 
    struct blit_axis ax, ay, az;
    const VkOffset3D *so = r->srcOffsets, *doff = r->dstOffsets;
@@ -714,19 +763,31 @@ static VkResult exec_blit(const VkImageBlit2 *r,
 
    for (uint32_t l = 0; l < MIN2(s.layers, d.layers); l++) {
       for (int32_t z = az.first; z < az.end; z++) {
-         uint32_t sz = blit_sample(&az, z);
+         struct linear_taps zt;
+         if (linear)
+            zt = blit_linear_taps(&az, z);
+         else
+            zt.texel[0] = blit_sample(&az, z);
          for (int32_t y = ay.first; y < ay.end; y++) {
-            uint32_t sy = blit_sample(&ay, y);
+            struct linear_taps yt;
+            if (linear)
+               yt = blit_linear_taps(&ay, y);
+            else
+               yt.texel[0] = blit_sample(&ay, y);
             for (int32_t x = ax.first; x < ax.end; x++) {
-               uint8_t *sp = surface_ptr(&s, l, sz, sy, blit_sample(&ax, x));
                uint8_t *dp = surface_ptr(&d, l, z, y, x);
-               if (swap_rb) {
-                  dp[0] = sp[2];
-                  dp[1] = sp[1];
-                  dp[2] = sp[0];
-                  dp[3] = sp[3];
+               if (linear) {
+                  blit_linear_pixel(&s, l, sf, df, blit_linear_taps(&ax, x),
+                                    yt, zt, dp);
                } else {
-                  memcpy(dp, sp, s.copy_bytes);
+                  const uint8_t *sp = surface_ptr(&s, l, zt.texel[0], yt.texel[0], blit_sample(&ax, x));
+                  if (convert) {
+                     VkClearColorValue rgba;
+                     util_format_unpack_rgba(sf, &rgba, sp, 1);
+                     util_format_pack_rgba(df, dp, &rgba, 1);
+                  } else {
+                     memcpy(dp, sp, s.copy_bytes);
+                  }
                }
             }
          }
@@ -769,7 +830,7 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
       memcpy(dst->data + op->update_offset, op->update_data, op->update_size);
       break;
    case PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE:
-      return exec_blit(&op->blit_region, src, dst);
+      return exec_blit(&op->blit_region, op->blit_filter, src, dst);
    }
    return VK_SUCCESS;
 }

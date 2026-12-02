@@ -935,6 +935,7 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    LOAD_DEV(vkAllocateMemory);
    LOAD_DEV(vkBindImageMemory);
    LOAD_DEV(vkMapMemory);
+   LOAD_DEV(vkCmdPipelineBarrier);
    LOAD_DEV(vkGetImageSubresourceLayout);
    LOAD_DEV(vkCreateImageView);
    LOAD_DEV(vkCreateRenderPass);
@@ -969,8 +970,11 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    VkImageCreateInfo ici = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
       .format = format, .extent = { layered ? 2 * size : size, layered ? 2 * size : size, 1 }, .mipLevels = layered ? 2 : 1, .arrayLayers = layers,
-      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = layered ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               (layered ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0),
+      .initialLayout = layered ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED,
    };
    VkImage image;
    CHECK_VK(p_vkCreateImage(device, &ici, NULL, &image));
@@ -978,15 +982,47 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    p_vkGetImageMemoryRequirements(device, image, &req);
    VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                                   .allocationSize = req.size,
-                                  .memoryTypeIndex = coherent_memory_type(props, req) };
+                                  .memoryTypeIndex = layered ? (uint32_t)__builtin_ctz(req.memoryTypeBits)
+                                                             : coherent_memory_type(props, req) };
    if (alloc.memoryTypeIndex == UINT32_MAX)
       return 1;
    VkDeviceMemory mem;
    CHECK_VK(p_vkAllocateMemory(device, &alloc, NULL, &mem));
    CHECK_VK(p_vkBindImageMemory(device, image, mem, 0));
    void *mapped;
-   CHECK_VK(p_vkMapMemory(device, mem, 0, VK_WHOLE_SIZE, 0, &mapped));
-   memset(mapped, 0x55, req.size);
+   VkBuffer staging = VK_NULL_HANDLE;
+   VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+   VkBufferImageCopy readback[2] = { 0 };
+   VkDeviceSize readback_size = 0;
+   if (layered) {
+      LOAD_DEV(vkCreateBuffer);
+      LOAD_DEV(vkGetBufferMemoryRequirements);
+      LOAD_DEV(vkBindBufferMemory);
+      for (unsigned mip = 0; mip < ici.mipLevels; ++mip) {
+         uint32_t side = ici.extent.width >> mip;
+         readback[mip] = (VkBufferImageCopy){
+            .bufferOffset = readback_size,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, layers },
+            .imageExtent = { side, side, 1 },
+         };
+         readback_size += (VkDeviceSize)side * side * layers;
+      }
+      VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = readback_size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+      CHECK_VK(p_vkCreateBuffer(device, &info, NULL, &staging));
+      VkMemoryRequirements staging_req;
+      p_vkGetBufferMemoryRequirements(device, staging, &staging_req);
+      alloc.memoryTypeIndex = coherent_memory_type(props, staging_req);
+      alloc.allocationSize = staging_req.size;
+      if (alloc.memoryTypeIndex == UINT32_MAX)
+         return 1;
+      CHECK_VK(p_vkAllocateMemory(device, &alloc, NULL, &staging_mem));
+      CHECK_VK(p_vkBindBufferMemory(device, staging, staging_mem, 0));
+      CHECK_VK(p_vkMapMemory(device, staging_mem, 0, VK_WHOLE_SIZE, 0, &mapped));
+   } else {
+      CHECK_VK(p_vkMapMemory(device, mem, 0, VK_WHOLE_SIZE, 0, &mapped));
+      memset(mapped, 0x55, req.size);
+   }
    VkImageView views[2];
    VkImageViewCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
@@ -1001,23 +1037,33 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
       .format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
       .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-      .initialLayout = xfb ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED, .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .initialLayout = layered ? VK_IMAGE_LAYOUT_GENERAL : xfb ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED, .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
    };
    VkAttachmentDescription attachments[] = { att, att };
    if (layered)
       attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-   VkAttachmentReference color = { layered ? 1u : 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-   VkSubpassDescription sub = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                .colorAttachmentCount = 1, .pColorAttachments = &color };
+   VkAttachmentReference colors[] = {
+      { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }, { 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+   };
+   const uint32_t preserve = 0;
+   VkSubpassDescription subpasses[] = {
+      { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &colors[0] },
+      { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &colors[1],
+        .preserveAttachmentCount = 1, .pPreserveAttachments = &preserve },
+   };
    VkSubpassDependency dep = {
       .srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
-      .srcStageMask = VK_PIPELINE_STAGE_HOST_BIT, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+      .srcStageMask = layered ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_HOST_BIT,
+      .srcAccessMask = layered ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_HOST_WRITE_BIT,
       .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-      .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
    };
+   VkSubpassDependency dependencies[] = { dep, dep };
+   dependencies[1].dstSubpass = 1;
    VkRenderPassCreateInfo rci = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-      .attachmentCount = layered ? 2 : 1, .pAttachments = attachments, .subpassCount = 1, .pSubpasses = &sub,
-      .dependencyCount = 1, .pDependencies = &dep };
+      .attachmentCount = layered ? 2 : 1, .pAttachments = attachments,
+      .subpassCount = layered ? 2 : 1, .pSubpasses = subpasses,
+      .dependencyCount = layered ? 2 : 1, .pDependencies = dependencies };
    VkRenderPass pass;
    CHECK_VK(p_vkCreateRenderPass(device, &rci, NULL, &pass));
    VkFramebufferCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
@@ -1053,7 +1099,7 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
       .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
    VkGraphicsPipelineCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .flags = binary_bytes ? VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR : 0,
-      .stageCount = 2, .pStages = stages, .layout = layout, .renderPass = pass,
+      .stageCount = 2, .pStages = stages, .layout = layout, .renderPass = pass, .subpass = layered ? 1 : 0,
       .pInputAssemblyState = &ia, .pVertexInputState = &vi, .pViewportState = &viewport,
       .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb };
    VkPipeline pipe;
@@ -1087,11 +1133,31 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    }
    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
    CHECK_VK(p_vkBeginCommandBuffer(cmd, &begin));
+   VkImageMemoryBarrier image_barrier = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, ici.mipLevels, 0, layers },
+   };
+   if (layered) {
+      LOAD_DEV(vkCmdClearColorImage);
+      p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &image_barrier);
+      const VkClearColorValue sentinel = { .float32 = { 0x55 / 255.0f } };
+      p_vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_GENERAL, &sentinel,
+                             1, &image_barrier.subresourceRange);
+   }
    VkClearValue clear[2] = { { .color.float32 = { 0, 1, 0, 1 } },
                              { .color.float32 = { 0, 1, 0, 1 } } };
    VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
       .renderPass = pass, .framebuffer = fb, .renderArea = area, .clearValueCount = layered ? 2 : 1, .pClearValues = clear };
    p_vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+   if (layered) {
+      LOAD_DEV(vkCmdNextSubpass);
+      p_vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
+   }
    p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
    if (xfb) {
       if (record_xfb_probe(p_vkGetDeviceProcAddr, device, cmd, pipe, &rp, capture_buffer))
@@ -1100,6 +1166,17 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
       p_vkCmdDraw(cmd, 3, 1, 0, 0);
    }
    p_vkCmdEndRenderPass(cmd);
+   if (layered) {
+      LOAD_DEV(vkCmdCopyImageToBuffer);
+      image_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+      image_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      image_barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+      image_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &image_barrier);
+      p_vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging,
+                               ici.mipLevels, readback);
+   }
    if (probe_submit(p_vkGetDeviceProcAddr, device, cmd, queue))
       return 1;
 
@@ -1111,12 +1188,18 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
       for (uint32_t l = 0; l < layers; l++) {
          VkImageSubresource resource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, l };
          VkSubresourceLayout storage;
-         p_vkGetImageSubresourceLayout(device, image, &resource, &storage);
+         if (layered) {
+            storage.offset = readback[mip].bufferOffset + (VkDeviceSize)l * side * side;
+            storage.rowPitch = side;
+         } else {
+            p_vkGetImageSubresourceLayout(device, image, &resource, &storage);
+         }
+         VkDeviceSize mapped_size = layered ? readback_size : req.size;
          unsigned cpp = layered ? 1 : 4;
          VkDeviceSize row_bytes = (VkDeviceSize)side * cpp;
-         if (storage.offset > req.size || row_bytes > req.size - storage.offset ||
+         if (storage.offset > mapped_size || row_bytes > mapped_size - storage.offset ||
              storage.rowPitch < row_bytes ||
-             (side - 1) > (req.size - storage.offset - row_bytes) / storage.rowPitch) {
+             (side - 1) > (mapped_size - storage.offset - row_bytes) / storage.rowPitch) {
             fprintf(stderr, "FAIL: invalid image layout at mip %u layer %u\n", mip, l);
             return 1;
          }
@@ -1160,7 +1243,14 @@ static int probe_render(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
    for (unsigned i = 0; i < fci.attachmentCount; i++)
       p_vkDestroyImageView(device, views[i], NULL);
    p_vkDestroyImage(device, image, NULL);
-   p_vkUnmapMemory(device, mem);
+   if (layered) {
+      LOAD_DEV(vkDestroyBuffer);
+      p_vkUnmapMemory(device, staging_mem);
+      p_vkDestroyBuffer(device, staging, NULL);
+      p_vkFreeMemory(device, staging_mem, NULL);
+   } else {
+      p_vkUnmapMemory(device, mem);
+   }
    p_vkFreeMemory(device, mem, NULL);
    return !counters_ok || (verify && mismatches != 0);
 }

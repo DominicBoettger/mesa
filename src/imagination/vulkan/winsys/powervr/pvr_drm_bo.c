@@ -25,7 +25,6 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <stddef.h>
 #include <sys/ioctl.h>
@@ -235,6 +234,47 @@ VkResult pvr_drm_winsys_buffer_create(struct pvr_winsys *ws,
    return VK_SUCCESS;
 }
 
+static VkResult dmabuf_cpu_sync(int fd, bool start, bool read, bool write)
+{
+   if (fd < 0)
+      return VK_SUCCESS;
+
+   struct dma_buf_sync sync = {
+      .flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) |
+               (read ? DMA_BUF_SYNC_READ : 0) |
+               (write ? DMA_BUF_SYNC_WRITE : 0),
+   };
+   int ret;
+   do {
+      ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+
+   return ret < 0 ? vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED) : VK_SUCCESS;
+}
+
+/* Called under map_mtx and the cache write lock. */
+static VkResult retain_dmabuf_fd(struct pvr_drm_winsys_bo *bo, int fd)
+{
+   if (bo->dmabuf_fd >= 0)
+      return VK_SUCCESS;
+   int retained = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+   if (retained < 0)
+      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* A local GEM mapping may already be open when its own export comes
+    * back. Pair its eventual unmap with a START on the retained fd.
+    */
+   if (bo->base.map_count) {
+      VkResult result = dmabuf_cpu_sync(retained, true, true, true);
+      if (result != VK_SUCCESS) {
+         close(retained);
+         return result;
+      }
+   }
+   bo->dmabuf_fd = retained;
+   return VK_SUCCESS;
+}
+
 VkResult
 pvr_drm_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
                                      int fd,
@@ -266,25 +306,31 @@ pvr_drm_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
 
    drm_bo = pvr_drm_winsys_lookup_bo(drm_ws, handle);
 
-   if (p_atomic_read(&drm_bo->ref_count) == 0) {
-      int dmabuf_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-      if (dmabuf_fd < 0) {
-         pvr_drm_destroy_gem_bo(drm_ws, handle);
-         u_rwlock_wrunlock(&drm_ws->dmabuf_bo_lock);
-         return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-
-      drm_bo->dmabuf_fd = dmabuf_fd;
+   const bool existing = p_atomic_read(&drm_bo->ref_count) != 0;
+   if (!existing) {
+      drm_bo->dmabuf_fd = -1;
       simple_mtx_init(&drm_bo->base.map_mtx, mtx_plain);
       drm_bo->base.ws = ws;
       drm_bo->base.size = (uint64_t)size;
-      drm_bo->base.is_imported = true;
       drm_bo->handle = handle;
-
-      p_atomic_set(&drm_bo->ref_count, 1);
-   } else {
-      pvr_drm_buffer_acquire(drm_bo);
    }
+
+   simple_mtx_lock(&drm_bo->base.map_mtx);
+   VkResult result = retain_dmabuf_fd(drm_bo, fd);
+   if (result == VK_SUCCESS)
+      drm_bo->base.is_imported = true;
+   simple_mtx_unlock(&drm_bo->base.map_mtx);
+
+   if (result != VK_SUCCESS) {
+      if (!existing) {
+         simple_mtx_destroy(&drm_bo->base.map_mtx);
+         memset(drm_bo, 0, sizeof(*drm_bo));
+         pvr_drm_destroy_gem_bo(drm_ws, handle);
+      }
+      u_rwlock_wrunlock(&drm_ws->dmabuf_bo_lock);
+      return result;
+   }
+   pvr_drm_buffer_acquire(drm_bo);
 
    u_rwlock_wrunlock(&drm_ws->dmabuf_bo_lock);
 
@@ -322,28 +368,18 @@ VkResult pvr_drm_winsys_buffer_cpu_sync(struct pvr_winsys_bo *bo,
                                         bool read,
                                         bool write)
 {
-   if (!bo->is_imported)
-      return VK_SUCCESS;
-
-   struct dma_buf_sync sync = {
-      .flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) |
-               (read ? DMA_BUF_SYNC_READ : 0) |
-               (write ? DMA_BUF_SYNC_WRITE : 0),
-   };
-   int ret;
-   do {
-      ret =
-         ioctl(to_pvr_drm_winsys_bo(bo)->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync);
-   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
-
-   return ret < 0 ? vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED) : VK_SUCCESS;
+   simple_mtx_lock(&bo->map_mtx);
+   VkResult result = dmabuf_cpu_sync(to_pvr_drm_winsys_bo(bo)->dmabuf_fd,
+                                     start, read, write);
+   simple_mtx_unlock(&bo->map_mtx);
+   return result;
 }
 
 VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
 {
    struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(bo->ws);
-   int fd = drm_bo->dmabuf_fd;
+   int fd;
    uint64_t offset = 0;
    VkResult result = VK_SUCCESS;
 
@@ -356,6 +392,7 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
       goto out;
    }
 
+   fd = drm_bo->dmabuf_fd;
    if (!bo->is_imported) {
       fd = drm_ws->base.render_fd;
       result = pvr_drm_get_bo_mmap_offset(drm_ws, drm_bo->handle, &offset);
@@ -363,7 +400,7 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
          goto out;
    }
 
-   result = pvr_drm_winsys_buffer_cpu_sync(bo, true, true, true);
+   result = dmabuf_cpu_sync(drm_bo->dmabuf_fd, true, true, true);
    if (result != VK_SUCCESS)
       goto out;
 
@@ -375,7 +412,7 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
                      offset,
                      &bo->map);
    if (result != VK_SUCCESS) {
-      pvr_drm_winsys_buffer_cpu_sync(bo, false, true, true);
+      dmabuf_cpu_sync(drm_bo->dmabuf_fd, false, true, true);
       goto out;
    }
 
@@ -404,7 +441,7 @@ VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
       return VK_SUCCESS;
    }
 
-   VkResult sync = pvr_drm_winsys_buffer_cpu_sync(bo, false, true, true);
+   VkResult sync = dmabuf_cpu_sync(drm_bo->dmabuf_fd, false, true, true);
    if (reserve && sync != VK_SUCCESS) {
       bo->map_count = 1;
       simple_mtx_unlock(&bo->map_mtx);
@@ -413,7 +450,7 @@ VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
 
    VkResult result = pvr_munmap(bo->map, bo->size, reserve);
    if (reserve && result != VK_SUCCESS) {
-      pvr_drm_winsys_buffer_cpu_sync(bo, true, true, true);
+      dmabuf_cpu_sync(drm_bo->dmabuf_fd, true, true, true);
       bo->map_count = 1;
       simple_mtx_unlock(&bo->map_mtx);
       return result;

@@ -468,6 +468,7 @@ struct pvr_volcanic_sub_cmd {
    bool cdm_terminated;
    struct util_dynarray transfer_ops;
    struct util_dynarray indirect_draws;
+   bool has_xfb_writes;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
    enum pvr_event_type event_type;
@@ -554,6 +555,12 @@ struct pvr_volcanic_draw_state {
    uint32_t push_constants_size;
 };
 
+struct pvr_volcanic_attachment_state {
+   const struct pvr_image_view *view;
+   VkClearValue clear;
+   bool used;
+};
+
 struct pvr_volcanic_cmd_buffer {
    struct vk_command_buffer vk;
    struct pvr_device *device;
@@ -581,6 +588,11 @@ struct pvr_volcanic_cmd_buffer {
    const struct pvr_volcanic_pipeline *compute_pipeline;
    const struct pvr_volcanic_render_pass *render_pass;
    bool in_render_pass;
+   uint32_t subpass_idx;
+   VkRect2D render_area;
+   struct pvr_volcanic_attachment_state *attachments;
+   const struct pvr_volcanic_sub_cmd *render_sub_cmd;
+   const struct pvr_image_view *color_view;
 
    const struct pvr_descriptor_set *compute_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t compute_dynamic_offsets[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];
