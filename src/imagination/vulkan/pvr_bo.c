@@ -355,6 +355,7 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    }
 
    pvr_bo->ref_count = 1;
+   pvr_bo->cpu_mapped = false;
 
    result = device->ws->ops->buffer_create(device->ws,
                                            size,
@@ -370,6 +371,7 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
       if (result != VK_SUCCESS)
          goto err_buffer_destroy;
 
+      pvr_bo->cpu_mapped = true;
       VG(VALGRIND_MAKE_MEM_DEFINED(pvr_bo->bo->map, pvr_bo->bo->size));
    }
 
@@ -418,9 +420,11 @@ err_out:
  */
 VkResult pvr_bo_cpu_map(struct pvr_device *device, struct pvr_bo *pvr_bo)
 {
-   assert(!pvr_bo->bo->map);
+   assert(!pvr_bo->cpu_mapped);
 
-   return device->ws->ops->buffer_map(pvr_bo->bo, NULL);
+   VkResult result = device->ws->ops->buffer_map(pvr_bo->bo, NULL);
+   pvr_bo->cpu_mapped = result == VK_SUCCESS;
+   return result;
 }
 
 /**
@@ -456,6 +460,7 @@ void pvr_bo_cpu_unmap(struct pvr_device *device, struct pvr_bo *pvr_bo)
    }
 #endif /* defined(HAVE_VALGRIND) */
 
+   pvr_bo->cpu_mapped = false;
    device->ws->ops->buffer_unmap(bo, false);
 }
 
@@ -484,7 +489,7 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
    device->ws->ops->vma_unmap(pvr_bo->vma);
    device->ws->ops->heap_free(pvr_bo->vma);
 
-   if (pvr_bo->bo->map)
+   if (pvr_bo->cpu_mapped)
       device->ws->ops->buffer_unmap(pvr_bo->bo, false);
 
    device->ws->ops->buffer_destroy(pvr_bo->bo);

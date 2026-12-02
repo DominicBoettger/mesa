@@ -114,6 +114,7 @@ static void buffer_release(struct pvr_srv_winsys_bo *srv_bo)
    if (srv_bo->is_display_buffer)
       pvr_winsys_helper_display_buffer_destroy(ws, srv_bo->handle);
 
+   simple_mtx_destroy(&srv_bo->base.map_mtx);
    vk_free(ws->alloc, srv_bo);
 }
 
@@ -202,6 +203,7 @@ VkResult pvr_srv_winsys_buffer_create(struct pvr_winsys *ws,
    srv_bo->base.ws = ws;
    srv_bo->flags = srv_flags;
 
+   simple_mtx_init(&srv_bo->base.map_mtx, mtx_plain);
    p_atomic_set(&srv_bo->ref_count, 1);
 
    *bo_out = &srv_bo->base;
@@ -260,6 +262,7 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
    srv_bo->base.is_imported = true;
    srv_bo->flags = srv_flags;
 
+   simple_mtx_init(&srv_bo->base.map_mtx, mtx_plain);
    p_atomic_set(&srv_bo->ref_count, 1);
 
    *bo_out = &srv_bo->base;
@@ -306,8 +309,17 @@ VkResult pvr_srv_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
       (srv_bo->flags & PVR_SRV_MEMALLOCFLAG_CPU_READABLE ? PROT_READ : 0);
    VkResult result;
 
-   /* assert if memory is already mapped */
-   assert(!bo->map);
+   simple_mtx_lock(&bo->map_mtx);
+   if (bo->map_count) {
+      if ((addr && addr != bo->map) || bo->map_count == UINT32_MAX)
+         result = VK_ERROR_MEMORY_MAP_FAILED;
+      else {
+         bo->map_count++;
+         result = VK_SUCCESS;
+      }
+      simple_mtx_unlock(&bo->map_mtx);
+      return result;
+   }
 
    /* Map the full PMR to CPU space */
    result = pvr_mmap(addr,
@@ -318,14 +330,15 @@ VkResult pvr_srv_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
                      (off_t)srv_bo->pmr << ws->log2_page_size,
                      &bo->map);
    if (result != VK_SUCCESS) {
-      bo->map = NULL;
+      simple_mtx_unlock(&bo->map_mtx);
       return result;
    }
 
    VG(VALGRIND_MALLOCLIKE_BLOCK(bo->map, bo->size, 0, true));
 
    buffer_acquire(srv_bo);
-
+   bo->map_count = 1;
+   simple_mtx_unlock(&bo->map_mtx);
    return VK_SUCCESS;
 }
 
@@ -334,15 +347,30 @@ VkResult pvr_srv_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
    struct pvr_srv_winsys_bo *srv_bo = to_pvr_srv_winsys_bo(bo);
    VkResult result;
 
-   /* output error if trying to unmap memory that is not previously mapped */
-   assert(bo->map);
-
-   VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
+   simple_mtx_lock(&bo->map_mtx);
+   assert(bo->map_count);
+   /* A successful reservation must already be in place on return. */
+   if (reserve && bo->map_count > 1) {
+      simple_mtx_unlock(&bo->map_mtx);
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   }
+   if (--bo->map_count) {
+      simple_mtx_unlock(&bo->map_mtx);
+      return VK_SUCCESS;
+   }
 
    /* Unmap the whole PMR from CPU space */
    result = pvr_munmap(bo->map, bo->size, reserve);
+   if (reserve && result != VK_SUCCESS) {
+      bo->map_count = 1;
+      simple_mtx_unlock(&bo->map_mtx);
+      return result;
+   }
+
+   VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
 
    bo->map = NULL;
+   simple_mtx_unlock(&bo->map_mtx);
 
    buffer_release(srv_bo);
 

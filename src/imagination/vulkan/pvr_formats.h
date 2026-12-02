@@ -224,6 +224,7 @@ struct pvr_format {
    uint32_t tex_format;
    uint32_t depth_tex_format;
    uint32_t stencil_tex_format;
+   uint32_t pbe_packmode;
    uint32_t bind;
 };
 

@@ -71,7 +71,15 @@ struct pvr_volcanic_vertex_vbo_dma {
    bool instanced;
 };
 
+static inline uint64_t pvr_volcanic_instance_attribute_index(
+   uint32_t first_instance, uint32_t instance, uint32_t divisor)
+{
+   return (uint64_t)first_instance + (divisor ? instance / divisor : 0);
+}
+
 struct pvr_volcanic_vertex_pds_info {
+   uint32_t instance_id; /* Raw ID for a draw split into single instances. */
+   uint32_t draw_id;
    pvr_dev_addr_t usc_exec_offset;
    uint32_t usc_temps;
    bool has_vertex_id;

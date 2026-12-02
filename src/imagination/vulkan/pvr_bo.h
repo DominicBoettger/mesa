@@ -56,6 +56,7 @@ struct pvr_bo {
 
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
+   bool cpu_mapped;
    uint32_t ref_count;
 };
 

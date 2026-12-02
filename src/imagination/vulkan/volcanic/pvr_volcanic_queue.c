@@ -862,6 +862,35 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    return VK_SUCCESS;
 }
 
+static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
+                                             struct pvr_volcanic_cmd_buffer *recorded,
+                                             struct pvr_volcanic_sub_cmd *source)
+{
+   struct pvr_device *device = queue->device;
+   if (queue->volcanic_wait_sync) {
+      VkResult result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
+                                     VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   struct pvr_volcanic_cmd_buffer work = { 0 };
+   VkResult result = pvr_volcanic_expand_indirect_draws(&work, recorded, source);
+   if (result == VK_SUCCESS) {
+      struct pvr_volcanic_sub_cmd *sub =
+         list_first_entry(&work.sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      if (sub->dce_handle_bo) {
+         result = pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub);
+         if (result == VK_SUCCESS)
+            result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
+                                  VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      }
+   }
+   if (result == VK_SUCCESS)
+      result = pvr_volcanic_write_xfb_counters(&work);
+   pvr_volcanic_cmd_buffer_reset_state(&work);
+   return result;
+}
+
 static VkResult pvr_volcanic_submit_transfer_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -930,6 +959,10 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             }
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_TRANSFER) {
             result = pvr_volcanic_submit_transfer_sub_cmd(device, queue, sub_cmd);
+            if (result != VK_SUCCESS)
+               return result;
+         } else if (sub_cmd->indirect_draws.size) {
+            result = pvr_volcanic_submit_indirect(queue, cmd_buffer, sub_cmd);
             if (result != VK_SUCCESS)
                return result;
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&

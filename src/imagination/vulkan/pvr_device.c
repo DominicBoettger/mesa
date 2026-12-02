@@ -395,7 +395,7 @@ void pvr_FreeMemory(VkDevice _device,
     *   If a memory object is mapped at the time it is freed, it is implicitly
     *   unmapped.
     */
-   if (mem->bo->map)
+   if (mem->host_mapped)
       device->ws->ops->buffer_unmap(mem->bo, false);
 
    device->ws->ops->buffer_destroy(mem->bo);
@@ -444,7 +444,7 @@ VkResult pvr_MapMemory2(VkDevice _device,
     *
     *    "memory must not be currently host mapped"
     */
-   if (mem->bo->map != NULL) {
+   if (mem->host_mapped) {
       return vk_errorf(device,
                        VK_ERROR_MEMORY_MAP_FAILED,
                        "Memory object already mapped.");
@@ -459,6 +459,7 @@ VkResult pvr_MapMemory2(VkDevice _device,
    if (result != VK_SUCCESS)
       return result;
 
+   mem->host_mapped = true;
    *ppData = (uint8_t *)mem->bo->map + offset;
 
    return VK_SUCCESS;
@@ -470,10 +471,13 @@ VkResult pvr_UnmapMemory2(VkDevice _device,
    VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_device_memory, mem, pMemoryUnmapInfo->memory);
 
-   if (mem && mem->bo->map) {
+   if (mem && mem->host_mapped) {
       bool reserve =
          !!(pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT);
-      return device->ws->ops->buffer_unmap(mem->bo, reserve);
+      VkResult result = device->ws->ops->buffer_unmap(mem->bo, reserve);
+      if (!reserve || result == VK_SUCCESS)
+         mem->host_mapped = false;
+      return result;
    }
 
    return VK_SUCCESS;

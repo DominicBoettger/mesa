@@ -99,6 +99,7 @@ struct pvr_device {
    size_t compute_global_shmem_size;
    bool compute_spill_debug_pending;
    struct {
+      struct vk_device_dispatch_table command_dispatch;
       unsigned cdm_bisect;
       enum pvr_volcanic_cdm_fence_mode cdm_fence_mode;
       uint32_t min_vtxins;
@@ -226,6 +227,7 @@ struct pvr_device {
 
 struct pvr_device_memory {
    struct vk_device_memory vk;
+   bool host_mapped;
    struct pvr_winsys_bo *bo;
 };
 

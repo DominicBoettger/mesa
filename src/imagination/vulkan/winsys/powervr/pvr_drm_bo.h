@@ -40,6 +40,7 @@ struct pvr_drm_winsys_bo {
    struct pvr_winsys_bo base;
    uint32_t ref_count;
 
+   int dmabuf_fd;
    uint32_t handle;
    uint64_t flags;
 };
@@ -67,6 +68,10 @@ void pvr_drm_winsys_buffer_destroy(struct pvr_winsys_bo *bo);
 VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
                                       int *const fd_out);
 
+VkResult pvr_drm_winsys_buffer_cpu_sync(struct pvr_winsys_bo *bo,
+                                        bool start,
+                                        bool read,
+                                        bool write);
 VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr);
 VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve);
 

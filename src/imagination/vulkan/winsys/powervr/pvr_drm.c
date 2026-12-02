@@ -545,6 +545,7 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .buffer_create_from_fd = pvr_drm_winsys_buffer_create_from_fd,
    .buffer_destroy = pvr_drm_winsys_buffer_destroy,
    .buffer_get_fd = pvr_drm_winsys_buffer_get_fd,
+   .buffer_cpu_sync = pvr_drm_winsys_buffer_cpu_sync,
    .buffer_map = pvr_drm_winsys_buffer_map,
    .buffer_unmap = pvr_drm_winsys_buffer_unmap,
    .heap_alloc = pvr_drm_winsys_heap_alloc,

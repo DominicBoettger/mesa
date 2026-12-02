@@ -21,6 +21,7 @@
 #include "pvr_descriptor_set.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
+#include "pvr_limits.h"
 #include "pvr_macros.h"
 #include "pvr_types.h"
 #include "pvr_winsys.h"
@@ -109,9 +110,11 @@ struct pvr_volcanic_pipeline {
          uint32_t color_attachment_count;
          VkFormat color_formats[8];
 
+         VkSampleMask sample_mask;
          VkPrimitiveTopology topology;
          VkCullModeFlags cull_mode;
          VkFrontFace front_face;
+         bool rasterizer_discard;
          bool depth_bias_enable;
          bool depth_write_enable;
          VkCompareOp depth_compare_op;
@@ -119,6 +122,11 @@ struct pvr_volcanic_pipeline {
          VkViewport static_viewport;
          bool primitive_restart;
          bool dynamic_stride;
+         bool split_instances;
+         bool has_xfb;
+         uint8_t xfb_buffers_written;
+         uint32_t xfb_strides[PVR_XFB_MAX_BUFFERS];
+         pco_range vs_xfb_range;
          bool has_static_scissor;
          VkRect2D static_scissor;
 
@@ -143,6 +151,7 @@ struct pvr_volcanic_pipeline {
             uint32_t binding;
             uint32_t stride;
             VkVertexInputRate input_rate;
+            uint32_t divisor;
          } vertex_bindings[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
 
          uint32_t vertex_attrib_count;
@@ -160,6 +169,8 @@ struct pvr_volcanic_pipeline {
          bool is_translucent;
          float blend_constants[4];
          bool dynamic_blend_constants;
+         uint32_t fs_fragcoord_vp_start;
+         uint32_t fs_fragcoord_vp_count;
          uint32_t fs_blend_consts_start;
          uint32_t fs_blend_consts_count;
          uint8_t fs_blend_consts_needed;
@@ -180,8 +191,6 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_entry_offset;
          bool fs_uses_w;
          bool fs_uses_z;
-         bool vs_encode_failed;
-         bool fs_encode_failed;
 
          /* Per-set FS shared-register descriptor ranges (from
           * fs_data.common.desc_sets[s], copied at FS upload). The draw-time
@@ -458,6 +467,7 @@ struct pvr_volcanic_sub_cmd {
    bool barrier_pending;
    bool cdm_terminated;
    struct util_dynarray transfer_ops;
+   struct util_dynarray indirect_draws;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
    enum pvr_event_type event_type;
@@ -477,6 +487,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t fb_height;
    VkRect2D render_area;
    VkSampleCountFlagBits samples;
+   VkFormat color_format;
    uint32_t color_clear_mask;
    uint32_t color_load_mask;
    uint32_t color_store_mask;
@@ -493,7 +504,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t eot_pds_data_offset;
    uint32_t eot_usc_words[16];
    uint32_t eot_usc_dwords;
-   uint32_t bgnd_usc_words[16];
+   uint32_t bgnd_usc_words[32];
    uint32_t bgnd_usc_dwords;
    uint32_t last_ppp_words[23];
    uint32_t last_ppp_count;
@@ -514,12 +525,49 @@ struct pvr_volcanic_upload_chunk {
    uint32_t next_offset;
 };
 
+struct pvr_volcanic_xfb_binding {
+   struct pvr_buffer *buffer;
+   VkDeviceSize offset;
+   VkDeviceSize size;
+};
+
+/* Each binding has a 64-bit buffer address, vertex limit and starting byte
+ * offset. Indexed draws, strips and fans also use a table address and mask.
+ */
+#define PVR_VOLCANIC_XFB_MAP_SH (4 * PVR_XFB_MAX_BUFFERS)
+#define PVR_VOLCANIC_XFB_SH_COUNT (PVR_VOLCANIC_XFB_MAP_SH + 3)
+
+struct pvr_volcanic_draw_state {
+   const struct pvr_volcanic_pipeline *gfx_pipeline;
+   const struct pvr_volcanic_framebuffer *framebuffer;
+   const struct pvr_descriptor_set *gfx_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t gfx_dynamic_offsets[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];
+   struct pvr_buffer *index_buffer;
+   VkDeviceSize index_buffer_offset;
+   pvr_dev_addr_t index_buffer_va;
+   VkDeviceSize index_buffer_size;
+   uint32_t index_type;
+   struct pvr_volcanic_vertex_binding_state
+      vertex_bindings[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   uint32_t vertex_bindings_mask;
+   uint8_t push_constants[PVR_MAX_PUSH_CONSTANTS_SIZE];
+   uint32_t push_constants_size;
+};
+
 struct pvr_volcanic_cmd_buffer {
    struct vk_command_buffer vk;
    struct pvr_device *device;
 
    VkCommandBufferUsageFlags usage_flags;
    VkResult status;
+   struct pvr_volcanic_draw_state draw;
+   struct {
+      struct pvr_volcanic_xfb_binding buffers[PVR_XFB_MAX_BUFFERS];
+      uint32_t offsets[PVR_XFB_MAX_BUFFERS];
+      bool active;
+      uint32_t shared[PVR_VOLCANIC_XFB_SH_COUNT];
+   } xfb;
+   struct util_dynarray xfb_counter_writes;
 
    struct list_head sub_cmds;
    struct list_head bo_list;
@@ -531,27 +579,11 @@ struct pvr_volcanic_cmd_buffer {
 
    struct pvr_volcanic_sub_cmd *current_sub_cmd;
    const struct pvr_volcanic_pipeline *compute_pipeline;
-   const struct pvr_volcanic_pipeline *gfx_pipeline;
    const struct pvr_volcanic_render_pass *render_pass;
-   const struct pvr_volcanic_framebuffer *framebuffer;
    bool in_render_pass;
 
    const struct pvr_descriptor_set *compute_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
-   const struct pvr_descriptor_set *gfx_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
-
-   uint32_t gfx_dynamic_offsets[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];
    uint32_t compute_dynamic_offsets[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];
-
-   pvr_dev_addr_t index_buffer_va;
-   VkDeviceSize index_buffer_size;
-   uint32_t index_type;
-
-   struct pvr_volcanic_vertex_binding_state
-      vertex_bindings[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
-   uint32_t vertex_bindings_mask;
-
-   uint8_t push_constants[PVR_MAX_PUSH_CONSTANTS_SIZE];
-   uint32_t push_constants_size;
 
    /* Cached per-command-buffer GPU scratch BO for shaders with common.scratch > 0. */
    struct pvr_bo *scratch_bo;
@@ -581,6 +613,13 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
 VkResult
 pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                                       struct pvr_volcanic_sub_cmd *sub_cmd);
+
+VkResult pvr_volcanic_expand_indirect_draws(
+   struct pvr_volcanic_cmd_buffer *work,
+   const struct pvr_volcanic_cmd_buffer *recorded,
+   const struct pvr_volcanic_sub_cmd *source);
+VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work);
+void pvr_volcanic_cmd_buffer_reset_state(struct pvr_volcanic_cmd_buffer *cmd_buffer);
 
 VkResult pvr_volcanic_compute_ctx_create(
    struct pvr_device *device,

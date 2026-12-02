@@ -27,13 +27,17 @@
 #define FLAGS_VTRI (_V | _T | _R | _I)
 #define FLAGS__T_Z (_T | _Z)
 
-#define FORMAT(vk, tex_fmt, bind_)                            \
+#define FORMAT_PBE(vk, tex_fmt, pbe_fmt, bind_)                            \
    [PIPE_FORMAT_##vk] = {                                     \
       .tex_format = VOLCANIC_TEXSTATE_FORMAT_##tex_fmt,       \
       .depth_tex_format = VOLCANIC_TEXSTATE_FORMAT_INVALID,   \
       .stencil_tex_format = VOLCANIC_TEXSTATE_FORMAT_INVALID, \
+      .pbe_packmode = pbe_fmt,                                \
       .bind = FLAGS_##bind_,                                  \
    }
+
+#define FORMAT(vk, fmt, bind_) \
+   FORMAT_PBE(vk, fmt, VOLCANIC_PBESTATE_PACKMODE_##fmt, bind_)
 
 #define FORMAT_YCBCR(vk, tex_fmt)                             \
    [PIPE_FORMAT_##vk] = {                                     \
@@ -88,7 +92,7 @@ static const struct pvr_format pvr_volcanic_format_table[] = {
    FORMAT(A8B8G8R8_SRGB,       U8U8U8U8,     _TR_),
    FORMAT(R10G10B10A2_UNORM,   A2R10B10G10,  VTRI),
    FORMAT(R10G10B10A2_SNORM,   A2R10B10G10,  V___),
-   FORMAT(R10G10B10A2_UINT,    A2R10B10G10,  VTRI),
+   FORMAT_PBE(R10G10B10A2_UINT, A2R10B10G10, VOLCANIC_PBESTATE_PACKMODE_U32, VTRI),
    FORMAT(R16_UNORM,           U16,          VTRI),
    FORMAT(R16_SNORM,           S16,          VTRI),
    FORMAT(R16_UINT,            U16,          VTRI),
@@ -120,7 +124,7 @@ static const struct pvr_format pvr_volcanic_format_table[] = {
    FORMAT(R32G32B32A32_SINT,   S32S32S32S32, VTRI),
    FORMAT(R32G32B32A32_FLOAT,  F32F32F32F32, VTRI),
    FORMAT(R11G11B10_FLOAT,     F10F11F11,    _TRI),
-   FORMAT(R9G9B9E5_FLOAT,      SE9995,       VT__),
+   FORMAT_PBE(R9G9B9E5_FLOAT, SE9995, 0, VT__),
    FORMAT_DEPTH_STENCIL(Z16_UNORM, U16, U16, INVALID),
    FORMAT_DEPTH_STENCIL(Z24X8_UNORM, X8U24, X8U24, INVALID),
    FORMAT_DEPTH_STENCIL(Z32_FLOAT, F32, F32, INVALID),
@@ -144,6 +148,7 @@ static const struct pvr_format pvr_volcanic_format_table[] = {
 
 #undef FORMAT_YCBCR
 #undef FORMAT
+#undef FORMAT_PBE
 #undef FORMAT_DEPTH_STENCIL
 #undef FORMAT_COMPRESSED
 
@@ -153,6 +158,14 @@ struct pvr_format_table PVR_PER_ARCH(get_format_table)(void)
       .formats = pvr_volcanic_format_table,
       .count = ARRAY_SIZE(pvr_volcanic_format_table),
    };
+}
+
+uint32_t PVR_PER_ARCH(get_pbe_packmode)(VkFormat format)
+{
+   enum pipe_format pf = vk_format_to_pipe_format(format);
+   assert(pf < ARRAY_SIZE(pvr_volcanic_format_table) &&
+          (pvr_volcanic_format_table[pf].bind & PVR_BIND_RENDER_TARGET));
+   return pvr_volcanic_format_table[pf].pbe_packmode;
 }
 
 uint32_t PVR_PER_ARCH(get_tex_format)(VkFormat vk_format)
