@@ -429,20 +429,48 @@ static void check_descriptor_templates(PFN_vkGetDeviceProcAddr p_vkGetDeviceProc
       assert(!memcmp(storage + driver_set->layout->bindings[i].offset,
                      &view->image_state, sizeof(view->image_state)));
    }
-   /* A zero-element view over a sub-texel range must pack a valid 1x1 state
-    * while retaining zero elements in metadata.
+   /* A spec-valid zero-element view over a 3-byte buffer (VK_WHOLE_SIZE) must
+    * pack a non-zero 1x1 STRIDE descriptor so upload_texel_buffer still stages
+    * it, while retaining zero elements in metadata.
     */
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkFreeMemory);
+   VkBufferCreateInfo tiny_ci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 3,
+      .usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+   };
+   VkBuffer tiny_buf = VK_NULL_HANDLE;
+   assert(p_vkCreateBuffer(device, &tiny_ci, NULL, &tiny_buf) == VK_SUCCESS);
+   VkMemoryRequirements tiny_req;
+   p_vkGetBufferMemoryRequirements(device, tiny_buf, &tiny_req);
+   VkMemoryAllocateInfo tiny_alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = tiny_req.size,
+      .memoryTypeIndex = (uint32_t)__builtin_ctz(tiny_req.memoryTypeBits),
+   };
+   VkDeviceMemory tiny_mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &tiny_alloc, NULL, &tiny_mem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, tiny_buf, tiny_mem, 0) == VK_SUCCESS);
    VkBufferViewCreateInfo empty_view_info = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-      .buffer = buffer, .format = VK_FORMAT_R32_UINT, .offset = 0, .range = 3,
+      .buffer = tiny_buf, .format = VK_FORMAT_R32_UINT,
+      .offset = 0, .range = VK_WHOLE_SIZE,
    };
    VkBufferView empty_view_handle = VK_NULL_HANDLE;
    assert(p_vkCreateBufferView(device, &empty_view_info, NULL, &empty_view_handle) == VK_SUCCESS);
    struct pvr_buffer_view *empty_view = (void *)(uintptr_t)empty_view_handle;
+   assert(empty_view->image_state.words[0] != 0);
    struct VOLCANIC_TEXSTATE_IMAGE_WORD0 ew0 = pvr_csb_unpack(&empty_view->image_state.words[0], TEXSTATE_IMAGE_WORD0);
    assert(ew0.textype == VOLCANIC_TEXSTATE_TEXTYPE_STRIDE && ew0.width == 0 && ew0.height == 0);
    assert(empty_view->image_state.meta[PCO_IMAGE_META_BUFFER_ELEMS] == 0);
    p_vkDestroyBufferView(device, empty_view_handle, NULL);
+   p_vkDestroyBuffer(device, tiny_buf, NULL);
+   p_vkFreeMemory(device, tiny_mem, NULL);
 
    const uint8_t expected[] = { 0x55, 0x55, 0x55, 0x55, 1, 3, 5, 7, 0x55, 0x55, 0x55, 0x55 };
    assert(!memcmp(storage + driver_set->layout->bindings[2].offset, expected, sizeof(expected)));

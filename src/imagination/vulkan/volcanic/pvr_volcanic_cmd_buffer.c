@@ -1261,8 +1261,7 @@ static bool upload_texel_buffer(struct pvr_volcanic_cmd_buffer *cmd,
                                 uint32_t *shared)
 {
    memcpy(shared, desc, sizeof(*desc));
-   uint32_t elements = desc->meta[PCO_IMAGE_META_BUFFER_ELEMS];
-   if (!elements)
+   if (!desc->words[0] && !desc->words[1])
       return true;
 
    struct pvr_winsys_heap *heap = cmd->device->heaps.texture_state_heap;
