@@ -487,6 +487,15 @@ VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
       return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
    }
 
+   /* Fail closed before DRM_IOCTL_PVR_VM_MAP if the mapping would cross or
+    * land on a 1 GiB PC boundary, which triggers an upstream kernel u32
+    * underflow in pvr_mmu_op_context_create().
+    */
+   const uint64_t map_start = args.device_addr + args.offset;
+   if (((map_start + args.size) >> 30) != (map_start >> 30)) {
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+   }
+
    result = pvr_ioctl(drm_ws->base.render_fd,
                       DRM_IOCTL_PVR_VM_MAP,
                       &args,
