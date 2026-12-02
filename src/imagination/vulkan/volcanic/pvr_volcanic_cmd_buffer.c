@@ -1268,10 +1268,8 @@ static bool upload_texel_buffer(struct pvr_volcanic_cmd_buffer *cmd,
    struct pvr_winsys_heap *heap = cmd->device->heaps.texture_state_heap;
    if (!heap)
       heap = cmd->device->heaps.general_heap;
-   uint64_t words[4] = { desc->words[0], desc->words[1] };
-   pvr_csb_pack (&words[2], TEXSTATE_BUFFER_IMAGE_WORD2, w2) {
-      w2.buffer_width_m1 = elements - 1;
-   }
+   /* A single-level STRIDE image has zero WORD2 and WORD3. */
+   const uint64_t words[4] = { desc->words[0], desc->words[1] };
    struct pvr_bo *bo = pvr_volcanic_cmd_alloc_transient_bo_in_heap(
       cmd, heap, sizeof(words), 128, words);
    if (!bo)
@@ -2626,7 +2624,8 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
    return n;
 }
 
-static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, uint32_t out[static 32])
+static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
+                                                 uint32_t out[static 32])
 {
    uint32_t n = 0U;
    uint32_t w[4];
@@ -2636,13 +2635,10 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, uint32_t out[st
    out[n++] = 0x4301e1e0U;
    out[n++] = 0xd091a13aU;
 
-   const bool raw = bytes > 4 && bytes % 4 == 0;
    const unsigned outputs = DIV_ROUND_UP(bytes, 4);
 
-   /* Sample all 4 normalized channels (R,G,B,A) from color0 into r0..r3 via
-    * indirect TEXSTATE descriptor at sh0 (+0x20 image, +0x00 sampler, sh4=lod).
-    * Using chan=0/fcnorm=false would unpack only channel 0 (R) as a raw integer,
-    * zeroing G, B, and A on every LOAD_OP_LOAD partial-damage pass.
+   /* A U32-vector view yields one accumulator word per sample channel.
+    * Narrow normalized views need the four color channels for USC packing.
     */
    len = pco_volcanic_encode_smp(&(struct pco_volcanic_smp){
       .cc = PCO_VOLCANIC_CC_EXEC_MASK,
@@ -2716,6 +2712,13 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, uint32_t out[st
       assert(len > 0U && n + len <= 32U);
       memcpy(&out[n], w, len * sizeof(uint32_t));
       n += len;
+
+      if (i + 1 < outputs) {
+         /* Drain Desched-Fence D0 before the next D0-setting instruction. */
+         assert(n + 2U <= 32U);
+         out[n++] = 0x0000029cU;
+         out[n++] = 0x80040000U;
+      }
    }
 
    /* CTRL.END (0x8000031c) */
@@ -2799,6 +2802,13 @@ static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
       }, w);
       assert(len == 1U);
       out[n++] = w[0];
+
+      if (i + 1 < count) {
+         /* Drain Desched-Fence D0 before the next PSB.WR sets D0 again. */
+         assert(n + 2U <= 32U);
+         out[n++] = 0x0000029cU;
+         out[n++] = 0x80040000U;
+      }
    }
 
    /* CTRL.END (0x8000031c) */
@@ -2883,6 +2893,8 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       const int64_t x1 = MIN2((int64_t)extent.width, (int64_t)area.offset.x + area.extent.width);
       const int64_t y1 = MIN2((int64_t)extent.height, (int64_t)area.offset.y + area.extent.height);
       sub_cmd->color_format = format;
+      sub_cmd->usc_pixel_output_ctrl = pvr_volcanic_pack_pixel_output_ctrl(
+         pvr_get_pbe_accum_format_size_in_bytes(format));
       pbe_info.minclip_x = MIN2(x0, extent.width - 1);
       pbe_info.minclip_y = MIN2(y0, extent.height - 1);
       pbe_info.emptytile = x1 <= x0 || y1 <= y0;
@@ -3039,13 +3051,17 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       memcpy(tex_block + 4, color0->image_state[0].words, 16U);
       memcpy(tex_block + 6, color0->image_state[0].meta, 16U);
       const unsigned bytes = vk_format_get_blocksize(color0->vk.format);
-      if (bytes > 4) {
+      const bool raw = bytes >= 8 ||
+                       (bytes == 4 && (vk_format_is_int(color0->vk.format) ||
+                                       color0->vk.format == VK_FORMAT_R32_SFLOAT));
+      if (raw || bytes == 6) {
          /* Fetch the stored accumulator bits directly. RGB16 needs a
           * three-channel fetch to preserve the six-byte texel stride.
           */
          pvr_cmd_struct(TEXSTATE_IMAGE_WORD0) image =
             pvr_csb_unpack(&tex_block[4], TEXSTATE_IMAGE_WORD0);
          switch (bytes) {
+         case 4: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U32; break;
          case 6: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U16U16U16; break;
          case 8: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U32U32; break;
          case 12: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U32U32U32; break;
@@ -3082,13 +3098,12 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
             if (res == VK_SUCCESS) {
                list_addtail(&tex_up.pvr_bo->link,
                             &cmd_buffer->suballoc_bo_list);
-               uint32_t bgnd_load_usc[32] = { 0 };
-               const uint32_t bgnd_load_dwords =
-                  pvr_volcanic_build_bgnd_load_usc(bytes, bgnd_load_usc);
+               sub_cmd->bgnd_usc_dwords = pvr_volcanic_build_bgnd_load_usc(
+                  bytes, raw, sub_cmd->bgnd_usc_words);
                struct pvr_suballoc_bo *bgnd_usc_bo = NULL;
                res = pvr_gpu_upload_usc(device,
-                                        bgnd_load_usc,
-                                        bgnd_load_dwords * sizeof(uint32_t),
+                                        sub_cmd->bgnd_usc_words,
+                                        sub_cmd->bgnd_usc_dwords * sizeof(uint32_t),
                                         cache_line_size,
                                         &bgnd_usc_bo);
                if (res == VK_SUCCESS) {

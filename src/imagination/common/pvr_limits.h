@@ -32,6 +32,9 @@
 #include "pvr_device_info.h"
 #include "util/u_math.h"
 
+/* Texels per row when a buffer view is sampled as a strided 2D image. */
+#define PVR_BUFFER_VIEW_WIDTH 8192U
+
 #define PVR_MAX_COLOR_ATTACHMENTS PVR_NUM_PBE_EMIT_REGS
 #define PVR_MAX_QUEUES 2U
 #define PVR_MAX_VIEWPORTS 1U

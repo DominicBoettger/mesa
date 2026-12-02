@@ -86,17 +86,19 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     'pvr_volcanic_drm_shim_test',
     files('pvr_volcanic_drm_shim_test.c'),
     include_directories : [
-      include_directories('../vulkan', '../vulkan/winsys'),
+      include_directories('../vulkan'), pvr_includes,
       inc_compiler,
       inc_imagination,
       inc_include,
       inc_src,
     ],
+    link_with : [libpowervr_compiler],
     dependencies : [
+      dep_csbgen, dep_libdrm, idep_nir, idep_vulkan_wsi_headers,
       dep_dl, dep_valgrind, idep_mesautilformat,
       idep_vulkan_runtime_headers, idep_vulkan_util_headers,
     ],
-    c_args : [imagination_c_args, no_override_init_args],
+    c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
   )
 
   test(
@@ -180,7 +182,7 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     suite : ['imagination', 'drm-shim'],
   )
 
-  foreach mode : ['quad', 'pvr02-iadd', 'pvr05-pbe', 'xfb']
+  foreach mode : ['quad', 'pvr02-iadd', 'pvr05-pbe', 'xfb', 'load-texel-etc2']
     test(
       'vk_volcanic_3d_smoke_' + mode,
       vk_volcanic_3d_smoke,

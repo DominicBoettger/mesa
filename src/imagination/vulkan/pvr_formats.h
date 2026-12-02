@@ -238,6 +238,7 @@ struct util_format_description;
 const uint8_t *
 pvr_get_format_swizzle_for_tpu(const struct util_format_description *desc);
 const uint8_t *pvr_get_format_swizzle(VkFormat vk_format);
+enum pipe_format pvr_volcanic_decoded_blit_format(enum pipe_format format);
 uint32_t pvr_rogue_get_pbe_accum_format(VkFormat vk_format);
 uint32_t pvr_get_pbe_accum_format_size_in_bytes(VkFormat vk_format);
 void pvr_get_hw_clear_color(VkFormat vk_format,

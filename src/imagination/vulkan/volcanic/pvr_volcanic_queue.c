@@ -630,7 +630,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       .isp_zload_store_base = PVR_DEV_ADDR_INVALID,
       .isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID,
       .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
-      .usc_pixel_output_ctrl = 0x00000000U, /* 0 for <=2 out regs (1=4, 2=8) */
+      .usc_pixel_output_ctrl = sub_cmd->usc_pixel_output_ctrl,
       .isp_bgobjdepth = 0x3f800000U,        /* 1.0f */
       .isp_bgobjvals = enable_bg_tag ? 0x200U : 0U,
       .isp_aa = 0U,
