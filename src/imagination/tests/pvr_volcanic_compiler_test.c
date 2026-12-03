@@ -6500,6 +6500,129 @@ static void test_volcanic_color_only_discard(pco_ctx *volcanic_ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_int_minmax_and_tiled_bounds(pco_ctx *volcanic_ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   assert(mem_ctx);
+
+   /* 1. Integer MIN/MAX must lower via ICMP->p0 + predicated select, never
+    * PCO_VOLCANIC_INT_MODE_MINMAX (which returns src0 unconditionally on
+    * Volcanic DXT-48-1536 silicon and broke count_experts write_tiles).
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_int_minmax");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 128;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *a = nir_iadd_imm(&b, tid, 32);
+      nir_def *c = nir_imul_imm(&b, tid, 3);
+      nir_def *r_umin = nir_umin(&b, a, c);
+      nir_def *r_umax = nir_umax(&b, a, c);
+      nir_def *r_imin = nir_imin(&b, a, c);
+      nir_def *r_imax = nir_imax(&b, a, c);
+      nir_def *res = nir_iadd(&b, nir_iadd(&b, r_umin, r_umax),
+                              nir_iadd(&b, r_imin, r_imax));
+      nir_def *addr = nir_vec2(&b, nir_ishl_imm(&b, tid, 2), nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, res, addr, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned num_dw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(words, num_dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned icmp_count = 0;
+      for (unsigned off = 0; off < num_dw; ) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         unsigned len = pco_volcanic_packet_len(words + off, num_dw - off);
+         if (fam == PCO_VOLCANIC_FAM_INT) {
+            struct pco_volcanic_int int_dec;
+            assert(pco_volcanic_decode_int(words + off, num_dw - off, &int_dec, NULL));
+            assert(int_dec.alu_mode != PCO_VOLCANIC_INT_MODE_MINMAX);
+            if (int_dec.pred_out_en &&
+                (int_dec.op == PCO_VOLCANIC_INT_TEST_LT ||
+                 int_dec.op == PCO_VOLCANIC_INT_TEST_GT)) {
+               icmp_count++;
+            }
+         }
+         off += len;
+      }
+      assert(icmp_count >= 4U);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Tiled compute shaders with shared_size >= 1536 (such as BK_STEP=1
+    * quantized MUL_MAT_ID at 1920 B) must receive predicated SSBO bounds
+    * checks even when robustBufferAccess is not enabled on the device, while
+    * small-shmem matvec shaders (512 B) only get bounds checks when
+    * robust_buffer_access is requested.
+    */
+   const struct {
+      unsigned shared_size;
+      bool robust;
+      bool expect_bounds;
+   } cases[] = {
+      { 1920U, false, true },
+      { 512U,  false, false },
+      { 512U,  true,  true },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_tiled_bounds_%u", i);
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 128;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = cases[i].shared_size;
+
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 3, 32, nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                              .desc_set = 0, .binding = 0,
+                                              .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+         .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_deref_instr *array = nir_build_deref_cast(&b, desc, nir_var_mem_ssbo,
+                                                    glsl_uint_type(), 4);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *val = nir_load_deref(&b, nir_build_deref_ptr_as_array(&b, array, idx));
+      nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, idx, 2), nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, val, out, .write_mask = 1, .align_mul = 4);
+
+      pco_binding_data binding = { .range = { .count = 4, .stride = 4 } };
+      pco_data data = {
+         .common = {
+            .robust_buffer_access = cases[i].robust,
+         },
+      };
+      data.common.desc_sets[0].binding_count = 1;
+      data.common.desc_sets[0].bindings = &binding;
+      data.common.desc_sets[0].range.count = 4;
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+
+      bool saw_bounds_cmp = false;
+      nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                (nir_instr_as_alu(instr)->op == nir_op_ult ||
+                 nir_instr_as_alu(instr)->op == nir_op_uge)) {
+               saw_bounds_cmp = true;
+            }
+         }
+      }
+      assert(saw_bounds_cmp == cases[i].expect_bounds);
+      ralloc_free(b.shader);
+   }
+
+   ralloc_free(mem_ctx);
+}
+
 int main(void)
 {
    struct pvr_device_info rogue_info = { 0 };
@@ -6569,6 +6692,7 @@ int main(void)
    test_volcanic_quad_derivatives(volcanic_ctx);
    test_volcanic_msaa_no_isp_feedback(volcanic_ctx);
    test_volcanic_color_only_discard(volcanic_ctx);
+   test_volcanic_int_minmax_and_tiled_bounds(volcanic_ctx);
 
    /* Packet 54 §2.3: ISA_PSB_RD r0 <- pout0 must encode 0x802000ac. */
    {

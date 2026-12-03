@@ -7627,11 +7627,11 @@ imadd64_unfolded:
           !vmap_ref(vc, instr->src[1], &s1))
          return false;
 
+      enum pco_tst_op_main cmp =
+         instr->op == PCO_OP_MIN ? PCO_TST_OP_MAIN_LESS : PCO_TST_OP_MAIN_GREATER;
+      bool s0_mod = instr->src[0].neg || instr->src[0].abs;
+      bool s1_mod = instr->src[1].neg || instr->src[1].abs;
       if (t == PCO_TST_TYPE_MAIN_F32) {
-         enum pco_tst_op_main cmp =
-            instr->op == PCO_OP_MIN ? PCO_TST_OP_MAIN_LESS : PCO_TST_OP_MAIN_GREATER;
-         bool s0_mod = instr->src[0].neg || instr->src[0].abs;
-         bool s1_mod = instr->src[1].neg || instr->src[1].abs;
          if (s0_mod || s1_mod) {
             struct pco_volcanic_reg pair;
             if (!vemit_get_even_temp_pair(vc, &pair))
@@ -7657,47 +7657,41 @@ imadd64_unfolded:
          if (!vemit_cps(vc, cc, dst, s0, s1))
             return false;
       } else {
+         /* Volcanic DXT-48-1536 INT.MINMAX (alu_mode=2, res_fmt=MOV_TEST)
+          * does not select the min/max operand on silicon and returns src0
+          * unconditionally (breaking e.g. count_experts write_tiles). Lower
+          * integer MIN/MAX via verified ICMP -> p0 + predicated select.
+          */
          enum pco_volcanic_int_fmt ifmt;
          if (!vmap_tst_type_int_fmt(t, &ifmt))
             return false;
-         bool s0_neg = instr->src[0].neg, s0_abs = instr->src[0].abs;
-         bool s1_neg = instr->src[1].neg, s1_abs = instr->src[1].abs;
-         if (dst.bank == PCO_VOLCANIC_BANK_TEMP &&
-             (s0.bank == PCO_VOLCANIC_BANK_SC || s0.bank == PCO_VOLCANIC_BANK_SH) &&
-             s1.bank != PCO_VOLCANIC_BANK_SC && s1.bank != PCO_VOLCANIC_BANK_SH) {
-            struct pco_volcanic_reg tr = s0; s0 = s1; s1 = tr;
-            bool tn = s0_neg; s0_neg = s1_neg; s1_neg = tn;
-            bool ta = s0_abs; s0_abs = s1_abs; s1_abs = ta;
-         }
-         if (!vemit_stage_int32_src0(vc, cc, &s0) ||
-             !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s1))
+         if (!vemit_stage_cs_cf(vc, cc, &s0) ||
+             !vemit_stage_cs_cf(vc, cc, &s1))
             return false;
-         struct pco_volcanic_int mm = {
-            .op = instr->op == PCO_OP_MIN ? PCO_VOLCANIC_INT_IMAD64_OR_GT_OR_MIN
-                                          : PCO_VOLCANIC_INT_EQ_OR_MAX,
-            .alu_mode = PCO_VOLCANIC_INT_MODE_MINMAX,
-            .cc = cc,
-            .sf = PCO_VOLCANIC_SF_NONE,
-            .res_fmt = PCO_VOLCANIC_INT_ALU_MOV_TEST,
-            .dst_fmt = ifmt,
-            .dest_mask = true,
-            .pred_out_en = false,
-            .dst0 = dst,
-            .dst1 = pco_vreg_none(),
-            .src0 = s0,
-            .src1 = s1,
-            .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-            .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-            .src0_fmt = ifmt,
-            .src1_fmt = ifmt,
-            .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
-            .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
-            .src0_neg = s0_neg,
-            .src0_abs = s0_abs,
-            .src1_neg = s1_neg,
-            .src1_abs = s1_abs,
-         };
-         if (!vemit_int(vc, mm))
+         if (s0_mod || s1_mod) {
+            struct pco_volcanic_reg pair;
+            if (!vemit_get_even_temp_pair(vc, &pair))
+               return false;
+            struct pco_volcanic_reg zero = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+            if (s0_mod) {
+               if (!vemit_int_add(vc, cc, ifmt, pair, s0, instr->src[0].neg,
+                                  instr->src[0].abs, zero, false, false))
+                  return false;
+               s0 = pair;
+            }
+            if (s1_mod) {
+               struct pco_volcanic_reg s1_tmp =
+                  pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)(pair.index + 1U));
+               if (!vemit_int_add(vc, cc, ifmt, s1_tmp, s1, instr->src[1].neg,
+                                  instr->src[1].abs, zero, false, false))
+                  return false;
+               s1 = s1_tmp;
+            }
+         }
+         if (!vemit_compare_to_p0(vc, cc, t, cmp, s0, false, false,
+                                  s1, false, false))
+            return false;
+         if (!vemit_cps(vc, cc, dst, s0, s1))
             return false;
       }
       break;
