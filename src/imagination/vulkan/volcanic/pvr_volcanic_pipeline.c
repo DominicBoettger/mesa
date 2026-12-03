@@ -1597,7 +1597,11 @@ static VkResult pvr_volcanic_compile_stage_nir(
    enum pco_encode_status *encode_status_out)
 {
    pco_ctx *ctx = device->pdevice->pco_ctx;
-   pco_data data = { 0 };
+   pco_data data = {
+      .common = {
+         .robust_buffer_access = device->vk.enabled_features.robustBufferAccess,
+      },
+   };
    nir_shader *nir = NULL;
    pco_shader *shader = NULL;
    VkResult result;

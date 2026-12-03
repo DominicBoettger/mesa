@@ -1666,7 +1666,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_cse);
       const bool tiled_compute = nir->info.stage == MESA_SHADER_COMPUTE &&
-                                 nir->info.shared_size >= 8192;
+                                 nir->info.shared_size >= 1536;
       if (data->common.robust_buffer_access || tiled_compute) {
          /* Tiled compute can fetch beyond the logical matrix dimensions.
           * Guard the original access before widening subword loads to
