@@ -33,7 +33,6 @@
  * macrotiles, 4-byte region headers, 4 KiB PM physical pages).
  */
 #define PVR_VOLCANIC_PM_PAGE_SIZE 4096U
-#define PVR_VOLCANIC_PM_PAGE_SHIFT 12U
 #define PVR_VOLCANIC_VHEAP_TABLE_SIZE (256U * 8U)
 #define PVR_VOLCANIC_TAIL_POINTER_SIZE 16U
 #define PVR_VOLCANIC_RGN_HEADER_BYTES 4U
@@ -42,7 +41,8 @@
  */
 #define PVR_VOLCANIC_PM_RENDER_STATE_SLICE_SIZE 256U
 #define PVR_VOLCANIC_PM_RENDER_STATE_ALIGN 128U
-#define PVR_VOLCANIC_PM_ADDRESS_SPACES 2U
+#define PVR_VOLCANIC_PM_ADDRESS_SPACES 3U /* VCE, TE and Alist */
+#define PVR_DXT_48_1536_PM_PIPES 2U
 #define PVR_VOLCANIC_MLIST_ENTRY_STRIDE 4U
 /* PFN-table entry size (ROGUE_FREE_LIST_ENTRY_SIZE): 4 bytes per PM page. */
 #define PVR_VOLCANIC_FL_ENTRY_SIZE 4U
@@ -370,7 +370,7 @@ VkResult pvr_volcanic_render_target_dataset_create(
    /* 3. Per-RT-data PMRenderStateBuffer (2 x 256 B, 128 B-aligned in user
     *    general_heap), PM MList, and Region Headers. The render-state buffer
     *    is GPU-uncached and PM/FW protected with no CPU map; the kernel writes
-    *    +0x08 (mlist VA & ~0xf) for each slice.
+    *    the 32-byte-aligned MList VA at +0x08 in each slice.
     */
    const uint32_t num_rt_datas = ARRAY_SIZE(rt->rt_datas);
    const uint64_t pm_rs_total_size =
@@ -385,23 +385,19 @@ VkResult pvr_volcanic_render_target_dataset_create(
    if (result != VK_SUCCESS)
       goto err_free;
 
-   /* free_list->size is the PFN table (4 B/page), not backing PM bytes.
-    * The 256 B Volcanic header is reserved in the BO only. Upstream MList
-    * sizing shifts backing bytes by the PM page size, so recover the page
-    * count as (size / 4) * 4096 >> 12. Shifting ->size itself by 12
-    * under-counts pages by 1024x.
+   /* RGXCalcMListSize uses the maximum PFN counts (excluding the
+    * freelist headers), integer quotients and at least one page per tier.
+    * DXT-48-1536 has two TE/VCE pipes sharing three PM address spaces.
     */
    const uint64_t fl_pfn_bytes =
       rt->global_free_list->size + rt->local_free_list->size;
-   const uint64_t total_fl_pages =
-      ((fl_pfn_bytes / PVR_VOLCANIC_FL_ENTRY_SIZE) * PVR_VOLCANIC_PM_PAGE_SIZE) >>
-      PVR_VOLCANIC_PM_PAGE_SHIFT;
-   const uint32_t num_pte = DIV_ROUND_UP(total_fl_pages, 512U);
-   const uint32_t num_pde = DIV_ROUND_UP(num_pte, 512U);
-   const uint32_t num_pce = DIV_ROUND_UP(num_pde, 1024U);
+   const uint64_t total_fl_pages = fl_pfn_bytes / PVR_VOLCANIC_FL_ENTRY_SIZE;
+   const uint32_t num_pte = MAX2(total_fl_pages / 512U, 1U);
+   const uint32_t num_pde = MAX2(num_pte / 512U, 1U);
+   const uint32_t num_pce = MAX2(num_pde / 1024U, 1U);
    const uint32_t mlist_size =
       ALIGN_POT((num_pce + num_pde + num_pte) * PVR_VOLCANIC_PM_ADDRESS_SPACES *
-                   PVR_VOLCANIC_MLIST_ENTRY_STRIDE,
+                   PVR_DXT_48_1536_PM_PIPES * PVR_VOLCANIC_MLIST_ENTRY_STRIDE,
                 PVR_VOLCANIC_PM_PAGE_SIZE);
    if (dump_rgn || pvr_volcanic_debug_3d_enabled()) {
       fprintf(stderr,
