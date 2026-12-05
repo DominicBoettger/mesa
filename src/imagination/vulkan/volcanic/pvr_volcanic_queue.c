@@ -172,8 +172,8 @@ VkResult pvr_volcanic_render_ctx_create(
    if (result != VK_SUCCESS)
       goto err_free_vdm_state;
 
-   /* Volcanic 8 KiB 3DContextState buffer (128 B-aligned, zeroed) in user
-    * general_heap, bound to FWRENDERCONTEXT +0x2E0 via vdm_ctx_state_resume_addr.
+   /* The kernel takes the IPP context GPU address from vdm_ctx_state_resume_addr
+    * and places it in the fragment firmware context for the selected ABI.
     */
    result = pvr_bo_alloc(device,
                          device->heaps.general_heap,

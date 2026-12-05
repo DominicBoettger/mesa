@@ -185,7 +185,7 @@ static void pvr_drm_render_ctx_static_state_init(
          &create_info->static_state.volcanic;
 
       *stream_ptr++ = ws_static_state->vdm_ctx_state_base_addr;
-      /* Carries the 8 KiB Volcanic 3DContextState buffer GPU VA (FWRENDERCONTEXT +0x2E0). */
+      /* GPU address of the 8 KiB Volcanic IPP context buffer. */
       *stream_ptr++ = ws_static_state->vdm_ctx_state_resume_addr;
       *stream_ptr++ = ws_static_state->geom_ctx_state_base_addr;
 
