@@ -13,6 +13,8 @@
 #include <string.h>
 #include <vulkan/vulkan.h>
 
+#include "hwdef/volcanic_hw_defs.h"
+#include "util/bitset.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
 #include "pvr_bo.h"
@@ -34,6 +36,15 @@
 
 #define PVR_VOLCANIC_MAX_VERTEX_BINDINGS 16U
 #define PVR_VOLCANIC_MAX_VERTEX_ATTRIBS 16U
+
+struct pvr_volcanic_border_table {
+   struct pvr_bo *bo;
+   simple_mtx_t lock;
+   BITSET_DECLARE(free_slots, VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES);
+};
+
+VkResult pvr_volcanic_init_border_table(struct pvr_device *device);
+void pvr_volcanic_finish_border_table(struct pvr_device *device);
 
 struct pvr_volcanic_compute_ctx {
    struct pvr_device *device;

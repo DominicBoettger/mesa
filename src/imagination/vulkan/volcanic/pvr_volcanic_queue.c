@@ -328,7 +328,7 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
       return VK_SUCCESS;
 
    struct pvr_volcanic_kmd_compute_stream_info kmd_info = {
-      .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
+      .border_color_table_addr = device->volcanic_border_table->bo->vma->dev_addr,
       .cdm_ctrl_stream_base =
          pvr_csb_get_start_address(&sub_cmd->control_stream),
       .cdm_context_state_base =
@@ -592,7 +592,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    struct pvr_volcanic_kmd_geom_stream_info geom_info = {
       .vdm_ctrl_stream_base = vdm_ctrl_stream_base,
-      .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
+      .border_color_table_addr = device->volcanic_border_table->bo->vma->dev_addr,
       .ppp_ctrl = (1U << 9) | (1U << 1), /* fixed_point_format=1 (16.8), wclampen=1 */
       .te_psg = (1U << 17) |
                 (uint32_t)(rt_dataset->rgn_headers_stride / 4096U),
@@ -628,7 +628,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       .isp_zlsctl = 0ULL,
       .isp_zload_store_base = PVR_DEV_ADDR_INVALID,
       .isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID,
-      .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
+      .border_color_table_addr = device->volcanic_border_table->bo->vma->dev_addr,
       .usc_pixel_output_ctrl = sub_cmd->usc_pixel_output_ctrl,
       .isp_bgobjdepth = 0x3f800000U,        /* 1.0f */
       .isp_bgobjvals = enable_bg_tag ? 0x200U : 0U,

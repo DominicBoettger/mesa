@@ -498,6 +498,7 @@ static VkResult pvr_volcanic_init_graphics_static_programs(struct pvr_device *de
 
 static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
 {
+   pvr_volcanic_finish_border_table(device);
    if (device->compute_global_shmem_bo) {
       pvr_bo_free(device, device->compute_global_shmem_bo);
       device->compute_global_shmem_bo = NULL;
@@ -715,6 +716,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    result = pvr_volcanic_init_null_pages(device);
    if (result != VK_SUCCESS)
       goto err_dec_device_count;
+
+   result = pvr_volcanic_init_border_table(device);
+   if (result != VK_SUCCESS)
+      goto err_finish_null_pages;
 
    result = pvr_volcanic_init_compute_fence_pds(device);
    if (result != VK_SUCCESS)

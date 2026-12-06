@@ -19,7 +19,8 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
-#include "pvr_volcanic_csb.h"
+#include "pvr_volcanic_private.h"
+#include "vk_alloc.h"
 #include "util/format/u_format.h"
 #include "util/u_math.h"
 #include "vk_format.h"
@@ -289,6 +290,94 @@ void PVR_PER_ARCH(DestroyBufferView)(VkDevice _device,
    vk_buffer_view_destroy(&device->vk, pAllocator, &bview->vk);
 }
 
+/* CP4A Vulkan 88fbb7e1: CreateBorderColorTable (0x17aa38) requests
+ * 128-byte alignment. SetBorderTableEntry (0x1aae24) stores 16 raw RGBA
+ * bytes at base + index * 16. Both transparent-black enums use row zero.
+ */
+static const uint8_t builtin_border_slots[] = {
+   [VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK] = 0,
+   [VK_BORDER_COLOR_INT_TRANSPARENT_BLACK] = 0,
+   [VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK] = 1,
+   [VK_BORDER_COLOR_INT_OPAQUE_BLACK] = 3,
+   [VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE] = 2,
+   [VK_BORDER_COLOR_INT_OPAQUE_WHITE] = 4,
+};
+
+VkResult pvr_volcanic_init_border_table(struct pvr_device *device)
+{
+   struct pvr_volcanic_border_table *table =
+      vk_alloc(&device->vk.alloc, sizeof(*table), alignof(struct pvr_volcanic_border_table),
+               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!table)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   static_assert(sizeof(VkClearColorValue) == 16);
+   VkResult result = pvr_bo_alloc(device,
+                                  device->heaps.general_heap,
+                                  VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES * sizeof(VkClearColorValue),
+                                  VOLCANIC_SLC_CACHE_LINE_SIZE_BYTES,
+                                  PVR_BO_ALLOC_FLAG_CPU_MAPPED | PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                                  &table->bo);
+   if (result != VK_SUCCESS) {
+      vk_free(&device->vk.alloc, table);
+      return result;
+   }
+
+   VkClearColorValue *rows = table->bo->bo->map;
+   BITSET_ONES(table->free_slots);
+   for (unsigned color = 0; color < ARRAY_SIZE(builtin_border_slots); color++) {
+      const unsigned slot = builtin_border_slots[color];
+      rows[slot] = vk_border_color_value(color);
+      BITSET_CLEAR(table->free_slots, slot);
+   }
+   pvr_bo_cpu_unmap(device, table->bo);
+   simple_mtx_init(&table->lock, mtx_plain);
+   device->volcanic_border_table = table;
+   return VK_SUCCESS;
+}
+
+void pvr_volcanic_finish_border_table(struct pvr_device *device)
+{
+   struct pvr_volcanic_border_table *table = device->volcanic_border_table;
+   if (!table)
+      return;
+
+   pvr_bo_free(device, table->bo);
+   simple_mtx_destroy(&table->lock);
+   vk_free(&device->vk.alloc, table);
+   device->volcanic_border_table = NULL;
+}
+
+static VkResult pvr_volcanic_set_border_color(struct pvr_device *device,
+                                               struct pvr_sampler *sampler)
+{
+   if (!vk_border_color_is_custom(sampler->vk.border_color)) {
+      assert((unsigned)sampler->vk.border_color < ARRAY_SIZE(builtin_border_slots));
+      sampler->border_color_table_index = builtin_border_slots[sampler->vk.border_color];
+      return VK_SUCCESS;
+   }
+
+   struct pvr_volcanic_border_table *table = device->volcanic_border_table;
+   simple_mtx_lock(&table->lock);
+   unsigned available = BITSET_FFS(table->free_slots);
+   if (!available) {
+      simple_mtx_unlock(&table->lock);
+      return vk_error(device, VK_ERROR_TOO_MANY_OBJECTS);
+   }
+
+   VkResult result = pvr_bo_cpu_map_unchanged(device, table->bo);
+   if (result == VK_SUCCESS) {
+      unsigned slot = available - 1;
+      VkClearColorValue *rows = table->bo->bo->map;
+      rows[slot] = sampler->vk.border_color_value;
+      pvr_bo_cpu_unmap(device, table->bo);
+      BITSET_CLEAR(table->free_slots, slot);
+      sampler->border_color_table_index = slot;
+   }
+   simple_mtx_unlock(&table->lock);
+   return result;
+}
+
 VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
                                      const VkSamplerCreateInfo *pCreateInfo,
                                      const VkAllocationCallbacks *pAllocator,
@@ -337,7 +426,13 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          (pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
    }
 
-   sampler->descriptor.words[1] = pvr_volcanic_pack_tex_sampler_word1(0U);
+   VkResult result = pvr_volcanic_set_border_color(device, sampler);
+   if (result != VK_SUCCESS) {
+      vk_sampler_destroy(&device->vk, pAllocator, &sampler->vk);
+      return result;
+   }
+   sampler->descriptor.words[1] =
+      pvr_volcanic_pack_tex_sampler_word1(sampler->border_color_table_index);
    sampler->descriptor.gather_words[0] = sampler->descriptor.words[0];
    sampler->descriptor.gather_words[1] = sampler->descriptor.words[1];
 
@@ -355,5 +450,11 @@ void PVR_PER_ARCH(DestroySampler)(VkDevice _device,
    if (!sampler)
       return;
 
+   if (vk_border_color_is_custom(sampler->vk.border_color)) {
+      struct pvr_volcanic_border_table *table = device->volcanic_border_table;
+      simple_mtx_lock(&table->lock);
+      BITSET_SET(table->free_slots, sampler->border_color_table_index);
+      simple_mtx_unlock(&table->lock);
+   }
    vk_sampler_destroy(&device->vk, pAllocator, &sampler->vk);
 }

@@ -203,7 +203,10 @@ struct pvr_device {
       struct pvr_bo *null_bo;
    } null_state;
 
-   struct pvr_border_color_table *border_color_table;
+   union {
+      struct pvr_border_color_table *border_color_table;
+      struct pvr_volcanic_border_table *volcanic_border_table;
+   };
 
    /* Render target state for geometry-only kicks outside a render pass. */
    struct {
