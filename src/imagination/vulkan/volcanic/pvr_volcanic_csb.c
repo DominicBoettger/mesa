@@ -1935,7 +1935,8 @@ uint32_t pvr_volcanic_pack_kmd_frag_stream(
    uint32_t *stream_len_ptr = stream_ptr;
    uint32_t stream_len;
 
-   assert(stream_capacity >= 400U);
+   if (stream_capacity < 400U)
+      return 0;
    memset(stream_out, 0, stream_capacity);
 
    /* Reserve 64-bit KMD_STREAM_HDR. */
@@ -2033,6 +2034,17 @@ uint32_t pvr_volcanic_pack_kmd_frag_stream(
       hdr.length = stream_len;
    }
 
+   if (info->has_zls_words) {
+      const uint32_t ext_size = sizeof(uint32_t) + sizeof(info->zls_words);
+      if (stream_capacity - stream_len < ext_size)
+         return 0;
+      pvr_csb_pack (stream_ptr, KMD_STREAM_EXTHDR_FRAG1, hdr) {
+         hdr.has_zls_words = true;
+      }
+      /* The extension is dword-packed; no native u64 alignment is required. */
+      memcpy(stream_ptr + 1, info->zls_words, sizeof(info->zls_words));
+      return stream_len + ext_size;
+   }
    return stream_len;
 }
 

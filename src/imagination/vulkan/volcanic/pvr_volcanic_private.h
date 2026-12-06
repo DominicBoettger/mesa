@@ -279,6 +279,7 @@ struct pvr_volcanic_render_pass_attachment {
 
 struct pvr_volcanic_subpass {
    bool single_color_output;
+   bool ds_multiview_or_resolve;
    uint32_t color_attachment_count;
    uint32_t color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t depth_stencil_attachment;
@@ -517,7 +518,14 @@ struct pvr_volcanic_sub_cmd {
    uint32_t color_store_mask;
    bool depth_clear;
    bool stencil_clear;
+   uint8_t stencil_clear_value;
+   float depth_clear_value;
    VkImageAspectFlags ds_aspects;
+   VkImageAspectFlags ds_load;
+   VkImageAspectFlags ds_store;
+   const struct pvr_image_view *depth_view;
+   const struct pvr_image_view *stencil_view;
+   bool ds_multiview_or_resolve;
    uint32_t clear_value_count;
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;
@@ -591,6 +599,7 @@ struct pvr_volcanic_attachment_state {
    const struct pvr_image_view *view;
    VkClearValue clear;
    bool used;
+   struct pvr_volcanic_sub_cmd *last_ds;
 };
 
 struct pvr_volcanic_cmd_buffer {
@@ -626,7 +635,7 @@ struct pvr_volcanic_cmd_buffer {
    uint32_t subpass_idx;
    VkRect2D render_area;
    struct pvr_volcanic_attachment_state *attachments;
-   const struct pvr_volcanic_sub_cmd *render_sub_cmd;
+   struct pvr_volcanic_sub_cmd *render_sub_cmd;
    const struct pvr_image_view *color_view;
 
    const struct pvr_descriptor_set *compute_desc_sets[PVR_MAX_DESCRIPTOR_SETS];

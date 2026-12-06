@@ -612,9 +612,13 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          sp->single_color_output =
             sp_desc->colorAttachmentCount == 1 && !sp_desc->viewMask &&
             (!sp_desc->pResolveAttachments ||
-             sp_desc->pResolveAttachments[0].attachment == VK_ATTACHMENT_UNUSED) &&
-            (!sp_desc->pDepthStencilAttachment ||
-             sp_desc->pDepthStencilAttachment->attachment == VK_ATTACHMENT_UNUSED);
+             sp_desc->pResolveAttachments[0].attachment == VK_ATTACHMENT_UNUSED);
+         const VkSubpassDescriptionDepthStencilResolve *resolve =
+            vk_find_struct_const(sp_desc->pNext, SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE);
+         sp->ds_multiview_or_resolve = sp_desc->viewMask ||
+            (resolve && resolve->pDepthStencilResolveAttachment &&
+             resolve->pDepthStencilResolveAttachment->attachment != VK_ATTACHMENT_UNUSED &&
+             (resolve->depthResolveMode || resolve->stencilResolveMode));
          sp->color_attachment_count = ccount;
          for (uint32_t c = 0; c < ccount; c++) {
             sp->color_attachments[c] =

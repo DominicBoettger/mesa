@@ -19,7 +19,9 @@
 #include "pvr_debug.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
+#include "pvr_image.h"
 #include "pvr_macros.h"
+#include "util/u_math.h"
 #include "pvr_physical_device.h"
 #include "pvr_queue.h"
 #include "pvr_rt_dataset.h"
@@ -564,6 +566,86 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
    return VK_SUCCESS;
 }
 
+/* CP4A SetupZLSState reads physical allocation dimensions for WORD0,
+ * the render rectangle for WORD1, and linear row pitch in pixels for WORD2.
+ * This stream describes a shared, uncompressed, single-sample D24S8 image.
+ */
+static bool
+pack_d24s8(const struct pvr_volcanic_sub_cmd *sub,
+           struct pvr_volcanic_kmd_frag_stream_info *frag)
+{
+   const struct pvr_image_view *view = sub->depth_view;
+   if (!sub->spm_color_store || !view ||
+       view != sub->stencil_view || sub->ds_multiview_or_resolve ||
+       view->vk.format != VK_FORMAT_D24_UNORM_S8_UINT ||
+       view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D || view->vk.base_mip_level ||
+       view->vk.layer_count != 1 || sub->rt_dataset->layers != 1 ||
+       sub->samples != VK_SAMPLE_COUNT_1_BIT)
+      return false;
+
+   const struct pvr_image *image = pvr_image_view_get_image(view);
+   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+   if (image->vk.format != view->vk.format || image->memlayout != PVR_MEMLAYOUT_LINEAR)
+      return false;
+   const VkImageSubresource resource = {
+      .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .arrayLayer = view->vk.base_array_layer,
+   };
+   VkSubresourceLayout layout;
+   pvr_get_image_subresource_layout(image, &resource, &layout);
+   uint64_t base;
+   /* CP4A passes a raw address. The stream register only encodes bits 4..39. */
+   if (__builtin_add_overflow(image->dev_addr.addr, layout.offset, &base) ||
+       !base || (base & 15) || base >= (UINT64_C(1) << 40) ||
+       layout.arrayPitch > (UINT64_C(1) << 40) - base)
+      return false;
+   const VkRect2D *area = &sub->render_area;
+   uint64_t x_end = (uint64_t)(uint32_t)area->offset.x + area->extent.width;
+   uint64_t y_end = (uint64_t)(uint32_t)area->offset.y + area->extent.height;
+   if (area->offset.x < 0 || area->offset.y < 0 ||
+       !area->extent.width || !area->extent.height ||
+       x_end > MIN2(view->vk.extent.width, UINT16_MAX) ||
+       y_end > MIN2(view->vk.extent.height, UINT16_MAX) ||
+       !layout.rowPitch || layout.rowPitch % 4 || layout.rowPitch / 4 > UINT16_MAX ||
+       !layout.arrayPitch || layout.arrayPitch > UINT32_MAX)
+      return false;
+
+   const struct pvr_volcanic_zls_v2_info info = {
+      .zformat = 1,
+      .zloaden = sub->ds_load & VK_IMAGE_ASPECT_DEPTH_BIT,
+      .sloaden = sub->ds_load & VK_IMAGE_ASPECT_STENCIL_BIT,
+      .zstoreen = sub->ds_store & VK_IMAGE_ASPECT_DEPTH_BIT,
+      .sstoreen = sub->ds_store & VK_IMAGE_ASPECT_STENCIL_BIT,
+      /* SetupZLSState uses floor(log2) of each physical allocation axis. */
+      .size_x_log2 = util_logbase2(plane->physical_extent.width),
+      .size_y_log2 = util_logbase2(plane->physical_extent.height),
+      .min_x = area->offset.x, .max_x = x_end,
+      .min_y = area->offset.y, .max_y = y_end,
+      .stride_pixels = layout.rowPitch / 4,
+   };
+   uint32_t ctl;
+   pvr_volcanic_pack_cr_zls_v2(&info, &ctl, frag->zls_words);
+   /* SetupZLSState 0xa3d64..0xa3da4: NaN and negatives map to zero;
+    * the clamped binary32 input is promoted before rounding to D24.
+    * This store is independent of ZSTORE. Multiplication is exact in
+    * binary64 (two 24-bit significands).
+    */
+   const float depth = sub->depth_clear_value;
+   frag->isp_bgobjdepth = sub->depth_clear && depth > 0.0f
+                             ? (uint32_t)((double)MIN2(depth, 1.0f) * 16777215.0 + 0.5)
+                             : 0;
+   /* CP4A copies the stencil clear byte independently of ENABLEBGTAG.
+    * Only the stencil CLEAR load op supplies this value. */
+   frag->isp_bgobjvals |= sub->stencil_clear_value;
+   frag->has_zls_words = true;
+   frag->isp_zlsctl = ctl;
+   frag->isp_zload_store_base.addr = base;
+   frag->isp_stencil_load_store_base = frag->isp_zload_store_base;
+   frag->zls_stride = layout.arrayPitch;
+   frag->sls_stride = layout.arrayPitch;
+   return true;
+}
+
 static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -673,6 +755,17 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                        "Cannot encode Volcanic geometry stream (%u shared dwords)",
                        sub_cmd->num_shared_regs);
 
+   if (dev_info->quirks.has_laguna_d24s8 && sub_cmd->ds_aspects &&
+       !pack_d24s8(sub_cmd, &frag_info))
+      return vk_device_set_lost(&device->vk, "Unsupported Laguna depth/stencil attachment layout");
+   submit_info.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
+      dev_info,
+      &frag_info,
+      submit_info.fragment.fw_stream,
+      sizeof(submit_info.fragment.fw_stream));
+   if (!submit_info.fragment.fw_stream_len)
+      return vk_errorf(device, VK_ERROR_UNKNOWN, "Volcanic fragment stream exceeds capacity");
+
    submit_info.rt_dataset = rt_dataset->ws_rt_dataset;
    result = vk_sync_create(&device->vk,
                            &device->pdevice->ws->syncobj_type,
@@ -710,11 +803,6 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       if (g4a2_bisect && strcmp(g4a2_bisect, "fs_disable_pixelmerge") == 0)
          submit_info.fragment.flags.disable_pixel_merging = true;
    }
-   submit_info.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
-      dev_info,
-      &frag_info,
-      submit_info.fragment.fw_stream,
-      sizeof(submit_info.fragment.fw_stream));
    submit_info.fragment_pr = submit_info.fragment;
    submit_info.fragment_pr.wait = NULL;
 

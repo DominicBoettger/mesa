@@ -4627,6 +4627,31 @@ pvr_volcanic_account_pout_dwords(unsigned *pout_dwords, VkFormat format)
    *pout_dwords += dwords;
 }
 
+static void
+record_ds_attachment(struct pvr_volcanic_sub_cmd *sub,
+                     const struct pvr_image_view *view,
+                     VkImageAspectFlagBits aspect,
+                     VkAttachmentLoadOp load,
+                     VkAttachmentStoreOp store)
+{
+   if (!view || !(view->vk.aspects & aspect))
+      return;
+
+   sub->ds_aspects |= aspect;
+   if (load == VK_ATTACHMENT_LOAD_OP_LOAD)
+      sub->ds_load |= aspect;
+   if (store == VK_ATTACHMENT_STORE_OP_STORE)
+      sub->ds_store |= aspect;
+
+   if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+      sub->depth_view = view;
+      sub->depth_clear = load == VK_ATTACHMENT_LOAD_OP_CLEAR;
+   } else {
+      sub->stencil_view = view;
+      sub->stencil_clear = load == VK_ATTACHMENT_LOAD_OP_CLEAR;
+   }
+}
+
 static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
 {
    const struct pvr_volcanic_render_pass *pass = cmd->render_pass;
@@ -4639,7 +4664,10 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
 
    sub->render_area = cmd->render_area;
    sub->samples = fb->samples;
-   sub->spm_color_store = sp->single_color_output;
+   sub->spm_color_store = sp->single_color_output &&
+      (sp->depth_stencil_attachment == VK_ATTACHMENT_UNUSED ||
+       cmd->device->pdevice->dev_info.quirks.has_laguna_d24s8);
+   sub->ds_multiview_or_resolve = sp->ds_multiview_or_resolve;
    sub->clear_value_count = sp->color_attachment_count;
    const struct pvr_image_view *color0 = NULL;
    unsigned pout_dwords = 0U;
@@ -4667,13 +4695,22 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
    if (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
       unsigned index = sp->depth_stencil_attachment;
       const struct pvr_volcanic_render_pass_attachment *ds = &pass->attachments[index];
-      if (cmd->attachments[index].view)
-         sub->ds_aspects = cmd->attachments[index].view->vk.aspects;
-      if (!cmd->attachments[index].used) {
-         sub->depth_clear = ds->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
-         sub->stencil_clear = ds->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
-         cmd->attachments[index].used = true;
-      }
+      struct pvr_volcanic_attachment_state *attachment = &cmd->attachments[index];
+      const bool reload = attachment->last_ds != NULL;
+      record_ds_attachment(sub, attachment->view, VK_IMAGE_ASPECT_DEPTH_BIT,
+                           reload ? VK_ATTACHMENT_LOAD_OP_LOAD : ds->load_op,
+                           ds->store_op);
+      record_ds_attachment(sub, attachment->view, VK_IMAGE_ASPECT_STENCIL_BIT,
+                           reload ? VK_ATTACHMENT_LOAD_OP_LOAD : ds->stencil_load_op,
+                           ds->stencil_store_op);
+      if (sub->depth_clear)
+         sub->depth_clear_value = attachment->clear.depthStencil.depth;
+      if (sub->stencil_clear)
+         sub->stencil_clear_value = attachment->clear.depthStencil.stencil & 0xff;
+      if (reload)
+         attachment->last_ds->ds_store |= sub->ds_aspects;
+      attachment->last_ds = sub;
+      attachment->used = true;
    }
    if (fb->rt_dataset)
       p_atomic_inc(&fb->rt_dataset->ref_count);
@@ -4769,18 +4806,24 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       sub_cmd->depth_clear = false;
       sub_cmd->stencil_clear = false;
 
+      const bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
+      const bool suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
       const uint32_t ccount =
          pRenderingInfo->pColorAttachments
             ? MIN2(pRenderingInfo->colorAttachmentCount,
                    PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
             : 0U;
+      const bool has_depth = pRenderingInfo->pDepthAttachment &&
+                             pRenderingInfo->pDepthAttachment->imageView;
+      const bool has_stencil = pRenderingInfo->pStencilAttachment &&
+                               pRenderingInfo->pStencilAttachment->imageView;
       sub_cmd->spm_color_store =
          pRenderingInfo->colorAttachmentCount == 1 && ccount == 1 &&
          pRenderingInfo->pColorAttachments[0].resolveMode == VK_RESOLVE_MODE_NONE &&
-         !(pRenderingInfo->flags & (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT)) &&
          !pRenderingInfo->viewMask &&
-         (!pRenderingInfo->pDepthAttachment || !pRenderingInfo->pDepthAttachment->imageView) &&
-         (!pRenderingInfo->pStencilAttachment || !pRenderingInfo->pStencilAttachment->imageView);
+         ((!resuming && !suspending && !has_depth && !has_stencil) ||
+          (cmd_buffer->device->pdevice->dev_info.quirks.has_laguna_d24s8 &&
+           has_depth && has_stencil));
       sub_cmd->clear_value_count = ccount;
       unsigned pout_dwords = 0U;
       const struct pvr_image_view *color0_iview = NULL;
@@ -4797,27 +4840,32 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                color0_iview = iv;
          }
          sub_cmd->clear_values[i] = att->clearValue;
-         if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         if (!resuming && att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
             sub_cmd->color_clear_mask |= (1U << i);
-         else if (att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+         else if (resuming || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
             sub_cmd->color_load_mask |= (1U << i);
-         if (att->storeOp == VK_ATTACHMENT_STORE_OP_STORE)
+         if (suspending || att->storeOp == VK_ATTACHMENT_STORE_OP_STORE)
             sub_cmd->color_store_mask |= (1U << i);
       }
       sub_cmd->usc_pixel_output_ctrl =
          pvr_volcanic_pack_pixel_output_ctrl(pout_dwords);
-      if (pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView)
-         sub_cmd->ds_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
-      if (pRenderingInfo->pStencilAttachment && pRenderingInfo->pStencilAttachment->imageView)
-         sub_cmd->ds_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
-      if (pRenderingInfo->pDepthAttachment &&
-          pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-         sub_cmd->depth_clear = true;
+      const VkRenderingAttachmentInfo *ds[] = {
+         pRenderingInfo->pDepthAttachment, pRenderingInfo->pStencilAttachment,
+      };
+      sub_cmd->ds_multiview_or_resolve = pRenderingInfo->viewMask != 0;
+      for (unsigned i = 0; i < ARRAY_SIZE(ds); i++) {
+         if (!ds[i] || !ds[i]->imageView)
+            continue;
+         sub_cmd->ds_multiview_or_resolve |= ds[i]->resolveMode != VK_RESOLVE_MODE_NONE;
+         record_ds_attachment(sub_cmd, pvr_image_view_from_handle(ds[i]->imageView),
+                              i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT,
+                              resuming ? VK_ATTACHMENT_LOAD_OP_LOAD : ds[i]->loadOp,
+                              suspending ? VK_ATTACHMENT_STORE_OP_STORE : ds[i]->storeOp);
       }
-      if (pRenderingInfo->pStencilAttachment &&
-          pRenderingInfo->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-         sub_cmd->stencil_clear = true;
-      }
+      if (sub_cmd->depth_clear)
+         sub_cmd->depth_clear_value = ds[0]->clearValue.depthStencil.depth;
+      if (sub_cmd->stencil_clear)
+         sub_cmd->stencil_clear_value = ds[1]->clearValue.depthStencil.stencil & 0xff;
 
       if (!attachment && pRenderingInfo->pDepthAttachment)
          attachment = pvr_image_view_from_handle(pRenderingInfo->pDepthAttachment->imageView);
@@ -5150,7 +5198,7 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
    if (cmd->current_sub_cmd && cmd->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
       return cmd->current_sub_cmd;
 
-   const struct pvr_volcanic_sub_cmd *prev = cmd->render_sub_cmd;
+   struct pvr_volcanic_sub_cmd *prev = cmd->render_sub_cmd;
    if (!prev)
       return NULL;
    struct pvr_volcanic_sub_cmd *sub =
@@ -5160,6 +5208,17 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
    sub->render_area = prev->render_area;
    sub->samples = prev->samples;
    sub->ds_aspects = prev->ds_aspects;
+   sub->ds_load = prev->ds_aspects;
+   sub->ds_store = prev->ds_store;
+   sub->depth_view = prev->depth_view;
+   sub->stencil_view = prev->stencil_view;
+   sub->ds_multiview_or_resolve = prev->ds_multiview_or_resolve;
+   prev->ds_store |= sub->ds_load;
+   if (cmd->render_pass) {
+      unsigned index = cmd->render_pass->subpasses[cmd->subpass_idx].depth_stencil_attachment;
+      if (index != VK_ATTACHMENT_UNUSED)
+         cmd->attachments[index].last_ds = sub;
+   }
    sub->spm_color_store = prev->spm_color_store;
    sub->usc_pixel_output_ctrl = prev->usc_pixel_output_ctrl;
    sub->color_load_mask = cmd->color_view ? 1 : 0;

@@ -218,6 +218,7 @@ static VkResult pvr_drm_get_fw_info(struct pvr_drm_winsys *drm_ws,
 
 /* Private Laguna stream contract ("LGA1"), outside the IMG BRN list. */
 #define PVR_LAGUNA_GEOM_SHARED_REGS 0x4c474131U
+#define PVR_LAGUNA_D24S8 0x4c474132U
 
 static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
                                         struct pvr_device_info *dev_info)
@@ -290,6 +291,10 @@ static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
    dev_info->quirks.has_laguna_geom_shared_regs =
       drm_ws->bvnc == PVR_BVNC_PACK(71, 2, 2448, 1212) &&
       pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_GEOM_SHARED_REGS);
+   /* Optional, per-render extension. Required future revisions must still
+    * pass the supported-musthave check below. */
+   dev_info->quirks.has_laguna_d24s8 = dev_info->quirks.has_laguna_geom_shared_regs &&
+      pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_D24S8);
 
 #define PVR_QUIRK_EXPAND_SET(number)  \
    dev_info->quirks.has_brn##number = \

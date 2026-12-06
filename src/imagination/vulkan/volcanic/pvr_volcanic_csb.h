@@ -346,6 +346,8 @@ struct pvr_volcanic_kmd_frag_stream_info {
    uint32_t event_pixel_pds_data;
    uint32_t zls_stride;
    uint32_t sls_stride;
+   bool has_zls_words;
+   uint64_t zls_words[3];
 };
 
 /* CDM */
