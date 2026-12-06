@@ -40,16 +40,17 @@
 #include "vk_command_pool.h"
 #include "vk_log.h"
 
-struct pvr_rt_dataset *
+static VkResult
 pvr_volcanic_rt_cache_get(struct pvr_device *device,
                           uint32_t width,
-                          uint32_t height)
+                          uint32_t height,
+                          uint32_t samples,
+                          uint32_t layers,
+                          struct pvr_rt_dataset **dataset)
 {
    struct pvr_volcanic_rt_cache_entry *cache =
       &device->volcanic_rt_cache.entries[0];
    struct pvr_rt_dataset *rt = NULL;
-   const uint32_t samples = 1U;
-   const uint32_t layers = 1U;
 
    width = MAX2(width, 1U);
    height = MAX2(height, 1U);
@@ -64,8 +65,10 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
       }
    }
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
-   if (rt)
-      return rt;
+   if (rt) {
+      *dataset = rt;
+      return VK_SUCCESS;
+   }
 
    VkResult res = pvr_volcanic_render_target_dataset_create(device,
                                                             width,
@@ -74,7 +77,7 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
                                                             layers,
                                                             &rt);
    if (res != VK_SUCCESS)
-      return NULL;
+      return res;
 
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
    /* Re-check under lock (another thread may have inserted). */
@@ -85,7 +88,8 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
          p_atomic_inc(&existing->ref_count);
          simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
          pvr_volcanic_render_target_dataset_destroy(rt);
-         return existing;
+         *dataset = existing;
+         return VK_SUCCESS;
       }
    }
    if (device->volcanic_rt_cache.count >= PVR_VOLCANIC_RT_CACHE_MAX) {
@@ -102,7 +106,8 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
    cache[idx].samples = samples;
    cache[idx].layers = layers;
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
-   return rt;
+   *dataset = rt;
+   return VK_SUCCESS;
 }
 
 void pvr_volcanic_rt_cache_fini(struct pvr_device *device)
@@ -2939,7 +2944,10 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    sub_cmd->rt_dataset = rt_dataset;
    sub_cmd->fb_width = width;
    sub_cmd->fb_height = height;
-   sub_cmd->isp_ctl = pvr_volcanic_pack_cr_isp_ctl(0x0004U, 0x7540U);
+   pvr_volcanic_pack_isp_tiles(sub_cmd->usc_pixel_output_ctrl,
+                               sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT,
+                               &sub_cmd->isp_xtp_pipe_enable,
+                               &sub_cmd->isp_ctl);
    /* Opt-in G4-A.2 IPP-stall bisect modes (strictly NO-OP when unset). */
    {
       const char *g4a2_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
@@ -2970,8 +2978,6 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
            strcmp(g4a2_bisect, "eot_no_wop_shipping") == 0))
          fprintf(stderr, "[pvr-volcanic] bisect=%s\n", g4a2_bisect);
    }
-   sub_cmd->isp_xtp_pipe_enable =
-      pvr_volcanic_pack_cr_isp_xtp_pipe_enable(VOLCANIC_CR_ISP_XTP_PIPE_WIDTH_4DW);
 
    struct pvr_volcanic_pbe_info pbe_info = {
       .emptytile = true,
@@ -4665,12 +4671,18 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
 
+   if (cmd_buffer->status != VK_SUCCESS)
+      return;
+
    cmd_buffer->in_render_pass = true;
    struct pvr_volcanic_sub_cmd *sub_cmd =
       pvr_volcanic_cmd_buffer_start_sub_cmd(cmd_buffer,
                                             PVR_SUB_CMD_TYPE_GRAPHICS);
    if (sub_cmd && pRenderingInfo) {
       sub_cmd->render_area = pRenderingInfo->renderArea;
+      /* Attachmentless passes start at 1x; pipeline-driven sample counts for
+       * those passes need to be resolved when recording a draw.
+       */
       sub_cmd->samples = VK_SAMPLE_COUNT_1_BIT;
       sub_cmd->color_clear_mask = 0U;
       sub_cmd->color_load_mask = 0U;
@@ -4685,12 +4697,18 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             : 0U;
       sub_cmd->clear_value_count = ccount;
       unsigned pout_dwords = 0U;
+      const struct pvr_image_view *color0_iview = NULL;
+      const struct pvr_image_view *attachment = NULL;
       for (uint32_t i = 0; i < ccount; i++) {
          const VkRenderingAttachmentInfo *att =
             &pRenderingInfo->pColorAttachments[i];
          if (att->imageView != VK_NULL_HANDLE) {
             VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
             pvr_volcanic_account_pout_dwords(&pout_dwords, iv->vk.format);
+            if (!attachment)
+               attachment = iv;
+            if (i == 0)
+               color0_iview = iv;
          }
          sub_cmd->clear_values[i] = att->clearValue;
          if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
@@ -4711,23 +4729,29 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          sub_cmd->stencil_clear = true;
       }
 
-      const struct pvr_image_view *color0_iview = NULL;
-      if (pRenderingInfo->colorAttachmentCount > 0U &&
-          pRenderingInfo->pColorAttachments &&
-          pRenderingInfo->pColorAttachments[0].imageView != VK_NULL_HANDLE) {
-         VK_FROM_HANDLE(pvr_image_view,
-                        iv,
-                        pRenderingInfo->pColorAttachments[0].imageView);
-         color0_iview = iv;
+      if (!attachment && pRenderingInfo->pDepthAttachment)
+         attachment = pvr_image_view_from_handle(pRenderingInfo->pDepthAttachment->imageView);
+      if (!attachment && pRenderingInfo->pStencilAttachment)
+         attachment = pvr_image_view_from_handle(pRenderingInfo->pStencilAttachment->imageView);
+      if (attachment)
+         sub_cmd->samples = pvr_image_view_get_image(attachment)->vk.samples;
+
+      const uint32_t w = attachment ? attachment->vk.extent.width :
+         pRenderingInfo->renderArea.offset.x + pRenderingInfo->renderArea.extent.width;
+      const uint32_t h = attachment ? attachment->vk.extent.height :
+         pRenderingInfo->renderArea.offset.y + pRenderingInfo->renderArea.extent.height;
+      const uint32_t layers = pRenderingInfo->viewMask ?
+         util_last_bit(pRenderingInfo->viewMask) : pRenderingInfo->layerCount;
+      struct pvr_rt_dataset *rt_dataset;
+      VkResult result = pvr_volcanic_rt_cache_get(cmd_buffer->device, w, h,
+                                                 sub_cmd->samples, layers,
+                                                 &rt_dataset);
+      if (result != VK_SUCCESS) {
+         cmd_buffer->status = result;
+         /* Reset owns the list entry. Skip finalizing the failed pass. */
+         cmd_buffer->current_sub_cmd = NULL;
+         return;
       }
-      uint32_t w = pRenderingInfo->renderArea.extent.width;
-      uint32_t h = pRenderingInfo->renderArea.extent.height;
-      if (color0_iview) {
-         w = color0_iview->vk.extent.width;
-         h = color0_iview->vk.extent.height;
-      }
-      struct pvr_rt_dataset *rt_dataset =
-         pvr_volcanic_rt_cache_get(cmd_buffer->device, w, h);
       pvr_volcanic_setup_render_pass_pbe_isp(cmd_buffer,
                                              sub_cmd,
                                              rt_dataset,

@@ -680,10 +680,6 @@ void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx);
 
 void pvr_volcanic_dump_rt_rgn_headers(const struct pvr_rt_dataset *rt);
 
-struct pvr_rt_dataset *
-pvr_volcanic_rt_cache_get(struct pvr_device *device,
-                          uint32_t width,
-                          uint32_t height);
 void pvr_volcanic_rt_cache_fini(struct pvr_device *device);
 
 VkResult pvr_volcanic_render_target_dataset_create(

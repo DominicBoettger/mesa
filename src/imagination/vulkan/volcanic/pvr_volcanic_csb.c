@@ -2103,6 +2103,25 @@ uint32_t pvr_volcanic_pack_cr_isp_xtp_pipe_enable(uint32_t pipe_width_mode)
    return word;
 }
 
+void pvr_volcanic_pack_isp_tiles(uint32_t pixel_output_ctrl,
+                                 bool multisampled,
+                                 uint32_t *pipe_enable,
+                                 uint32_t *isp_ctl)
+{
+   const unsigned width =
+      pvr_csb_unpack(&pixel_output_ctrl, CR_USC_PIXEL_OUTPUT_CTRL).width;
+   assert(width <= VOLCANIC_CR_ISP_XTP_PIPE_WIDTH_8DW);
+
+   /* CP4A PVRSRVSetupTilesInFlight (0x53500). For the supported 2/4/8
+    * dword output widths, a tile takes at most 16 of the 32 units, so
+    * one tile is always reserved before applying the four-tile limit.
+    */
+   const unsigned units_per_tile = (2U << width) * (multisampled ? 2U : 1U);
+   const unsigned tiles_in_flight = MIN2(4U, 32U / units_per_tile - 1U);
+   *pipe_enable = pvr_volcanic_pack_cr_isp_xtp_pipe_enable(width);
+   *isp_ctl = pvr_volcanic_pack_cr_isp_ctl(tiles_in_flight, 0x7540U);
+}
+
 uint32_t pvr_volcanic_pack_cr_isp_aa(uint32_t mode)
 {
    uint32_t word = 0U;

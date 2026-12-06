@@ -623,6 +623,10 @@ uint32_t pvr_volcanic_pack_cr_isp_ctl(uint16_t tiles_in_flight_pipe_ctl,
                                       uint16_t upass_and_mode_ctl);
 
 uint32_t pvr_volcanic_pack_pixel_output_ctrl(unsigned output_dwords);
+void pvr_volcanic_pack_isp_tiles(uint32_t pixel_output_ctrl,
+                                 bool multisampled,
+                                 uint32_t *pipe_enable,
+                                 uint32_t *isp_ctl);
 uint32_t pvr_volcanic_pack_cr_isp_xtp_pipe_enable(uint32_t pipe_width_mode);
 
 uint32_t pvr_volcanic_pack_cr_isp_aa(uint32_t mode);
