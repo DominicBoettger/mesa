@@ -1214,13 +1214,19 @@ static bool lower_sample_mask_in(nir_builder *b, nir_intrinsic_instr *intr)
 }
 
 static bool
-lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
+lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
    b->cursor = nir_before_instr(&intr->instr);
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_front_face:
       return lower_front_face(b, intr);
+
+   case nir_intrinsic_load_sample_id:
+      if (!*(const bool *)cb_data)
+         return false;
+      nir_def_replace(&intr->def, nir_imm_int(b, 0));
+      return true;
 
    case nir_intrinsic_load_sample_mask_in:
       return lower_sample_mask_in(b, intr);
@@ -1238,14 +1244,14 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
    return false;
 }
 
-bool pco_nir_lower_fs_intrinsics(nir_shader *shader)
+bool pco_nir_lower_fs_intrinsics(nir_shader *shader, bool sample_id_is_zero)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
    return nir_shader_intrinsics_pass(shader,
                                      lower_fs_intr,
                                      nir_metadata_control_flow,
-                                     NULL);
+                                     &sample_id_is_zero);
 }
 
 static bool

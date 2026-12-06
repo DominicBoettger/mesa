@@ -1816,10 +1816,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       data->fs.uses.color_only_discard =
          no_isp_feedback && color_only_discard && nir->info.fs.uses_discard;
 
-      if (!internal && !no_isp_feedback)
+      /* Volcanic records these enables at pipeline creation. Discard or
+       * depth feedback alone doesn't require either alpha operation.
+       */
+      if (!internal && (!is_volcanic || data->fs.uses.alpha_to_coverage))
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
 
-      if (!internal && (!no_isp_feedback || data->fs.uses.alpha_to_one))
+      if (!internal && (!is_volcanic || data->fs.uses.alpha_to_one))
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_one);
 
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
@@ -1834,7 +1837,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
-      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
+      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics, data->fs.sample_id_is_zero);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
       /* If needed, duplicate the point size for xfb prior to it being clamped.
        */
