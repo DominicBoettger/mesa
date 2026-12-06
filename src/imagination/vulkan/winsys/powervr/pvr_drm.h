@@ -91,6 +91,9 @@ struct pvr_drm_winsys {
    struct pvr_winsys_vma *usc_vma;
    struct pvr_winsys_vma *general_vma;
 
+   /* Reservations awaiting release of firmware references to PM storage. */
+   struct pvr_drm_winsys_vma *retired_vmas;
+   struct pvr_drm_winsys_vma *failed_vmas;
    uint32_t vm_context;
 };
 

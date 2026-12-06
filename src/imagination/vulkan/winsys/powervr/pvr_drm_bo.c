@@ -509,14 +509,113 @@ err_out:
    return result;
 }
 
+static void pvr_drm_free_vma(struct pvr_winsys_vma *vma)
+{
+   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(vma->heap->ws);
+   struct pvr_drm_winsys_vma *drm_vma = to_pvr_drm_winsys_vma(vma);
+   const uint64_t carveout_addr = vma->heap->static_data_carveout_addr.addr;
+
+   /* A vma with an existing device mapping should not be freed. */
+   assert(!drm_vma->base.bo);
+
+   /* Check if we are dealing with carveout address range. */
+   if (vma->dev_addr.addr >= carveout_addr &&
+       vma->dev_addr.addr <
+          (carveout_addr + vma->heap->static_data_carveout_size)) {
+      /* For the carveout addresses just decrement the reference count. */
+      p_atomic_dec(&vma->heap->ref_count);
+   } else {
+      /* Free allocated virtual space. */
+      pvr_winsys_helper_heap_free(vma);
+   }
+
+   vk_free(drm_ws->base.alloc, drm_vma);
+}
+
+static int pvr_drm_unmap_vma(struct pvr_winsys_vma *vma)
+{
+   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(vma->heap->ws);
+   struct drm_pvr_ioctl_vm_unmap_args args = {
+      .vm_context_handle = drm_ws->vm_context,
+      .device_addr = vma->dev_addr.addr,
+      .size = vma->mapped_size,
+   };
+
+   return drmIoctl(drm_ws->base.render_fd, DRM_IOCTL_PVR_VM_UNMAP, &args)
+             ? -errno : 0;
+}
+
+static void pvr_drm_retire_vma(struct pvr_drm_winsys *drm_ws,
+                               struct pvr_drm_winsys_vma *vma)
+{
+   /* Retry transient errors on a subsequent heap allocation. Other errors
+    * keep the reservation until VM destruction, without issuing more ioctls.
+    */
+   struct pvr_drm_winsys_vma **list =
+      vma->unmap_error == -EBUSY || vma->unmap_error == -ENOMEM
+         ? &drm_ws->retired_vmas : &drm_ws->failed_vmas;
+   struct pvr_drm_winsys_vma *head;
+
+   do {
+      head = p_atomic_read(list);
+      vma->next_retired = head;
+   } while (p_atomic_cmpxchg_ptr(list, head, vma) != head);
+}
+
+static void pvr_drm_reclaim_vmas(struct pvr_drm_winsys *drm_ws,
+                                 struct pvr_drm_winsys_vma **list,
+                                 bool finishing)
+{
+   if (!p_atomic_read(list))
+      return;
+
+   /* Own this batch while unmapping. Concurrent allocations can use other
+    * addresses and new retirements will be picked up on the next pass.
+    */
+   struct pvr_drm_winsys_vma *vma = p_atomic_xchg(list, NULL);
+   while (vma) {
+      struct pvr_drm_winsys_vma *next = vma->next_retired;
+      vma->unmap_error = finishing ? 0 : pvr_drm_unmap_vma(&vma->base);
+      if (vma->unmap_error) {
+         pvr_drm_retire_vma(drm_ws, vma);
+      } else {
+         pvr_drm_buffer_release(to_pvr_drm_winsys_bo(vma->base.bo));
+         vma->base.bo = NULL;
+         pvr_drm_free_vma(&vma->base);
+      }
+      vma = next;
+   }
+}
+
+void pvr_drm_finish_retired_vmas(struct pvr_drm_winsys *drm_ws)
+{
+   /* VM destruction takes care of any kernel mappings still in use.
+    * This winsys no longer allocates or reuses addresses.
+    */
+   pvr_drm_reclaim_vmas(drm_ws, &drm_ws->retired_vmas, true);
+   pvr_drm_reclaim_vmas(drm_ws, &drm_ws->failed_vmas, true);
+}
+
+void pvr_drm_winsys_heap_free(struct pvr_winsys_vma *vma)
+{
+   if (vma->bo) {
+      pvr_drm_retire_vma(to_pvr_drm_winsys(vma->heap->ws),
+                         to_pvr_drm_winsys_vma(vma));
+   } else {
+      pvr_drm_free_vma(vma);
+   }
+}
+
 VkResult pvr_drm_winsys_heap_alloc(struct pvr_winsys_heap *heap,
                                    uint64_t size,
                                    uint64_t alignment,
                                    struct pvr_winsys_vma **const vma_out)
 {
-   const struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(heap->ws);
+   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(heap->ws);
    struct pvr_drm_winsys_vma *drm_vma;
    VkResult result;
+
+   pvr_drm_reclaim_vmas(drm_ws, &drm_ws->retired_vmas, false);
 
    drm_vma = vk_alloc(drm_ws->base.alloc,
                       sizeof(*drm_vma),
@@ -540,29 +639,6 @@ err_free_vma:
 
 err_out:
    return result;
-}
-
-void pvr_drm_winsys_heap_free(struct pvr_winsys_vma *vma)
-{
-   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(vma->heap->ws);
-   struct pvr_drm_winsys_vma *drm_vma = to_pvr_drm_winsys_vma(vma);
-   const uint64_t carveout_addr = vma->heap->static_data_carveout_addr.addr;
-
-   /* A vma with an existing device mapping should not be freed. */
-   assert(!drm_vma->base.bo);
-
-   /* Check if we are dealing with carveout address range. */
-   if (vma->dev_addr.addr >= carveout_addr &&
-       vma->dev_addr.addr <
-          (carveout_addr + vma->heap->static_data_carveout_size)) {
-      /* For the carveout addresses just decrement the reference count. */
-      p_atomic_dec(&vma->heap->ref_count);
-   } else {
-      /* Free allocated virtual space. */
-      pvr_winsys_helper_heap_free(vma);
-   }
-
-   vk_free(drm_ws->base.alloc, drm_vma);
 }
 
 VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
@@ -630,22 +706,23 @@ void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
    struct pvr_drm_winsys_bo *const drm_bo = to_pvr_drm_winsys_bo(vma->bo);
    struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(vma->bo->ws);
 
-   struct drm_pvr_ioctl_vm_unmap_args args = {
-      .vm_context_handle = drm_ws->vm_context,
-      .device_addr = vma->dev_addr.addr,
-      .size = vma->mapped_size,
-   };
-
-   /* Address should be mapped. */
    assert(vma->bo);
+   int err = pvr_drm_unmap_vma(vma);
+   if (err) {
+      bool protected_pm = drm_ws->base.is_volcanic &&
+                          (drm_bo->flags & DRM_PVR_BO_PM_FW_PROTECT);
+      if (!protected_pm || err != -EBUSY)
+         vk_errorf(NULL, VK_ERROR_UNKNOWN, "Unmap failed (%s)", strerror(-err));
 
-   pvr_ioctlf(drm_ws->base.render_fd,
-              DRM_IOCTL_PVR_VM_UNMAP,
-              &args,
-              VK_ERROR_UNKNOWN,
-              "Unmap failed");
+      /* A submitted job may hold the PM storage past HWRT/freelist destroy.
+       * Keep its VA reserved until unmap succeeds, even on a later error.
+       */
+      if (protected_pm) {
+         to_pvr_drm_winsys_vma(vma)->unmap_error = err;
+         return;
+      }
+   }
 
    pvr_drm_buffer_release(drm_bo);
-
    vma->bo = NULL;
 }

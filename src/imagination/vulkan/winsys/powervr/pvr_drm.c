@@ -146,12 +146,13 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
                                         drm_ws->pds_vma,
                                         drm_ws->usc_vma);
 
-   pvr_drm_finish_heaps(drm_ws);
-
    pvr_ioctl(ws->render_fd,
              DRM_IOCTL_PVR_DESTROY_VM_CONTEXT,
              &destroy_vm_context_args,
              VK_ERROR_UNKNOWN);
+
+   pvr_drm_finish_retired_vmas(drm_ws);
+   pvr_drm_finish_heaps(drm_ws);
 
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);

@@ -47,6 +47,8 @@ struct pvr_drm_winsys_bo {
 
 struct pvr_drm_winsys_vma {
    struct pvr_winsys_vma base;
+   struct pvr_drm_winsys_vma *next_retired;
+   int unmap_error;
 };
 
 /*******************************************
@@ -84,6 +86,7 @@ VkResult pvr_drm_winsys_heap_alloc(struct pvr_winsys_heap *heap,
                                    uint64_t size,
                                    uint64_t alignment,
                                    struct pvr_winsys_vma **vma_out);
+void pvr_drm_finish_retired_vmas(struct pvr_drm_winsys *drm_ws);
 void pvr_drm_winsys_heap_free(struct pvr_winsys_vma *vma);
 
 VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
