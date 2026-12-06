@@ -104,6 +104,9 @@ VkResult pvr_winsys_helper_heap_alloc(struct pvr_winsys_heap *const heap,
     */
    alignment = MAX2(alignment, heap->page_size);
 
+   if (!size || size > UINT64_MAX - (alignment - 1))
+      return vk_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
    size = ALIGN_POT(size, alignment);
    vma.size = size;
 
@@ -121,7 +124,7 @@ VkResult pvr_winsys_helper_heap_alloc(struct pvr_winsys_heap *const heap,
    pthread_mutex_lock(&heap->lock);
    uint64_t addr = 0;
    for (unsigned retry = 0; retry < 64; retry++) {
-      addr = util_vma_heap_alloc(&heap->vma_heap, size, heap->page_size);
+      addr = util_vma_heap_alloc(&heap->vma_heap, size, alignment);
       if (!addr)
          break;
 

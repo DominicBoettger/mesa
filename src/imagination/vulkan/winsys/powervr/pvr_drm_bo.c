@@ -649,11 +649,22 @@ VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
 {
    struct pvr_drm_winsys_bo *const drm_bo = to_pvr_drm_winsys_bo(bo);
    struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(bo->ws);
-   const uint32_t virt_offset = offset & (vma->heap->page_size - 1);
+   const uint64_t page_mask = (uint64_t)vma->heap->page_size - 1;
+   const uint64_t virt_offset = offset & page_mask;
+   const uint64_t phys_page_offset = offset - virt_offset;
+   VkResult result;
+
+   assert(!vma->bo);
+   if (!size || offset >= bo->size)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+   /* Only whole pages that fit in both the VMA and the BO can be mapped. */
+   const uint64_t available = MIN2(vma->size, bo->size - phys_page_offset) & ~page_mask;
+   if (virt_offset >= available || size > available - virt_offset)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
    const uint64_t aligned_virt_size =
       ALIGN_POT(virt_offset + size, vma->heap->page_size);
-   const uint32_t phys_page_offset = offset - virt_offset;
-
    struct drm_pvr_ioctl_vm_map_args args = { .device_addr = vma->dev_addr.addr,
                                              .flags = 0U,
                                              .handle = drm_bo->handle,
@@ -662,25 +673,14 @@ VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
                                              .vm_context_handle =
                                                 drm_ws->vm_context };
 
-   VkResult result;
-
-   /* Address should not be mapped already. */
-   assert(!vma->bo);
-
-   /* Check if bo and vma can accommodate the given size and offset. */
-   if (ALIGN_POT(offset + size, vma->heap->page_size) > bo->size ||
-       aligned_virt_size > vma->size) {
-      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
-   }
-
-   /* Fail closed before DRM_IOCTL_PVR_VM_MAP if the mapping would cross or
-    * land on a 1 GiB PC boundary, which triggers an upstream kernel u32
-    * underflow in pvr_mmu_op_context_create().
+   /* Older kernels use VA + BO offset to size their page tables and include
+    * the exclusive end. Preserve their existing 1 GiB window restriction.
     */
-   const uint64_t map_start = args.device_addr + args.offset;
-   if (((map_start + args.size) >> 30) != (map_start >> 30)) {
+   const uint64_t pc_window = 1ULL << 30;
+   const uint64_t window_offset =
+      (args.device_addr + args.offset) & (pc_window - 1);
+   if (args.size >= pc_window - window_offset)
       return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
-   }
 
    result = pvr_ioctl(drm_ws->base.render_fd,
                       DRM_IOCTL_PVR_VM_MAP,
