@@ -2402,7 +2402,13 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.cull_mode = VK_CULL_MODE_NONE;
          pipeline->graphics.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
       }
+      vk_get_dynamic_graphics_states(pipeline->graphics.dynamic_states,
+                                     info->pDynamicState, &device->vk);
       if (info->pDepthStencilState) {
+         pipeline->graphics.stencil_test_enable = info->pDepthStencilState->stencilTestEnable;
+         pipeline->graphics.stencil_front = info->pDepthStencilState->front;
+         pipeline->graphics.stencil_back = info->pDepthStencilState->back;
+         pipeline->graphics.depth_test_enable = info->pDepthStencilState->depthTestEnable;
          pipeline->graphics.depth_write_enable =
             info->pDepthStencilState->depthWriteEnable;
          pipeline->graphics.depth_compare_op =

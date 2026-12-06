@@ -131,6 +131,10 @@ struct pvr_volcanic_pipeline {
          VkFrontFace front_face;
          bool rasterizer_discard;
          bool depth_bias_enable;
+         BITSET_DECLARE(dynamic_states, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+         bool stencil_test_enable;
+         VkStencilOpState stencil_front, stencil_back;
+         bool depth_test_enable;
          bool depth_write_enable;
          VkCompareOp depth_compare_op;
          bool has_static_viewport;
@@ -513,6 +517,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t color_store_mask;
    bool depth_clear;
    bool stencil_clear;
+   VkImageAspectFlags ds_aspects;
    uint32_t clear_value_count;
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;
@@ -529,7 +534,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t bgnd_usc_words[32];
    uint32_t bgnd_usc_dwords;
    pvr_dev_addr_t bgnd_tex_state_addr;
-   uint32_t last_ppp_words[23];
+   uint32_t last_ppp_words[PVR_VOLCANIC_PPP_SINGLE_VP_MAX_DWORDS];
    uint32_t last_ppp_count;
    uint64_t last_ps_entry[2];
    uint64_t last_ps_entry_va;

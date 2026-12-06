@@ -3649,6 +3649,28 @@ pvr_volcanic_upload_pixel_shader_entry(struct pvr_volcanic_cmd_buffer *cmd_buffe
    return bo;
 }
 
+static struct vk_stencil_test_face_state
+resolve_stencil_face(const BITSET_WORD *dynamic, const VkStencilOpState *pipeline,
+                     const struct vk_stencil_test_face_state *cmd)
+{
+   struct vk_stencil_test_face_state face = {
+      .op = { .fail = pipeline->failOp, .pass = pipeline->passOp,
+              .depth_fail = pipeline->depthFailOp, .compare = pipeline->compareOp },
+      .compare_mask = pipeline->compareMask,
+      .write_mask = pipeline->writeMask,
+      .reference = pipeline->reference,
+   };
+   if (BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_STENCIL_OP))
+      face.op = cmd->op;
+   if (BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK))
+      face.compare_mask = cmd->compare_mask;
+   if (BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK))
+      face.write_mask = cmd->write_mask;
+   if (BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE))
+      face.reference = cmd->reference;
+   return face;
+}
+
 static void pvr_volcanic_emit_dce_draw_common(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    bool indexed,
@@ -3960,26 +3982,50 @@ static void pvr_volcanic_emit_dce_draw_common(
                : 4U);
    const bool sc_inactive =
       (bisect_ppp_only || bisect_fs_no_scissor || bisect_true_no_scissor);
-   const bool stencil_enable =
-      cmd_buffer->draw.framebuffer && cmd_buffer->draw.framebuffer->has_depth_stencil;
+   const BITSET_WORD *dynamic = pipe ? pipe->graphics.dynamic_states : NULL;
+   const bool stencil_enable = pipe && (sub_cmd->ds_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+      (BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE)
+          ? dyn->ds.stencil.test_enable : pipe->graphics.stencil_test_enable);
+   const bool depth_enable = pipe && (sub_cmd->ds_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+      (BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE)
+          ? dyn->ds.depth.test_enable : pipe->graphics.depth_test_enable);
+   const VkCullModeFlags cull = !pipe ? VK_CULL_MODE_NONE :
+      BITSET_TEST(dynamic, MESA_VK_DYNAMIC_RS_CULL_MODE) ? dyn->rs.cull_mode : pipe->graphics.cull_mode;
+   const VkFrontFace winding = !pipe ? VK_FRONT_FACE_COUNTER_CLOCKWISE :
+      BITSET_TEST(dynamic, MESA_VK_DYNAMIC_RS_FRONT_FACE) ? dyn->rs.front_face : pipe->graphics.front_face;
+   struct vk_stencil_test_face_state faces[2];
+   if (stencil_enable) {
+      const struct vk_stencil_test_face_state front =
+         resolve_stencil_face(dynamic, &pipe->graphics.stencil_front, &dyn->ds.stencil.front);
+      const struct vk_stencil_test_face_state back =
+         resolve_stencil_face(dynamic, &pipe->graphics.stencil_back, &dyn->ds.stencil.back);
+      /* Match the ISP side selection used by the PVR graphics path. */
+      faces[0] = (cull & VK_CULL_MODE_BACK_BIT) ? front :
+                 (cull & VK_CULL_MODE_FRONT_BIT) ? back :
+                 winding == VK_FRONT_FACE_COUNTER_CLOCKWISE ? back : front;
+      faces[1] = cull ? faces[0] :
+                 winding == VK_FRONT_FACE_COUNTER_CLOCKWISE ? front : back;
+   }
    const struct pvr_volcanic_ppp_single_vp_info ppp_info = {
       .dce_scissor_active = !sc_inactive,
       .upass = (bisect_ppp_upass_ff || bisect_ppp_mode_words) ? 0xFFU : 0U,
-      .two_sided = false,
       .db_enable = bisect_true_no_scissor
                       ? false
                       : (pipe ? pipe->graphics.depth_bias_enable : false),
       .sc_enable = !sc_inactive,
       .omit_stream_out_program = bisect_no_so_cam,
       .stream0_ta_output_zero = bisect_so0_zero || (pipe && pipe->graphics.rasterizer_discard),
-      .stencil_test_enable = stencil_enable,
+      .stencil_faces = stencil_enable ? faces : NULL,
       .objtype = VOLCANIC_TA_OBJTYPE_TRIANGLE,
       .passtype = (pipe && pipe->graphics.is_translucent)
                      ? VOLCANIC_TA_PASSTYPE_TRANSLUCENT
                      : VOLCANIC_TA_PASSTYPE_OPAQUE,
       .tag_write_disable = bisect_tagwrite_disable,
-      .depth_write_disable = pipe ? !pipe->graphics.depth_write_enable : true,
-      .depth_cmp_mode = VOLCANIC_TA_CMPMODE_ALWAYS,
+      .depth_write_disable = !depth_enable || !(BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE)
+         ? dyn->ds.depth.write_enable : pipe->graphics.depth_write_enable),
+      .depth_cmp_mode = !depth_enable ? VOLCANIC_TA_CMPMODE_ALWAYS :
+         BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP)
+            ? dyn->ds.depth.compare_op : pipe->graphics.depth_compare_op,
       .point_line_width = 15U,
       .stencil_ref = 0U,
       .pds_data_addr = fs_tex_pds_data_off,
@@ -4009,17 +4055,13 @@ static void pvr_volcanic_emit_dce_draw_common(
           vs_vtxouts > 4U),
       .rhw_pres = true,
       .unclamped_z_pres = pipe && pipe->graphics.fs_uses_z,
-      .winding_ccw =
-         pipe ? (pipe->graphics.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE)
-              : true,
+      .winding_ccw = winding == VK_FRONT_FACE_COUNTER_CLOCKWISE,
       .pres_prim_id_mode = (bisect_ppp_prim_id || bisect_ppp_mode_words),
       .clip_mode = true,
       .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1,
-      .cullmode = pipe ? pvr_volcanic_ta_cullmode(pipe->graphics.cull_mode,
-                                                  pipe->graphics.front_face)
-                       : VOLCANIC_TA_CULLMODE_NO_CULLING,
+      .cullmode = pvr_volcanic_ta_cullmode(cull, winding),
    };
-   uint32_t ppp_words[23] = { 0 };
+   uint32_t ppp_words[PVR_VOLCANIC_PPP_SINGLE_VP_MAX_DWORDS] = { 0 };
    uint32_t ppp_count =
       pvr_volcanic_pack_ppp_single_viewport_state(&ppp_info,
                                                   ppp_words,
@@ -4029,9 +4071,10 @@ static void pvr_volcanic_emit_dce_draw_common(
        * exercises pres_pds_data_addr; no-op when env var unset.
        */
       struct pvr_volcanic_ppp_single_vp_info forced = ppp_info;
-      forced.stencil_test_enable = true;
+      forced.stencil_faces = NULL;
+      forced.emit_legacy_stencil_word = true;
       forced.pds_data_addr = PVR_DEV_ADDR(16U);
-      uint32_t forced_words[23] = { 0 };
+      uint32_t forced_words[PVR_VOLCANIC_PPP_SINGLE_VP_MAX_DWORDS] = { 0 };
       const uint32_t forced_count =
          pvr_volcanic_pack_ppp_single_viewport_state(&forced,
                                                      forced_words,
@@ -4039,7 +4082,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       assert(forced_count == 23U);
       forced_words[4] = 0U;
       assert(forced_words[0] == 0x00ff0d87U);
-      memcpy(ppp_words, forced_words, sizeof(forced_words));
+      memcpy(ppp_words, forced_words, forced_count * sizeof(*ppp_words));
       ppp_count = forced_count;
    }
    memcpy(sub_cmd->last_ppp_words, ppp_words, ppp_count * sizeof(uint32_t));
@@ -4624,6 +4667,8 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
    if (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
       unsigned index = sp->depth_stencil_attachment;
       const struct pvr_volcanic_render_pass_attachment *ds = &pass->attachments[index];
+      if (cmd->attachments[index].view)
+         sub->ds_aspects = cmd->attachments[index].view->vk.aspects;
       if (!cmd->attachments[index].used) {
          sub->depth_clear = ds->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
          sub->stencil_clear = ds->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -4761,6 +4806,10 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       }
       sub_cmd->usc_pixel_output_ctrl =
          pvr_volcanic_pack_pixel_output_ctrl(pout_dwords);
+      if (pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView)
+         sub_cmd->ds_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (pRenderingInfo->pStencilAttachment && pRenderingInfo->pStencilAttachment->imageView)
+         sub_cmd->ds_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
       if (pRenderingInfo->pDepthAttachment &&
           pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
          sub_cmd->depth_clear = true;
@@ -5110,6 +5159,7 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
       return NULL;
    sub->render_area = prev->render_area;
    sub->samples = prev->samples;
+   sub->ds_aspects = prev->ds_aspects;
    sub->spm_color_store = prev->spm_color_store;
    sub->usc_pixel_output_ctrl = prev->usc_pixel_output_ctrl;
    sub->color_load_mask = cmd->color_view ? 1 : 0;
@@ -5539,87 +5589,102 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    if (fb_w == 0U || fb_h == 0U)
       return;
 
-   /* Find the last color attachment 0 clear (depth/stencil and MRT > 0 are
-    * currently ignored rather than crashing).
-    */
    const VkClearAttachment *color0_att = NULL;
-   for (uint32_t a = 0U; a < attachmentCount; a++) {
-      if ((pAttachments[a].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0U &&
-          pAttachments[a].colorAttachment == 0U) {
-         color0_att = &pAttachments[a];
+   const VkClearAttachment *depth_att = NULL;
+   const VkClearAttachment *stencil_att = NULL;
+   for (uint32_t a = 0; a < attachmentCount; a++) {
+      const VkClearAttachment *att = &pAttachments[a];
+      if ((att->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) && att->colorAttachment == 0 &&
+          sub_cmd->color_format != VK_FORMAT_UNDEFINED)
+         color0_att = att;
+      if (att->aspectMask & sub_cmd->ds_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+         depth_att = att;
+      if (att->aspectMask & sub_cmd->ds_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+         stencil_att = att;
+   }
+   if (!color0_att && !depth_att && !stencil_att)
+      return;
+
+   /* The current clear draw addresses slice zero. */
+   if (depth_att || stencil_att) {
+      for (uint32_t r = 0; r < rectCount; r++) {
+         if (pRects[r].baseArrayLayer || pRects[r].layerCount != 1 ||
+             (sub_cmd->rt_dataset && sub_cmd->rt_dataset->layers > 1)) {
+            cmd_buffer->status = VK_ERROR_FEATURE_NOT_PRESENT;
+            return;
+         }
       }
    }
-   if (!color0_att || sub_cmd->color_format == VK_FORMAT_UNDEFINED)
-      return;
 
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
-   uint32_t fs_usc[32];
-   const uint32_t fs_usc_dw = pvr_volcanic_build_bgnd_clear_usc(
-      sub_cmd->color_format, color0_att->clearValue.color, fs_usc);
-   struct pvr_suballoc_bo *fs_usc_bo = NULL;
-   VkResult res = pvr_gpu_upload_usc(device,
-                                     fs_usc,
-                                     fs_usc_dw * sizeof(uint32_t),
-                                     cache_line_size,
-                                     &fs_usc_bo);
-   if (res != VK_SUCCESS) {
-      cmd_buffer->status = res;
-      return;
+   VkResult res;
+   uint32_t shader_table_index = 0;
+   if (color0_att) {
+      uint32_t fs_usc[32];
+      const uint32_t fs_usc_dw = pvr_volcanic_build_bgnd_clear_usc(
+         sub_cmd->color_format, color0_att->clearValue.color, fs_usc);
+      struct pvr_suballoc_bo *fs_usc_bo = NULL;
+      res = pvr_gpu_upload_usc(device, fs_usc, fs_usc_dw * sizeof(uint32_t),
+                               cache_line_size, &fs_usc_bo);
+      if (res != VK_SUCCESS) {
+         cmd_buffer->status = res;
+         return;
+      }
+      list_addtail(&fs_usc_bo->link, &cmd_buffer->suballoc_bo_list);
+
+      const pvr_dev_addr_t fs_exec_off = PVR_DEV_ADDR(
+         fs_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
+      struct pvr_volcanic_compute_pds_prog fs_pds = { 0 };
+      pvr_volcanic_emit_fragment_pds(fs_exec_off, 2U, false, &fs_pds);
+      assert(fs_pds.data_size_dw == 3U && fs_pds.code_size_dw == 1U);
+
+      uint32_t fs_blob[9] = { 0 };
+      fs_blob[0] = fs_pds.data[0];
+      fs_blob[1] = fs_pds.data[1];
+      fs_blob[2] = fs_pds.data[2];
+      fs_blob[8] = fs_pds.code[0];
+      struct pvr_pds_upload fs_up = { 0 };
+      res = pvr_gpu_upload_pds(device,
+                               fs_blob,
+                               ARRAY_SIZE(fs_blob),
+                               16U,
+                               NULL,
+                               0U,
+                               0U,
+                               16U,
+                               &fs_up);
+      if (res != VK_SUCCESS) {
+         cmd_buffer->status = res;
+         return;
+      }
+      list_addtail(&fs_up.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
+
+      uint64_t ps_entry[2] = { 0 };
+      pvr_volcanic_pack_pixel_shader_table_entry_ex(
+         PVR_DEV_ADDR(fs_up.data_offset),
+         PVR_DEV_ADDR(0U),
+         PVR_DEV_ADDR(0U),
+         0U,
+         0U,
+         0U,
+         0U,
+         false,
+         ps_entry);
+      struct pvr_suballoc_bo *ps_tbl_bo =
+         pvr_volcanic_upload_pixel_shader_entry(cmd_buffer, ps_entry);
+      if (!ps_tbl_bo)
+         return;
+      shader_table_index =
+         (ps_tbl_bo->dev_addr.addr - device->heaps.pds_indirect_heap->base_addr.addr) / 16;
    }
-   list_addtail(&fs_usc_bo->link, &cmd_buffer->suballoc_bo_list);
-
-   const pvr_dev_addr_t fs_exec_off = PVR_DEV_ADDR(
-      fs_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
-   struct pvr_volcanic_compute_pds_prog fs_pds = { 0 };
-   pvr_volcanic_emit_fragment_pds(fs_exec_off, 2U, false, &fs_pds);
-   assert(fs_pds.data_size_dw == 3U && fs_pds.code_size_dw == 1U);
-
-   uint32_t fs_blob[9] = { 0 };
-   fs_blob[0] = fs_pds.data[0];
-   fs_blob[1] = fs_pds.data[1];
-   fs_blob[2] = fs_pds.data[2];
-   fs_blob[8] = fs_pds.code[0];
-   struct pvr_pds_upload fs_up = { 0 };
-   res = pvr_gpu_upload_pds(device,
-                            fs_blob,
-                            ARRAY_SIZE(fs_blob),
-                            16U,
-                            NULL,
-                            0U,
-                            0U,
-                            16U,
-                            &fs_up);
-   if (res != VK_SUCCESS) {
-      cmd_buffer->status = res;
-      return;
-   }
-   list_addtail(&fs_up.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
-
-   uint64_t ps_entry[2] = { 0 };
-   pvr_volcanic_pack_pixel_shader_table_entry_ex(
-      PVR_DEV_ADDR(fs_up.data_offset),
-      PVR_DEV_ADDR(0U),
-      PVR_DEV_ADDR(0U),
-      0U,
-      0U,
-      0U,
-      0U,
-      false,
-      ps_entry);
-   struct pvr_suballoc_bo *ps_tbl_bo =
-      pvr_volcanic_upload_pixel_shader_entry(cmd_buffer, ps_entry);
-   if (!ps_tbl_bo)
-      return;
-   const uint32_t shader_table_index =
-      (ps_tbl_bo->dev_addr.addr - device->heaps.pds_indirect_heap->base_addr.addr) / 16;
-
 
    /* 2. Upload fullscreen clip-space triangle VBO + pass-through VS USC + VBO PDS. */
-   static const float fs_tri[12] = {
-      -1.0f, -1.0f, 0.0f, 1.0f,
-       3.0f, -1.0f, 0.0f, 1.0f,
-      -1.0f,  3.0f, 0.0f, 1.0f,
+   const float z = depth_att ? depth_att->clearValue.depthStencil.depth : 0.0f;
+   const float fs_tri[12] = {
+      -1.0f, -1.0f, z, 1.0f,
+       3.0f, -1.0f, z, 1.0f,
+      -1.0f,  3.0f, z, 1.0f,
    };
    pvr_dev_addr_t vbo_addr = PVR_DEV_ADDR_INVALID;
    if (!pvr_volcanic_cmd_upload(cmd_buffer, sizeof(fs_tri), 16U, fs_tri, &vbo_addr))
@@ -5666,19 +5731,25 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    list_addtail(&vs_up.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
 
    /* 3. Pack PPP state (opaque, no blend, no cull, full-fb viewport) + DCE draw. */
-   const bool stencil_enable =
-      cmd_buffer->draw.framebuffer && cmd_buffer->draw.framebuffer->has_depth_stencil;
+   struct vk_stencil_test_face_state faces[2];
+   if (stencil_att) {
+      faces[0] = (struct vk_stencil_test_face_state) {
+         .op = { .compare = VK_COMPARE_OP_ALWAYS, .pass = VK_STENCIL_OP_REPLACE },
+         .compare_mask = 0xff, .write_mask = 0xff,
+         .reference = stencil_att->clearValue.depthStencil.stencil,
+      };
+      faces[1] = faces[0];
+   }
    const struct pvr_volcanic_ppp_single_vp_info ppp_info = {
       .dce_scissor_active = true,
       .upass = 0U,
-      .two_sided = false,
       .db_enable = false,
       .sc_enable = true,
-      .stencil_test_enable = stencil_enable,
+      .stencil_faces = stencil_att ? faces : NULL,
       .objtype = VOLCANIC_TA_OBJTYPE_TRIANGLE,
       .passtype = VOLCANIC_TA_PASSTYPE_OPAQUE,
-      .tag_write_disable = false,
-      .depth_write_disable = true,
+      .tag_write_disable = !color0_att,
+      .depth_write_disable = !depth_att,
       .depth_cmp_mode = VOLCANIC_TA_CMPMODE_ALWAYS,
       .point_line_width = 15U,
       .stencil_ref = 0U,
@@ -5712,7 +5783,7 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1,
       .cullmode = VOLCANIC_TA_CULLMODE_NO_CULLING,
    };
-   uint32_t ppp_words[23] = { 0 };
+   uint32_t ppp_words[PVR_VOLCANIC_PPP_SINGLE_VP_MAX_DWORDS] = { 0 };
    const uint32_t ppp_count =
       pvr_volcanic_pack_ppp_single_viewport_state(&ppp_info,
                                                   ppp_words,
@@ -5811,7 +5882,7 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
          1U, VOLCANIC_DCE_SCISSOR_TABLE_VIEWPORT_CLIP);
       dst[q++] = pvr_volcanic_pack_dce_scissor_rect(
          sc_min_x, sc_max_x, sc_min_y, sc_max_y);
-      dst[q++] = pvr_volcanic_pack_dce_sample_mask(0x1U);
+      dst[q++] = pvr_volcanic_pack_dce_sample_mask(BITFIELD_MASK(sub_cmd->samples));
       dst[q++] = pvr_volcanic_pack_dce_scissor_dbias_emit(1U, true, true);
       dst[q++] = pvr_volcanic_pack_dce_ppp_state_update(ppp_addr, ppp_count);
       memcpy(&dst[q], vs_qws, sizeof(vs_qws));

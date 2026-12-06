@@ -5,6 +5,7 @@
  */
 
 #include "pvr_volcanic_csb.h"
+#include "vk_graphics_state.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -1508,6 +1509,21 @@ uint64_t pvr_volcanic_pack_dce_barrier(void)
    return word;
 }
 
+/* Vulkan compare and stencil operation values match Volcanic TA_STATE_ISPB. */
+static uint32_t pack_stencil_ops(const struct vk_stencil_test_face_state *face)
+{
+   uint32_t word;
+   pvr_csb_pack (&word, TA_STATE_ISPB, ispb) {
+      ispb.scmpmode = face->op.compare;
+      ispb.sop1 = face->op.fail;
+      ispb.sop2 = face->op.depth_fail;
+      ispb.sop3 = face->op.pass;
+      ispb.scmpmask = face->compare_mask;
+      ispb.swmask = face->write_mask;
+   }
+   return word;
+}
+
 uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
    const struct pvr_volcanic_ppp_single_vp_info *info,
    uint32_t *dwords_out,
@@ -1515,10 +1531,15 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
 {
    uint32_t idx = 0U;
    const bool has_pds_data = info->pds_data_addr.addr != 0U;
-   const bool stencil = info->stencil_test_enable;
+   const struct vk_stencil_test_face_state *faces = info->stencil_faces;
+   const bool stencil = faces || info->emit_legacy_stencil_word;
+   const uint32_t front_ops = faces ? pack_stencil_ops(&faces[0]) : 0;
+   const uint32_t back_ops = faces ? pack_stencil_ops(&faces[1]) : 0;
+   const bool two_sided = faces && (front_ops != back_ops ||
+                                     faces[0].reference != faces[1].reference);
    const uint32_t ppp_dword_count =
       (has_pds_data ? 23U : 22U) - (stencil ? 0U : 1U) -
-      (info->omit_stream_out_program ? 2U : 0U);
+      (info->omit_stream_out_program ? 2U : 0U) + (two_sided ? 2U : 0U);
    assert(dword_capacity >= ppp_dword_count);
 
    /* Volcanic single-viewport PPP header: 0x00ff0d87 (23 dw with texture/uniform
@@ -1532,6 +1553,8 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
       hdr.pres_ispctl = true;
       hdr.pres_ispctl_fa = true;
       hdr.pres_ispctl_fb = stencil;
+      hdr.pres_ispctl_ba = two_sided;
+      hdr.pres_ispctl_bb = two_sided;
       hdr.pres_pds_data_addr = has_pds_data;
       hdr.pres_pds_shader_table_fsr = true;
       hdr.pres_region_clip = true;
@@ -1550,12 +1573,13 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
    pvr_csb_pack (&dwords_out[idx++], TA_STATE_ISPCTL, ispctl) {
       ispctl.dce_scissor_active = info->dce_scissor_active;
       ispctl.upass = info->upass;
-      ispctl.two_sided = info->two_sided;
-      ispctl.bpres = false;
+      ispctl.two_sided = two_sided;
+      ispctl.bpres = faces != NULL;
       ispctl.dbenable = info->db_enable;
       ispctl.scenable = info->sc_enable;
    }
 
+   const unsigned front_a = idx;
    pvr_csb_pack (&dwords_out[idx++], TA_STATE_ISPA, ispa) {
       ispa.objtype = info->objtype;
       ispa.passtype = info->passtype;
@@ -1563,13 +1587,20 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
       ispa.dwritedisable = info->depth_write_disable;
       ispa.dcmpmode = info->depth_cmp_mode;
       ispa.pointlinewidth = info->point_line_width;
-      ispa.sref = info->stencil_ref;
+      ispa.sref = faces ? faces[0].reference : info->stencil_ref;
    }
 
    /* Stencil disabled: omit ISPB entirely (scmpmask=swmask=0 would emit
     * 0x0e000000; never emit 0x0e00ffff masks on a stencil-less pass).
     */
-   if (stencil) {
+   if (faces) {
+      dwords_out[idx++] = front_ops;
+      if (two_sided) {
+         /* SREF occupies the low byte. All other ISPA fields are shared. */
+         dwords_out[idx++] = (dwords_out[front_a] & ~0xffU) | faces[1].reference;
+         dwords_out[idx++] = back_ops;
+      }
+   } else if (info->emit_legacy_stencil_word) {
       pvr_csb_pack (&dwords_out[idx++], TA_STATE_ISPB, ispb) {
          ispb.scmpmode = VOLCANIC_TA_CMPMODE_ALWAYS;
          ispb.sop1 = VOLCANIC_TA_ISPB_STENCILOP_KEEP;

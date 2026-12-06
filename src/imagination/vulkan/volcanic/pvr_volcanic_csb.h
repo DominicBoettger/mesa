@@ -226,13 +226,18 @@ struct pvr_volcanic_dce_indexed_draw_data {
    uint32_t first_instance;
 };
 
+struct vk_stencil_test_face_state;
+
+/* Two ISP sides add two words to the textured, single-viewport packet. */
+#define PVR_VOLCANIC_PPP_SINGLE_VP_MAX_DWORDS 25U
+
 struct pvr_volcanic_ppp_single_vp_info {
    bool dce_scissor_active;
    uint32_t upass;
-   bool two_sided;
+   const struct vk_stencil_test_face_state *stencil_faces; /* HW sides A/B. */
    bool db_enable;
    bool sc_enable;
-   bool stencil_test_enable;
+   bool emit_legacy_stencil_word;
    uint32_t objtype;
    uint32_t passtype;
    bool tag_write_disable;

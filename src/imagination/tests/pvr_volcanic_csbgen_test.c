@@ -16,6 +16,7 @@
 #include "pvr_csb.h"
 #include "util/u_math.h"
 #include "pvr_device_info.h"
+#include "vk_graphics_state.h"
 #include "pvr_formats.h"
 #include "volcanic/pvr_volcanic_csb.h"
 
@@ -896,7 +897,7 @@ int main(void)
       .dce_scissor_active = true,
       .upass = 0U,
       .sc_enable = true,
-      .stencil_test_enable = true,
+      .emit_legacy_stencil_word = true,
       .objtype = VOLCANIC_TA_OBJTYPE_TRIANGLE,
       .passtype = VOLCANIC_TA_PASSTYPE_OPAQUE,
       .depth_write_disable = true,
@@ -942,6 +943,33 @@ int main(void)
    assert(pds_u.pds_data_addr.addr == UINT64_C(0x3000));
    assert(fsr_u.shader_table_index == 42U &&
           fsr_u.fsr_width_log2 == VOLCANIC_TA_FSR_SIZE_2PX);
+   /* Hyprland uses EQUAL/ref 1 with all writes masked. A clear uses
+    * ALWAYS/REPLACE. Verify the ISPA/ISPB words and both packet lengths.
+    */
+   struct vk_stencil_test_face_state faces[2] = {
+      { .op.compare = VK_COMPARE_OP_EQUAL, .reference = 1, .compare_mask = 0xff },
+   };
+   faces[1] = faces[0];
+   struct pvr_volcanic_ppp_single_vp_info stencil_info = ppp_info;
+   stencil_info.stencil_faces = faces;
+   uint32_t stencil_words[PVR_VOLCANIC_PPP_SINGLE_VP_MAX_DWORDS];
+   uint32_t len = pvr_volcanic_pack_ppp_single_viewport_state(
+      &stencil_info, stencil_words, ARRAY_SIZE(stencil_words));
+   assert(len == 23 && stencil_words[0] == ppp_words[0]);
+   assert(stencil_words[1] == (ppp_words[1] | (1U << 18)));
+   assert((stencil_words[2] & 0xff) == 1 && stencil_words[3] == 0x0400ff00);
+   faces[1].reference = 0xa5;
+   faces[1].write_mask = 0xff;
+   faces[1].op.compare = VK_COMPARE_OP_ALWAYS;
+   faces[1].op.pass = VK_STENCIL_OP_REPLACE;
+   len = pvr_volcanic_pack_ppp_single_viewport_state(
+      &stencil_info, stencil_words, ARRAY_SIZE(stencil_words));
+   assert(len == 25 && stencil_words[0] == (ppp_words[0] | 0x18));
+   assert(stencil_words[1] == (ppp_words[1] | (3U << 18)));
+   assert(stencil_words[4] == ((stencil_words[2] & ~0xffU) | 0xa5));
+   assert(stencil_words[5] == 0x0e02ffff);
+   assert(!memcmp(stencil_words + 6, ppp_words + 4, 19 * sizeof(uint32_t)));
+
    /* G4-A triangle (coeffs=0): FSR bit 31 must be 0. */
    assert(!fsr_u.coeff_prog_present);
    assert((ppp_words[5] & 0x80000000U) == 0U);
@@ -1008,7 +1036,7 @@ int main(void)
 
    /* Stencil disabled: pres_ispctl_fb=0, ISPB omitted -> 21 dw, 0x00ff0d03. */
    struct pvr_volcanic_ppp_single_vp_info ppp_nostencil_info = ppp_notex_info;
-   ppp_nostencil_info.stencil_test_enable = false;
+   ppp_nostencil_info.emit_legacy_stencil_word = false;
    uint32_t ppp_nostencil_words[23] = { 0 };
    uint32_t ppp_nostencil_len = pvr_volcanic_pack_ppp_single_viewport_state(
       &ppp_nostencil_info, ppp_nostencil_words, ARRAY_SIZE(ppp_nostencil_words));
