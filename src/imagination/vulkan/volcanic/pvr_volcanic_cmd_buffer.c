@@ -3143,9 +3143,27 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       }
    }
 
-   /* Packet 54 §3: LOAD_OP_LOAD BGND texture-load path. */
-   if ((sub_cmd->color_clear_mask & 1U) == 0U &&
-       (sub_cmd->color_load_mask & 1U) != 0U && color0_iview) {
+   /* A partial render stores these tiles into the color attachment. On
+    * resume, reload its texels even if the pass originally cleared or
+    * discarded them. Only single-view, single-sample UNORM uses this
+    * direct store/reload path; other cases need their own SPM state.
+    */
+   sub_cmd->spm_color_store =
+      sub_cmd->spm_color_store &&
+      device->pdevice->dev_info.quirks.has_laguna_geom_shared_regs &&
+      sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT && sub_cmd->color_store_mask == 1 &&
+      rt_dataset && rt_dataset->layers == 1 && color0_iview &&
+      color0_iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
+      color0_iview->vk.base_mip_level == 0 &&
+      (color0_iview->vk.format == VK_FORMAT_B8G8R8A8_UNORM ||
+       color0_iview->vk.format == VK_FORMAT_R8G8B8A8_UNORM);
+   /* DONT_CARE permits loading the existing contents. Use a valid normal
+    * bank too, so both banks can run with the background tag enabled.
+    */
+   const bool normal_load = !(sub_cmd->color_clear_mask & 1U) &&
+                            ((sub_cmd->color_load_mask & 1U) || sub_cmd->spm_color_store);
+   if (cmd_buffer->status == VK_SUCCESS && color0_iview &&
+       (normal_load || sub_cmd->spm_color_store)) {
       if (!device->heaps.texture_state_heap) {
          cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
@@ -3206,7 +3224,8 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
                                      16U,
                                      sh,
                                      &sh_addr)) {
-            sub_cmd->bgnd_tex_state_addr = tex_addr;
+            if (normal_load)
+               sub_cmd->bgnd_tex_state_addr = tex_addr;
             struct pvr_volcanic_compute_pds_prog bgnd_tex_pds = { 0 };
             pvr_volcanic_emit_sh_dma_pds(sh_addr, 8U, &bgnd_tex_pds);
             struct pvr_pds_upload tex_up = { 0 };
@@ -3222,12 +3241,19 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
             if (res == VK_SUCCESS) {
                list_addtail(&tex_up.pvr_bo->link,
                             &cmd_buffer->suballoc_bo_list);
-               sub_cmd->bgnd_usc_dwords = pvr_volcanic_build_bgnd_load_usc(
-                  bytes, raw, sub_cmd->bgnd_usc_words);
+               uint32_t usc_words[32];
+               const uint32_t usc_dwords =
+                  pvr_volcanic_build_bgnd_load_usc(bytes, raw, usc_words);
+               if (normal_load) {
+                  sub_cmd->bgnd_usc_dwords = usc_dwords;
+                  memcpy(sub_cmd->bgnd_usc_words,
+                         usc_words,
+                         usc_dwords * sizeof(*usc_words));
+               }
                struct pvr_suballoc_bo *bgnd_usc_bo = NULL;
                res = pvr_gpu_upload_usc(device,
-                                        sub_cmd->bgnd_usc_words,
-                                        sub_cmd->bgnd_usc_dwords * sizeof(uint32_t),
+                                        usc_words,
+                                        usc_dwords * sizeof(*usc_words),
                                         cache_line_size,
                                         &bgnd_usc_bo);
                if (res == VK_SUCCESS) {
@@ -3244,7 +3270,8 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
                   bgnd_blob[1] = bgnd_pds.data[1];
                   bgnd_blob[2] = bgnd_pds.data[2];
                   bgnd_blob[8] = bgnd_pds.code[0];
-                  memcpy(sub_cmd->bgnd_pds_blob, bgnd_blob, sizeof(bgnd_blob));
+                  if (normal_load)
+                     memcpy(sub_cmd->bgnd_pds_blob, bgnd_blob, sizeof(bgnd_blob));
                   struct pvr_pds_upload bgnd_up = { 0 };
                   res = pvr_gpu_upload_pds(device,
                                            bgnd_blob,
@@ -3265,7 +3292,11 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
                         32U,
                         0U,
                         bgnd_tex_pds.data_size_dw,
-                        sub_cmd->pds_bgnd);
+                        normal_load ? sub_cmd->pds_bgnd : sub_cmd->spm_bgnd);
+                     if (normal_load && sub_cmd->spm_color_store)
+                        memcpy(sub_cmd->spm_bgnd,
+                               sub_cmd->pds_bgnd,
+                               sizeof(sub_cmd->spm_bgnd));
                   } else {
                      cmd_buffer->status = res;
                   }
@@ -4565,6 +4596,7 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
 
    sub->render_area = cmd->render_area;
    sub->samples = fb->samples;
+   sub->spm_color_store = sp->single_color_output;
    sub->clear_value_count = sp->color_attachment_count;
    const struct pvr_image_view *color0 = NULL;
    unsigned pout_dwords = 0U;
@@ -4697,6 +4729,13 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             ? MIN2(pRenderingInfo->colorAttachmentCount,
                    PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
             : 0U;
+      sub_cmd->spm_color_store =
+         pRenderingInfo->colorAttachmentCount == 1 && ccount == 1 &&
+         pRenderingInfo->pColorAttachments[0].resolveMode == VK_RESOLVE_MODE_NONE &&
+         !(pRenderingInfo->flags & (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT)) &&
+         !pRenderingInfo->viewMask &&
+         (!pRenderingInfo->pDepthAttachment || !pRenderingInfo->pDepthAttachment->imageView) &&
+         (!pRenderingInfo->pStencilAttachment || !pRenderingInfo->pStencilAttachment->imageView);
       sub_cmd->clear_value_count = ccount;
       unsigned pout_dwords = 0U;
       const struct pvr_image_view *color0_iview = NULL;
@@ -5071,6 +5110,7 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
       return NULL;
    sub->render_area = prev->render_area;
    sub->samples = prev->samples;
+   sub->spm_color_store = prev->spm_color_store;
    sub->usc_pixel_output_ctrl = prev->usc_pixel_output_ctrl;
    sub->color_load_mask = cmd->color_view ? 1 : 0;
    sub->color_store_mask = prev->color_store_mask;

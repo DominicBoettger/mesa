@@ -604,7 +604,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    };
 
    const bool enable_bg_tag =
-      ((sub_cmd->color_clear_mask | sub_cmd->color_load_mask) != 0U);
+      sub_cmd->spm_color_store || sub_cmd->color_clear_mask || sub_cmd->color_load_mask;
    const bool has_draws = (sub_cmd->draw_count > 0U);
    /* Opt-in: true_no_scissor_* matches has_draws==false (NO-OP when unset).
     * pvr_laguna copies these ISP bases into CMDTA ppp_scissor_base/ppp_dbias_base.
@@ -647,7 +647,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
           sub_cmd->pbe_reg_words,
           sizeof(sub_cmd->pbe_reg_words));
    memcpy(frag_info.pds_bgnd, sub_cmd->pds_bgnd, sizeof(sub_cmd->pds_bgnd));
-   memcpy(frag_info.pds_pr_bgnd, sub_cmd->pds_bgnd, sizeof(sub_cmd->pds_bgnd));
+   memcpy(frag_info.pds_pr_bgnd,
+          dev_info->quirks.has_laguna_geom_shared_regs ? sub_cmd->spm_bgnd : sub_cmd->pds_bgnd,
+          sizeof(frag_info.pds_pr_bgnd));
 
    /* Opt-in G4-A.2 bisect: skip background object on draws>0 passes
     * (strictly NO-OP when unset). isp_bgobjvals is built here since

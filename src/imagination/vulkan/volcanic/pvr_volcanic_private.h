@@ -274,6 +274,7 @@ struct pvr_volcanic_render_pass_attachment {
 };
 
 struct pvr_volcanic_subpass {
+   bool single_color_output;
    uint32_t color_attachment_count;
    uint32_t color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t depth_stencil_attachment;
@@ -519,6 +520,8 @@ struct pvr_volcanic_sub_cmd {
    uint32_t pbe_state_words[3];
    uint64_t pbe_reg_words[3];
    uint64_t pds_bgnd[3];
+   uint64_t spm_bgnd[3];
+   bool spm_color_store;
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
    uint32_t eot_usc_words[16];
