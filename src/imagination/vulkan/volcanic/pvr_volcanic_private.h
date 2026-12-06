@@ -186,6 +186,7 @@ struct pvr_volcanic_pipeline {
          } vertex_attribs[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
 
          bool is_translucent;
+         enum VOLCANIC_TA_PASSTYPE isp_pass_type;
          float blend_constants[4];
          bool dynamic_blend_constants;
          uint32_t fs_fragcoord_vp_start;

@@ -3937,6 +3937,14 @@ static void pvr_volcanic_emit_dce_draw_common(
                  fs_tex_pds_data_dw);
    }
 
+   /* Only the application's fragment program can supply its ISP feedback. */
+   const bool run_fragment_shader = has_fs_pds && !have_bisect_bgnd &&
+      !pipe->graphics.rasterizer_discard && !bisect_tagwrite_disable;
+   const enum VOLCANIC_TA_PASSTYPE pass_type = run_fragment_shader
+      ? pipe->graphics.isp_pass_type : VOLCANIC_TA_PASSTYPE_OPAQUE;
+   const bool disable_tri_merge = (pipe && pipe->graphics.is_translucent) ||
+      pass_type == VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH ||
+      pass_type == VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK;
    uint64_t ps_entry[2] = { 0 };
    pvr_volcanic_pack_pixel_shader_table_entry_ex(
       fs_pds_blob_off,
@@ -3946,7 +3954,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       pipe ? pipe->graphics.fs_coeff_pds_data_size_dw : 0U,
       fs_usc_bytes,
       fs_usc_coeffs,
-      (pipe && pipe->graphics.is_translucent),
+      disable_tri_merge,
       ps_entry);
    /* Strictly opt-in PSTBL ENTRY1 clear (NO-OP when unset). */
    if (bisect_pstbl_entry1_0)
@@ -4017,9 +4025,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       .stream0_ta_output_zero = bisect_so0_zero || (pipe && pipe->graphics.rasterizer_discard),
       .stencil_faces = stencil_enable ? faces : NULL,
       .objtype = VOLCANIC_TA_OBJTYPE_TRIANGLE,
-      .passtype = (pipe && pipe->graphics.is_translucent)
-                     ? VOLCANIC_TA_PASSTYPE_TRANSLUCENT
-                     : VOLCANIC_TA_PASSTYPE_OPAQUE,
+      .passtype = pass_type,
       .tag_write_disable = bisect_tagwrite_disable,
       .depth_write_disable = !depth_enable || !(BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE)
          ? dyn->ds.depth.write_enable : pipe->graphics.depth_write_enable),

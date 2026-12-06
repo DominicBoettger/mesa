@@ -2675,6 +2675,19 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
          pipeline->graphics.fs_uses_z = sdata->fs.uses.z;
          pipeline->graphics.is_translucent |= sdata->fs.uses.fbfetch;
+         /* Select the ISP pass from the feedback actually emitted by PCO.
+          * A color-only discard emulated with framebuffer fetch still uses
+          * the translucent pass. Shader upload has already succeeded here.
+          */
+         if (sdata->fs.uses.depth_feedback)
+            pipeline->graphics.isp_pass_type = VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK;
+         else if (sdata->fs.uses.discard)
+            pipeline->graphics.isp_pass_type = VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH;
+         else if (pipeline->graphics.is_translucent)
+            pipeline->graphics.isp_pass_type = VOLCANIC_TA_PASSTYPE_TRANSLUCENT;
+         else
+            pipeline->graphics.isp_pass_type = VOLCANIC_TA_PASSTYPE_OPAQUE;
+
          /* Record per-set FS shared-register descriptor ranges and the
           * fs.meta range for the draw-time SH upload (draw walks every
           * used set 0..3, not just set 0). */
