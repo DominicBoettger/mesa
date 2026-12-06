@@ -1200,13 +1200,18 @@ static bool lower_front_face(nir_builder *b, nir_intrinsic_instr *intr)
    return true;
 }
 
-static bool lower_sample_mask_in(nir_builder *b, nir_intrinsic_instr *intr)
+static bool lower_sample_mask_in(nir_builder *b, nir_intrinsic_instr *intr,
+                                 const pco_fs_data *fs)
 {
-   nir_def *mask =
-      nir_ubitfield_extract_imm(b,
-                                nir_load_fs_meta_pco(b),
-                                PVR_FS_META_SAMPLE_MASK_OFFSET,
-                                PVR_FS_META_SAMPLE_MASK_LENGTH);
+   /* In a fixed 1x pipeline only sample zero can contribute. Even when
+    * enabled by the pipeline, its coverage still comes from the rasterizer.
+    */
+   nir_def *mask = fs->single_sample
+      ? nir_imm_int(b, fs->sample_zero_enabled)
+      : nir_ubitfield_extract_imm(b,
+                                  nir_load_fs_meta_pco(b),
+                                  PVR_FS_META_SAMPLE_MASK_OFFSET,
+                                  PVR_FS_META_SAMPLE_MASK_LENGTH);
    mask = nir_iand(b, mask, nir_load_savmsk_vm_pco(b));
    nir_def_rewrite_uses(&intr->def, mask);
    nir_instr_remove(&intr->instr);
@@ -1216,6 +1221,7 @@ static bool lower_sample_mask_in(nir_builder *b, nir_intrinsic_instr *intr)
 static bool
 lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
+   const pco_fs_data *fs = cb_data;
    b->cursor = nir_before_instr(&intr->instr);
 
    switch (intr->intrinsic) {
@@ -1223,13 +1229,13 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       return lower_front_face(b, intr);
 
    case nir_intrinsic_load_sample_id:
-      if (!*(const bool *)cb_data)
+      if (!fs->single_sample)
          return false;
       nir_def_replace(&intr->def, nir_imm_int(b, 0));
       return true;
 
    case nir_intrinsic_load_sample_mask_in:
-      return lower_sample_mask_in(b, intr);
+      return lower_sample_mask_in(b, intr, fs);
 
    /* Drop these, already handled by nir_lower_is_helper_invocation. */
    case nir_intrinsic_demote:
@@ -1244,14 +1250,14 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    return false;
 }
 
-bool pco_nir_lower_fs_intrinsics(nir_shader *shader, bool sample_id_is_zero)
+bool pco_nir_lower_fs_intrinsics(nir_shader *shader, pco_fs_data *fs)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
    return nir_shader_intrinsics_pass(shader,
                                      lower_fs_intr,
                                      nir_metadata_control_flow,
-                                     &sample_id_is_zero);
+                                     fs);
 }
 
 static bool

@@ -896,8 +896,9 @@ static void pvr_volcanic_init_fragment_data(
    const bool has_depth_stencil = pvr_volcanic_pipeline_has_depth_stencil(info);
    const bool single_sampled_pass =
       pvr_volcanic_pipeline_is_single_sampled_pass(info);
-   data->fs.sample_id_is_zero = single_sampled_pass && info->pMultisampleState &&
+   data->fs.single_sample = single_sampled_pass && info->pMultisampleState &&
       info->pMultisampleState->rasterizationSamples == VK_SAMPLE_COUNT_1_BIT;
+   data->fs.sample_zero_enabled = pipeline->graphics.sample_mask & 1u;
    data->fs.uses.color_only_discard =
       !has_depth_stencil &&
       single_sampled_pass &&

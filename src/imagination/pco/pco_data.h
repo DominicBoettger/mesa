@@ -127,7 +127,8 @@ typedef struct _pco_fs_data {
    uint8_t blend_consts_needed;
 
    uint16_t rasterization_samples;
-   bool sample_id_is_zero;
+   bool single_sample;
+   bool sample_zero_enabled;
 
    pco_range tile_buffers;
 
