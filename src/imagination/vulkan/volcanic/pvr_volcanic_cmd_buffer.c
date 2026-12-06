@@ -4516,6 +4516,8 @@ static void pvr_volcanic_emit_dce_draw_common(
       /* Emit VS secondary (0x0480) before SCISSOR_DBIAS_EMIT / PPP_UPDATE /
        * VERTEX, matching shipping Volcanic DCE packet ordering. */
       if (emit_vs_sh) {
+         sub_cmd->num_shared_regs =
+            MAX2(sub_cmd->num_shared_regs, pipe->graphics.vs_usc_shareds);
          memcpy(&dst[q], vs_sh_qws, sizeof(vs_sh_qws));
          q += 3U;
       }

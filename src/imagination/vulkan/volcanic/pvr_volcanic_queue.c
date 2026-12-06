@@ -717,7 +717,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       fprintf(stderr,
               "[pvr-volcanic] 3D submit job=%u fb=%ux%u draws=%u clear_mask=0x%x "
               "rt_data_idx=%u vdm_base=0x%016" PRIx64 " rdesc_va=0x%" PRIx64
-              " handle_va=0x%" PRIx64 " isp_scissor_base=0x%" PRIx64
+              " handle_va=0x%" PRIx64 " vs_shared_dw=%u isp_scissor_base=0x%" PRIx64
               " isp_dbias_base=0x%" PRIx64 "\n",
               submit_info.job_num,
               sub_cmd->fb_width,
@@ -728,6 +728,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
               vdm_ctrl_stream_base,
               resident_desc_va,
               sub_cmd->dce_handle_addr.addr,
+              sub_cmd->num_shared_regs,
               frag_info.isp_scissor_base.addr,
               frag_info.isp_dbias_base.addr);
       const uint32_t rt_idx = submit_info.rt_data_idx;
