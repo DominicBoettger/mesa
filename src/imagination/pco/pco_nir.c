@@ -1784,7 +1784,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                .lower_txd_cube_map = true,
                .lower_tg4_offsets = true,
             });
-   NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
+   const bool defer_texture_lowering =
+      is_volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT;
+   if (!defer_texture_lowering)
+      NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -1826,6 +1829,15 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_one);
 
       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+      /* A masked-out color store can be the last use of a texture sample.
+       * Eliminate dead NIR tex instructions before converting them to the
+       * backend sampling intrinsic, which is also used for cache maintenance.
+       */
+      if (defer_texture_lowering) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
+      }
+
 
       nir_opt_peephole_select_options peep_opts = {
          .limit = 0,
