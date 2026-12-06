@@ -305,15 +305,19 @@ VkResult pvr_volcanic_render_target_dataset_create(
    const uint32_t num_tiles_x = DIV_ROUND_UP(width, tile_x);
    const uint32_t num_tiles_y = DIV_ROUND_UP(height, tile_y);
    /* Volcanic 4x4 mtile rounding: 16 B/entry TPC, 4-byte region headers. */
-   const uint32_t aligned_tiles_x = ALIGN_POT(num_tiles_x, 4U);
-   const uint32_t aligned_tiles_y = ALIGN_POT(num_tiles_y, 4U);
-   /* Tiles-per-mtile only affects sample-packed rgn sizing at 1x MSAA. */
-   (void)sx;
-   (void)sy;
+   const uint32_t aligned_tiles_x = ALIGN_POT(num_tiles_x, 4U) * sx;
+   const uint32_t aligned_tiles_y = ALIGN_POT(num_tiles_y, 4U) * sy;
 
-   /* 1. VHeap table (layers == 1 skips aux sRTC/sRAA). */
+   /* Array targets have a 64-byte RTC prefix and one aligned u16 array
+    * per RTData. The single-layer command has zero RTC addresses.
+    */
+   const uint32_t num_rt_datas = ARRAY_SIZE(rt->rt_datas);
    const uint64_t vheap_size = PVR_VOLCANIC_VHEAP_TABLE_SIZE;
-   const uint64_t rtc_size = (layers > 1U) ? 4096U : 0U;
+   const uint64_t rtc_size =
+      layers > 1U ? PVR_VOLCANIC_RT_ALIGN +
+                       num_rt_datas * ALIGN_POT(layers * sizeof(uint16_t),
+                                                PVR_VOLCANIC_RT_ALIGN)
+                 : 0U;
    result = pvr_bo_alloc(device,
                          device->heaps.general_heap,
                          vheap_size + rtc_size,
@@ -342,6 +346,11 @@ VkResult pvr_volcanic_render_target_dataset_create(
    } else {
       rt->tpc_stride = 0U;
       rt->tpc_size = tpc_layer_size;
+   }
+   /* DRM carries a u32 byte count; TA carries a u16 stride in pages. */
+   if (rt->tpc_size > UINT32_MAX || rt->tpc_stride > UINT16_MAX) {
+      result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto err_free;
    }
    const uint64_t tpc_alloc_size =
       ALIGN_POT(rt->tpc_size, VOLCANIC_SLC_CACHE_LINE_SIZE_BYTES);
@@ -372,7 +381,6 @@ VkResult pvr_volcanic_render_target_dataset_create(
     *    is GPU-uncached and PM/FW protected with no CPU map; the kernel writes
     *    the 32-byte-aligned MList VA at +0x08 in each slice.
     */
-   const uint32_t num_rt_datas = ARRAY_SIZE(rt->rt_datas);
    const uint64_t pm_rs_total_size =
       (uint64_t)PVR_VOLCANIC_PM_RENDER_STATE_SLICE_SIZE * num_rt_datas;
    result = pvr_bo_alloc(device,
@@ -415,8 +423,8 @@ VkResult pvr_volcanic_render_target_dataset_create(
    if (result != VK_SUCCESS)
       goto err_free;
 
-   /* Region headers: aligned_tiles^2 * 4 B, 64 B-aligned
-    * (256x256 -> 8x8x4 = 256 B/layer, hwrt[1] at +0x100).
+   /* Region headers: four bytes per sample-adjusted tile, 64 B-aligned
+    * (256x256 at 1x -> 8x8x4 = 256 B/layer, hwrt[1] at +0x100).
     * GPU-uncached so TE writes and IPP reads use AXCACHE=0x3
     * (reference RgnHeader 0x100).
     */
