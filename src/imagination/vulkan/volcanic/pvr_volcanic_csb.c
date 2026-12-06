@@ -1838,7 +1838,14 @@ uint32_t pvr_volcanic_pack_kmd_geom_stream(
    uint32_t *stream_len_ptr = stream_ptr;
    uint32_t stream_len;
 
-   assert(stream_capacity >= 64U);
+   /* The main stream has one extra dword on object-level LLS hardware. */
+   const uint32_t main_bytes =
+      PVR_HAS_FEATURE(dev_info, vdm_object_level_lls) ? 44U : 40U;
+   if (stream_capacity < main_bytes + (info->has_shared_alloc ? 12U : 0U))
+      return 0;
+   /* The ABI-41 TA encodes the rounded count in six bits in units of 64 dwords. */
+   if (info->has_shared_alloc && info->vertex_shared_dwords > 63U * 64U)
+      return 0;
    memset(stream_out, 0, stream_capacity);
 
    /* Reserve 64-bit KMD_STREAM_HDR. */
@@ -1872,7 +1879,19 @@ uint32_t pvr_volcanic_pack_kmd_geom_stream(
       hdr.length = stream_len;
    }
 
-   return stream_len;
+   if (info->has_shared_alloc) {
+      /* Laguna GEOM extension header type 1, bit 0. Keep hdr.length at
+       * the main-stream length. Both raw counts are present even at zero.
+       * The Volcanic graphics path currently supports VS and FS only.
+       */
+      pvr_csb_pack (stream_ptr, KMD_STREAM_EXTHDR_GEOM1, hdr) {
+         hdr.has_shared_regs = true;
+      }
+      stream_ptr += pvr_cmd_length(KMD_STREAM_EXTHDR_GEOM1);
+      *stream_ptr++ = info->vertex_shared_dwords;
+      *stream_ptr++ = 0;
+   }
+   return (uint32_t)((uint8_t *)stream_ptr - stream_out);
 }
 
 uint32_t pvr_volcanic_pack_kmd_frag_stream(

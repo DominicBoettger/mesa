@@ -1262,6 +1262,29 @@ int main(void)
    memcpy(&packed_vdm_base, &geom_buf[8], sizeof(packed_vdm_base));
    assert(packed_vdm_base == ginfo.vdm_ctrl_stream_base);
 
+   struct pvr_volcanic_kmd_geom_stream_info extended = ginfo;
+   extended.has_shared_alloc = true;
+   alignas(8) uint32_t geom_ext[14];
+   const uint32_t demands[] = { 0, 20, 64, 65, 4032 };
+   for (unsigned i = 0; i < ARRAY_SIZE(demands); i++) {
+      extended.vertex_shared_dwords = demands[i];
+      assert(pvr_volcanic_pack_kmd_geom_stream(&dev_info, &extended,
+                                               (uint8_t *)geom_ext,
+                                               sizeof(geom_ext)) == 56U);
+      assert(memcmp(geom_ext, geom_buf, geom_len) == 0);
+      assert(geom_ext[11] == 0x20000001U && geom_ext[12] == demands[i] &&
+             geom_ext[13] == 0);
+   }
+   memset(geom_ext, 0xa5, sizeof(geom_ext));
+   assert(!pvr_volcanic_pack_kmd_geom_stream(&dev_info, &extended,
+                                             (uint8_t *)geom_ext, 55));
+   extended.vertex_shared_dwords++;
+   assert(!pvr_volcanic_pack_kmd_geom_stream(&dev_info, &extended,
+                                             (uint8_t *)geom_ext,
+                                             sizeof(geom_ext)));
+   for (unsigned i = 0; i < ARRAY_SIZE(geom_ext); i++)
+      assert(geom_ext[i] == 0xa5a5a5a5U);
+
    struct pvr_volcanic_kmd_frag_stream_info finfo = {
       .isp_scissor_base = PVR_DEV_ADDR(UINT64_C(0x8000060000)),
       .isp_dbias_base = PVR_DEV_ADDR(UINT64_C(0x8000070000)),

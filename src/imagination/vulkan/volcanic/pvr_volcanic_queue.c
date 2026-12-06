@@ -592,6 +592,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    struct pvr_volcanic_kmd_geom_stream_info geom_info = {
       .vdm_ctrl_stream_base = vdm_ctrl_stream_base,
+      .has_shared_alloc = dev_info->quirks.has_laguna_geom_shared_regs,
+      .vertex_shared_dwords = sub_cmd->num_shared_regs,
       .border_color_table_addr = device->volcanic_border_table->bo->vma->dev_addr,
       .ppp_ctrl = (1U << 9) | (1U << 1), /* fixed_point_format=1 (16.8), wclampen=1 */
       .te_psg = (1U << 17) |
@@ -659,6 +661,16 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       }
    }
 
+   submit_info.geometry.fw_stream_len = pvr_volcanic_pack_kmd_geom_stream(
+      dev_info,
+      &geom_info,
+      submit_info.geometry.fw_stream,
+      sizeof(submit_info.geometry.fw_stream));
+   if (!submit_info.geometry.fw_stream_len)
+      return vk_errorf(device, VK_ERROR_UNKNOWN,
+                       "Cannot encode Volcanic geometry stream (%u shared dwords)",
+                       sub_cmd->num_shared_regs);
+
    submit_info.rt_dataset = rt_dataset->ws_rt_dataset;
    result = vk_sync_create(&device->vk,
                            &device->pdevice->ws->syncobj_type,
@@ -688,11 +700,6 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    submit_info.geometry.wait = queue->volcanic_wait_sync;
    submit_info.geometry.flags.is_first_geometry = true;
    submit_info.geometry.flags.is_last_geometry = true;
-   submit_info.geometry.fw_stream_len = pvr_volcanic_pack_kmd_geom_stream(
-      dev_info,
-      &geom_info,
-      submit_info.geometry.fw_stream,
-      sizeof(submit_info.geometry.fw_stream));
 
    submit_info.fragment.wait = queue->volcanic_wait_sync;
    /* Opt-in G4-A.2 bisect: disable pixel-merge (strictly NO-OP when unset). */

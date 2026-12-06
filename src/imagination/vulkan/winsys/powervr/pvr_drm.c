@@ -216,6 +216,9 @@ static VkResult pvr_drm_get_fw_info(struct pvr_drm_winsys *drm_ws,
    return result;
 }
 
+/* Private Laguna stream contract ("LGA1"), outside the IMG BRN list. */
+#define PVR_LAGUNA_GEOM_SHARED_REGS 0x4c474131U
+
 static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
                                         struct pvr_device_info *dev_info)
 {
@@ -260,6 +263,7 @@ static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
       goto out;
    }
 
+   const uint32_t capacity = query.count;
    query.quirks = (__u64)vk_zalloc(drm_ws->base.alloc,
                                    sizeof(uint32_t) * query.count,
                                    8,
@@ -277,6 +281,16 @@ static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
    if (result != VK_SUCCESS)
       goto out_free_quirks;
 
+   if (query.count > capacity || query.musthave_count > query.count) {
+      result = VK_ERROR_INCOMPATIBLE_DRIVER;
+      goto out_free_quirks;
+   }
+
+   const uint32_t *quirks = (const uint32_t *)(uintptr_t)query.quirks;
+   dev_info->quirks.has_laguna_geom_shared_regs =
+      drm_ws->bvnc == PVR_BVNC_PACK(71, 2, 2448, 1212) &&
+      pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_GEOM_SHARED_REGS);
+
 #define PVR_QUIRK_EXPAND_SET(number)  \
    dev_info->quirks.has_brn##number = \
       pvr_u32_in_array((uint32_t *)query.quirks, query.count, number);
@@ -291,10 +305,14 @@ static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
 #undef PVR_QUIRKS
 
    /* Check all musthave quirks are supported */
-   for (int i = 0; i < query.musthave_count; i++) {
+   for (uint32_t i = 0; i < query.musthave_count; i++) {
+      if (quirks[i] == PVR_LAGUNA_GEOM_SHARED_REGS &&
+          dev_info->quirks.has_laguna_geom_shared_regs)
+         continue;
       if (!pvr_u32_in_array(supported_quirks,
                             ARRAY_SIZE(supported_quirks),
-                            ((uint32_t *)query.quirks)[i])) {
+                            quirks[i])) {
+         mesa_logw("Unsupported required PowerVR quirk %#x", quirks[i]);
          result = VK_ERROR_INCOMPATIBLE_DRIVER;
          goto out_free_quirks;
       }

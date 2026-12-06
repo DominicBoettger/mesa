@@ -36,6 +36,7 @@ Verified provenance:
 
   <enum name="EXTHDR_TYPE_GEOM">
     <value name="0" value="0"/>
+    <value name="1" value="1"/>
   </enum>
 
   <enum name="PIXEL_PHANTOM_STATE">
@@ -60,6 +61,12 @@ Verified provenance:
     <field name="type" start="29" end="31" type="EXTHDR_TYPE_GEOM" default="0"/>
     <field name="continuation" start="28" end="28" type="bool"/>
     <field name="has_brn49927" start="0" end="0" type="bool"/>
+  </struct>
+
+  <struct name="EXTHDR_GEOM1" length="1">
+    <field name="type" start="29" end="31" type="EXTHDR_TYPE_GEOM" default="1"/>
+    <field name="continuation" start="28" end="28" type="bool"/>
+    <field name="has_shared_regs" start="0" end="0" type="bool"/>
   </struct>
 
   <struct name="HDR" length="2">

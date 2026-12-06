@@ -308,6 +308,8 @@ struct pvr_volcanic_kmd_geom_stream_info {
    uint32_t vdm_context_resume_task0_size;
    uint32_t vdm_context_resume_task3_size;
    uint32_t view_idx;
+   bool has_shared_alloc;
+   uint32_t vertex_shared_dwords;
    /* Not packed into the 44 B geom KMD stream. pvr_laguna copies
     * frag isp_scissor_base / isp_dbias_base into CMDTA ppp_scissor_base
     * and ppp_dbias_base. The bisect records the same invalid addresses.

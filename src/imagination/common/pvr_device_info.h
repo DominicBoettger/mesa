@@ -411,6 +411,8 @@ struct pvr_device_quirks {
    bool has_brn74056 : 1;
    bool has_brn74812 : 1;
    bool has_brn77899 : 1;
+   /* Negotiated by the DRM winsys on the physical device. */
+   bool has_laguna_geom_shared_regs : 1;
 };
 
 #define PVR_FW_VERSION_MAJOR_SHIFT     16
