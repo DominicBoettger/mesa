@@ -62,6 +62,10 @@ struct pvr_image {
    enum pvr_memlayout memlayout;
 
    VkDeviceSize alignment;
+   /* Bytes preceding the image in an explicit single-plane DRM layout.
+    * The GPU VMA starts at this offset within the bound memory.
+    */
+   VkDeviceSize modifier_offset;
    VkDeviceSize total_size;
 
    uint8_t plane_count;
@@ -169,9 +173,9 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
                                       const VkImageSubresource *subresource,
                                       VkSubresourceLayout *layout);
 
-void pvr_image_init(struct pvr_device *device,
-                    const VkImageCreateInfo *pCreateInfo,
-                    struct pvr_image *image);
+VkResult pvr_image_init(struct pvr_device *device,
+                        const VkImageCreateInfo *pCreateInfo,
+                        struct pvr_image *image);
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
 
 #endif /* PVR_IMAGE_H */

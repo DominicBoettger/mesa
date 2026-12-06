@@ -113,7 +113,8 @@ static void pvr_image_plane_init_physical_extent(
             const uint32_t bpp =
               vk_format_get_blocksize(image->vk.format);
             plane->physical_extent.width =
-              explicit_mod->pPlaneLayouts[i].rowPitch / bpp;
+               explicit_mod->pPlaneLayouts[i].rowPitch / bpp *
+               vk_format_get_blockwidth(image->vk.format);
          }
       }
    }
@@ -222,7 +223,8 @@ static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info);
 
 static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
                                   unsigned pbe_stride_align,
-                                  uint64_t *modifier)
+                                  struct pvr_image *image,
+                                  bool volcanic)
 {
    const VkImageDrmFormatModifierListCreateInfoEXT *mod_list =
          vk_find_struct_const(pCreateInfo->pNext,
@@ -234,34 +236,45 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
          IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
 
    /* Only support LINEAR now */
-   *modifier = DRM_FORMAT_MOD_INVALID;
-
-   if (mod_list)
+   if (mod_list) {
       for (unsigned i = 0; i < mod_list->drmFormatModifierCount; i++)
-         if (mod_list->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_LINEAR)
-            *modifier = DRM_FORMAT_MOD_LINEAR;
+         if (mod_list->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_LINEAR) {
+            image->vk.drm_format_mod = DRM_FORMAT_MOD_LINEAR;
+            return VK_SUCCESS;
+         }
+   }
 
    if (explicit_mod) {
       const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
-      assert(explicit_mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR &&
-             explicit_mod->drmFormatModifierPlaneCount == 1);
-      *modifier = explicit_mod->drmFormatModifier;
-
-      if (explicit_mod->pPlaneLayouts[0].offset != 0)
+      if (explicit_mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if (explicit_mod->drmFormatModifierPlaneCount != 1 || image->plane_count != 1)
          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
 
-      if (explicit_mod->pPlaneLayouts[0].rowPitch %
-          (bpp * pbe_stride_align) != 0) {
+      const VkSubresourceLayout *layout = explicit_mod->pPlaneLayouts;
+      const uint32_t bw = vk_format_get_blockwidth(pCreateInfo->format);
+      const uint32_t bh = vk_format_get_blockheight(pCreateInfo->format);
+      const VkDeviceSize row_pitch = layout->rowPitch;
+      const VkDeviceSize blocks = row_pitch / bpp;
+      /* Linear images expose one mip, layer and sample. The mip layout
+       * stores byte sizes in u32. Volcanic STRIDE_IMAGE_WORD1 encodes
+       * the physical width minus one in 15 bits. Bind the plane at a page
+       * boundary so every consumer can use the VMA base directly.
+       */
+      if (layout->offset % image->alignment ||
+          row_pitch % (bpp * pbe_stride_align) ||
+          blocks < DIV_ROUND_UP(pCreateInfo->extent.width, bw) ||
+          blocks > UINT32_MAX / bw ||
+          (volcanic && blocks * bw > (1U << 15)) ||
+          row_pitch > UINT32_MAX / DIV_ROUND_UP(pCreateInfo->extent.height, bh))
          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
-      }
 
-      if (explicit_mod->pPlaneLayouts[0].rowPitch <
-          pCreateInfo->extent.width * bpp) {
-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
-      }
+      image->modifier_offset = layout->offset;
+      image->vk.drm_format_mod = DRM_FORMAT_MOD_LINEAR;
+      return VK_SUCCESS;
    }
 
-   return VK_SUCCESS;
+   return VK_ERROR_FORMAT_NOT_SUPPORTED;
 }
 
 VkResult pvr_CreateImage(VkDevice _device,
@@ -283,7 +296,11 @@ VkResult pvr_CreateImage(VkDevice _device,
    if (!image)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   pvr_image_init(device, pCreateInfo, image);
+   VkResult result = pvr_image_init(device, pCreateInfo, image);
+   if (result != VK_SUCCESS) {
+      vk_image_destroy(&device->vk, pAllocator, &image->vk);
+      return vk_error(device, result);
+   }
 
    *pImage = pvr_image_to_handle(image);
 
@@ -304,9 +321,9 @@ void pvr_DestroyImage(VkDevice _device,
    vk_image_destroy(&device->vk, pAllocator, &image->vk);
 }
 
-void pvr_image_init(struct pvr_device *device,
-                    const VkImageCreateInfo *pCreateInfo,
-                    struct pvr_image *image)
+VkResult pvr_image_init(struct pvr_device *device,
+                        const VkImageCreateInfo *pCreateInfo,
+                        struct pvr_image *image)
 {
    unsigned pbe_stride_align = get_pbe_stride_align(&device->pdevice->dev_info);
 
@@ -314,18 +331,19 @@ void pvr_image_init(struct pvr_device *device,
    image->alignment = device->pdevice->ws->page_size;
 
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
-      VkResult res = pvr_pick_modifier(pCreateInfo,
-                                       pbe_stride_align,
-                                       &image->vk.drm_format_mod);
+      VkResult res = pvr_pick_modifier(
+         pCreateInfo, pbe_stride_align, image,
+         device->pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC);
       if (res != VK_SUCCESS)
-         assert(res == VK_SUCCESS);
-
-      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
+         return res;
    }
 
    pvr_image_init_memlayout(device, image);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
+   if (image->modifier_offset > UINT64_MAX - align64(image->total_size, image->alignment))
+      return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+   return VK_SUCCESS;
 }
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
@@ -395,18 +413,25 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
       }
 #endif
 
-      result = pvr_bind_memory(device,
-                               mem,
-                               offset,
-                               image->total_size,
-                               image->alignment,
-                               &image->vma,
-                               &image->dev_addr);
+      if (__builtin_add_overflow(offset, image->modifier_offset, &offset) ||
+          offset >= mem->bo->size || image->total_size > mem->bo->size - offset)
+         result = vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                            "Image binding exceeds the backing buffer");
+      else
+         result = pvr_bind_memory(device,
+                                  mem,
+                                  offset,
+                                  image->total_size,
+                                  image->alignment,
+                                  &image->vma,
+                                  &image->dev_addr);
       if (result != VK_SUCCESS) {
          while (i--) {
             VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
 
             pvr_unbind_memory(device, image->vma);
+            image->vma = NULL;
+            image->dev_addr = PVR_DEV_ADDR_INVALID;
          }
 
          return result;
@@ -444,6 +469,7 @@ void pvr_GetImageSubresourceLayout2(VkDevice device,
    pvr_get_image_subresource_layout(image,
                                     &pSubresource->imageSubresource,
                                     &pLayout->subresourceLayout);
+   pLayout->subresourceLayout.offset += image->modifier_offset;
 }
 
 void pvr_GetDeviceImageSubresourceLayout(
@@ -455,12 +481,13 @@ void pvr_GetDeviceImageSubresourceLayout(
    struct pvr_image image = { 0 };
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
-   pvr_image_init(device, pInfo->pCreateInfo, &image);
-
-   pvr_GetImageSubresourceLayout2(_device,
-                                  pvr_image_to_handle(&image),
-                                  pInfo->pSubresource,
-                                  pLayout);
+   if (pvr_image_init(device, pInfo->pCreateInfo, &image) == VK_SUCCESS)
+      pvr_GetImageSubresourceLayout2(_device,
+                                     pvr_image_to_handle(&image),
+                                     pInfo->pSubresource,
+                                     pLayout);
+   else
+      pLayout->subresourceLayout = (VkSubresourceLayout){ 0 };
 
    pvr_image_fini(device, &image);
    vk_image_finish(&image.vk);

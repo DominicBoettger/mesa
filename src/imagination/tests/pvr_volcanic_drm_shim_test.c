@@ -654,6 +654,70 @@ static void check_compute_packets(FILE *log, enum fence_mode mode, bool keep_fen
           fence_modes[mode], keep_fence, counts[0], counts[1], counts[2], counts[3]);
 }
 
+/* A prefix in the modifier layout and a Vulkan bind offset are independent.
+ * The reported image layout includes only the former. The GPU mapping has both.
+ */
+static void check_linear_plane_offset(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                      VkDevice device)
+{
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageSubresourceLayout);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkFreeMemory);
+
+   VkSubresourceLayout plane = { .offset = 65536, .rowPitch = 128 };
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT modifier = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+      .drmFormatModifier = 0, /* DRM_FORMAT_MOD_LINEAR */
+      .drmFormatModifierPlaneCount = 1,
+      .pPlaneLayouts = &plane,
+   };
+   const VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .pNext = &modifier,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 17, 3, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+   };
+   VkImage image;
+   assert(p_vkCreateImage(device, &ci, NULL, &image) == VK_SUCCESS);
+   const VkImageSubresource sub = { .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT };
+   VkSubresourceLayout layout;
+   p_vkGetImageSubresourceLayout(device, image, &sub, &layout);
+   assert(layout.offset == plane.offset && layout.rowPitch == plane.rowPitch);
+
+   VkMemoryRequirements req;
+   p_vkGetImageMemoryRequirements(device, image, &req);
+   assert(req.size == plane.offset + req.alignment);
+   const VkMemoryAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.alignment + req.size,
+      .memoryTypeIndex = __builtin_ctz(req.memoryTypeBits),
+   };
+   VkDeviceMemory memory;
+   assert(p_vkAllocateMemory(device, &alloc, NULL, &memory) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, image, memory, req.alignment) == VK_SUCCESS);
+   assert(pvr_image_from_handle(image)->vma->bo_offset == req.alignment + plane.offset);
+   p_vkDestroyImage(device, image, NULL);
+   p_vkFreeMemory(device, memory, NULL);
+
+   plane.offset = 1;
+   assert(p_vkCreateImage(device, &ci, NULL, &image) ==
+          VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+   plane.offset = 0;
+   plane.rowPitch = 64;
+   assert(p_vkCreateImage(device, &ci, NULL, &image) ==
+          VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+}
+
 struct transfer_test_image {
    VkImage image;
    VkDeviceMemory memory;
@@ -1364,7 +1428,8 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       .queueCount = 1,
       .pQueuePriorities = &queue_prio,
    };
-   const char *enabled_extensions[] = { VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME,
+   const char *enabled_extensions[] = { VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+                                       VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME,
                                        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
                                        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
                                        VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
@@ -1405,6 +1470,7 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
    VkDevice device = VK_NULL_HANDLE;
    res = p_vkCreateDevice(pdev, &dev_ci, NULL, &device);
    assert(res == VK_SUCCESS && device != VK_NULL_HANDLE);
+   check_linear_plane_offset(p_vkGetDeviceProcAddr, device);
 
    LOAD_DEV(vkDestroyDevice);
    LOAD_DEV(vkGetDeviceQueue);
