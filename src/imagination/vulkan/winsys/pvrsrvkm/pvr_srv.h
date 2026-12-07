@@ -33,6 +33,7 @@
 #include "pvr_winsys.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/simple_mtx.h"
 #include "util/vma.h"
 
 /*******************************************
@@ -101,6 +102,7 @@ struct pvr_srv_winsys {
 
    const struct pvr_srv_abi *abi;
 
+   simple_mtx_t presignaled_sync_mtx;
    struct pvr_device *presignaled_sync_device;
    struct pvr_srv_sync *presignaled_sync;
    struct list_head retained_umq_slots;

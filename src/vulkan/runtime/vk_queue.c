@@ -271,15 +271,7 @@ vk_queue_submit_destroy(struct vk_queue *queue,
 static bool
 vk_queue_submit_has_detached_wait_payload(const struct vk_queue_submit *submit)
 {
-   if (submit->_wait_temps == NULL)
-      return false;
-
-   for (uint32_t i = 0; i < submit->wait_count; i++) {
-      if (submit->_wait_temps[i] != NULL)
-         return true;
-   }
-
-   return false;
+   return submit->_has_detached_wait_payload;
 }
 
 static VkResult
@@ -328,6 +320,7 @@ vk_queue_submit_add_semaphore_wait(struct vk_queue *queue,
       assert(semaphore->type == VK_SEMAPHORE_TYPE_BINARY);
       sync = submit->_wait_temps[submit->wait_count] = semaphore->temporary;
       semaphore->temporary = NULL;
+      submit->_has_detached_wait_payload = true;
    } else {
       if (semaphore->type == VK_SEMAPHORE_TYPE_BINARY) {
          if (vk_device_supports_threaded_submit(queue->base.device))
@@ -1149,6 +1142,7 @@ vk_queue_submit_move_binary_waits_to_temps(struct vk_device *device,
       if (unlikely(result != VK_SUCCESS))
          return result;
 
+      submit->_has_detached_wait_payload = true;
       submit->waits[i].sync = submit->_wait_temps[i];
    }
 

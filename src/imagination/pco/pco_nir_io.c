@@ -932,8 +932,9 @@ static bool lower_shared_io_to_global(nir_builder *b,
                          (uint64_t)info->workgroup_size[1] *
                          (uint64_t)info->workgroup_size[2];
    const bool single_slot =
-      !info->workgroup_size_variable && local_size > 0U &&
-      local_size <= ctx->max_instances;
+      (ctx->max_instances == UINT32_MAX) ||
+      (!info->workgroup_size_variable && local_size > 0U &&
+       local_size <= ctx->max_instances);
 
    b->cursor = nir_before_instr(&intr->instr);
 

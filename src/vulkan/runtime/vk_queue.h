@@ -300,6 +300,7 @@ struct vk_queue_submit {
    VkSparseImageMemoryBind *_image_bind_entries;
 
    bool _has_binary_permanent_semaphore_wait;
+   bool _has_detached_wait_payload;
    struct vk_sync **_wait_temps;
    struct vk_sync_timeline_point **_wait_points;
    struct vk_sync_timeline_point **_signal_points;

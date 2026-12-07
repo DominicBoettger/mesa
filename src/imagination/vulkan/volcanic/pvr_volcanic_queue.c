@@ -1916,17 +1916,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    struct pvr_volcanic_deferred_bo_batch *submit_batch = NULL;
    bool any_work_accepted = false;
    bool any_compute_submitted = false;
-   bool has_detached_wait_payload = false;
+   const bool has_detached_wait_payload = submit->_has_detached_wait_payload;
    VkResult result = VK_SUCCESS;
-
-   if (submit->_wait_temps) {
-      for (uint32_t i = 0U; i < submit->wait_count; i++) {
-         if (submit->_wait_temps[i] != NULL) {
-            has_detached_wait_payload = true;
-            break;
-         }
-      }
-   }
 
    pvr_volcanic_retire_queue_bo_batches(device, queue);
 

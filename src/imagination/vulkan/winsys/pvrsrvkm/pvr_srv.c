@@ -600,6 +600,7 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
       vk_sync_destroy(&srv_ws->presignaled_sync_device->vk,
                       &srv_ws->presignaled_sync->base);
    }
+   simple_mtx_destroy(&srv_ws->presignaled_sync_mtx);
 
    if (ws->compute_teardown_unquiesced) {
       /* Close the kernel connection before freeing unquiesced host
@@ -1029,6 +1030,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    }
 
    srv_ws->abi = abi;
+   simple_mtx_init(&srv_ws->presignaled_sync_mtx, mtx_plain);
 
    int ret = pvr_device_info_init(&srv_ws->dev_info, bvnc);
    if (ret) {
@@ -1091,6 +1093,7 @@ err_pvr_srv_memctx_finish:
    pvr_srv_memctx_finish(srv_ws);
 
 err_vk_free_srv_ws:
+   simple_mtx_destroy(&srv_ws->presignaled_sync_mtx);
    vk_free(alloc, srv_ws);
 
 err_pvr_srv_connection_destroy:
@@ -1164,11 +1167,14 @@ VkResult pvr_srv_sync_get_presignaled_sync(struct pvr_device *device,
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(device->ws);
    VkResult result;
 
+   simple_mtx_lock(&srv_ws->presignaled_sync_mtx);
    if (!srv_ws->presignaled_sync) {
       result =
          pvr_srv_create_presignaled_sync(device, &srv_ws->presignaled_sync);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         simple_mtx_unlock(&srv_ws->presignaled_sync_mtx);
          return result;
+      }
 
       srv_ws->presignaled_sync_device = device;
    }
@@ -1176,6 +1182,7 @@ VkResult pvr_srv_sync_get_presignaled_sync(struct pvr_device *device,
    assert(device == srv_ws->presignaled_sync_device);
 
    *out_sync = srv_ws->presignaled_sync;
+   simple_mtx_unlock(&srv_ws->presignaled_sync_mtx);
 
    return VK_SUCCESS;
 }
