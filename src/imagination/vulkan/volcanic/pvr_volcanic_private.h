@@ -663,13 +663,15 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
                                       enum pvr_sub_cmd_type type);
 VkResult
 pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
-                                      struct pvr_volcanic_sub_cmd *sub_cmd);
+                                      struct pvr_volcanic_sub_cmd *sub_cmd,
+                                      bool *modified_out);
 
 VkResult pvr_volcanic_expand_indirect_draws(
    struct pvr_volcanic_cmd_buffer *work,
    const struct pvr_volcanic_cmd_buffer *recorded,
    const struct pvr_volcanic_sub_cmd *source);
-VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work);
+VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work,
+                                         bool *modified_out);
 void pvr_volcanic_cmd_buffer_reset_state(struct pvr_volcanic_cmd_buffer *cmd_buffer);
 
 VkResult pvr_volcanic_compute_ctx_create(
@@ -698,7 +700,7 @@ struct pvr_rt_dataset *
 pvr_volcanic_rt_cache_get(struct pvr_device *device,
                           uint32_t width,
                           uint32_t height);
-void pvr_volcanic_rt_cache_fini(struct pvr_device *device);
+void pvr_volcanic_rt_cache_fini(struct pvr_device *device, bool unquiesced);
 
 VkResult pvr_volcanic_render_target_dataset_create(
    struct pvr_device *device,
@@ -708,6 +710,8 @@ VkResult pvr_volcanic_render_target_dataset_create(
    uint32_t layers,
    struct pvr_rt_dataset **rt_dataset_out);
 void pvr_volcanic_render_target_dataset_destroy(
+   struct pvr_rt_dataset *rt_dataset);
+void pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
    struct pvr_rt_dataset *rt_dataset);
 
 #endif /* PVR_VOLCANIC_PRIVATE_H */

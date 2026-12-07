@@ -42,6 +42,7 @@ struct pvr_queue {
     */
    struct vk_sync *volcanic_wait_sync;
    struct list_head volcanic_inflight_bo_batches;
+   uint32_t volcanic_submit_seq;
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
 };

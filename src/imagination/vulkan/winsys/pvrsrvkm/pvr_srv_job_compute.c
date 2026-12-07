@@ -421,18 +421,12 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
 
    list_for_each_entry_safe (struct pvr_srv_umq_slot,
                              slot,
-                             &srv_ctx->umq_idle_slots,
-                             link) {
-      list_del(&slot->link);
-      pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
-   }
-   list_for_each_entry_safe (struct pvr_srv_umq_slot,
-                             slot,
                              &srv_ctx->umq_inflight_slots,
                              link) {
-      const bool quiesced = (destroy_res == VK_SUCCESS) ||
-                            (slot->sync_fd >= 0 &&
-                             pvr_sync_fd_poll_ready(slot->sync_fd) > 0);
+      const bool quiesced = !srv_ws->base.compute_teardown_unquiesced &&
+                            ((destroy_res == VK_SUCCESS) ||
+                             (slot->sync_fd >= 0 &&
+                              pvr_sync_fd_poll_ready(slot->sync_fd) > 0));
       list_del(&slot->link);
       if (quiesced) {
          pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
@@ -449,9 +443,10 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
                              slot,
                              &srv_ctx->umq_pinned_slots,
                              link) {
-      const bool quiesced = (destroy_res == VK_SUCCESS) ||
-                            (slot->sync_fd >= 0 &&
-                             pvr_sync_fd_poll_ready(slot->sync_fd) > 0);
+      const bool quiesced = !srv_ws->base.compute_teardown_unquiesced &&
+                            ((destroy_res == VK_SUCCESS) ||
+                             (slot->sync_fd >= 0 &&
+                              pvr_sync_fd_poll_ready(slot->sync_fd) > 0));
       list_del(&slot->link);
       if (quiesced) {
          pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
@@ -464,7 +459,22 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
          list_addtail(&slot->link, &srv_ws->retained_umq_slots);
       }
    }
-   if (destroy_res == VK_SUCCESS) {
+   list_for_each_entry_safe (struct pvr_srv_umq_slot,
+                             slot,
+                             &srv_ctx->umq_idle_slots,
+                             link) {
+      list_del(&slot->link);
+      if (srv_ws->base.compute_teardown_unquiesced) {
+         if (slot->sync_fd >= 0) {
+            close(slot->sync_fd);
+            slot->sync_fd = -1;
+         }
+         list_addtail(&slot->link, &srv_ws->retained_umq_slots);
+      } else {
+         pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
+      }
+   }
+   if (!srv_ws->base.compute_teardown_unquiesced && destroy_res == VK_SUCCESS) {
       if (srv_ctx->cb_queue_bo && srv_ctx->cb_queue_bo->map)
          pvr_srv_winsys_buffer_unmap(srv_ctx->cb_queue_bo, false);
       if (srv_ctx->cb_queue_vma && srv_ctx->cb_queue_vma->bo)

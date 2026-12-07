@@ -1036,7 +1036,9 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
          if (queue->volcanic_wait_sync)
             vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
          queue->volcanic_wait_sync = signal_sync;
-         return vk_error(device, VK_ERROR_DEVICE_LOST);
+         return vk_device_set_lost(&device->vk,
+                                   "compute shmem slot sync export failed (%d)",
+                                   exp_res);
       }
    }
 
@@ -1549,24 +1551,31 @@ static void pvr_volcanic_append_cmd_bos(
                               bo,
                               &sub_cmd->control_stream.pvr_bo_list,
                               link) {
+            p_atomic_inc(&bo->ref_count);
             dst[idx++] = bo;
          }
       }
    }
-   list_for_each_entry (struct pvr_bo, bo, &cmd_buffer->bo_list, link)
+   list_for_each_entry (struct pvr_bo, bo, &cmd_buffer->bo_list, link) {
+      p_atomic_inc(&bo->ref_count);
       dst[idx++] = bo;
+   }
    list_for_each_entry (struct pvr_suballoc_bo,
                         sbo,
                         &cmd_buffer->suballoc_bo_list,
                         link) {
-      if (sbo->bo)
+      if (sbo->bo) {
+         p_atomic_inc(&sbo->bo->ref_count);
          dst[idx++] = sbo->bo;
+      }
    }
    util_dynarray_foreach (&cmd_buffer->compute_pipeline_bos,
                           struct pvr_bo *,
                           entry) {
-      if (*entry)
+      if (*entry) {
+         p_atomic_inc(&(*entry)->ref_count);
          dst[idx++] = *entry;
+      }
    }
 
    *idx_io = idx;
@@ -1663,14 +1672,30 @@ static VkResult pvr_volcanic_alloc_submit_bo_batch(
    return VK_SUCCESS;
 }
 
+static void pvr_volcanic_free_cmd_bo_batch(
+   struct pvr_device *device,
+   struct pvr_volcanic_deferred_bo_batch *batch)
+{
+   if (!batch)
+      return;
+
+   if (batch->sync_fd >= 0) {
+      close(batch->sync_fd);
+      batch->sync_fd = -1;
+   }
+   for (uint32_t i = 0U; i < batch->count; i++)
+      pvr_bo_free(device, batch->bos[i]);
+   vk_free(&device->vk.alloc, batch);
+}
+
 static void pvr_volcanic_retain_cmd_bo_batch(
    struct pvr_device *device,
    struct pvr_volcanic_deferred_bo_batch *batch)
 {
-   for (uint32_t i = 0U; i < batch->count; i++)
-      p_atomic_inc(&batch->bos[i]->ref_count);
-
-   batch->sync_fd = -1;
+   if (batch->sync_fd >= 0) {
+      close(batch->sync_fd);
+      batch->sync_fd = -1;
+   }
    simple_mtx_lock(&device->rs_mtx);
    list_addtail(&batch->link, &device->volcanic_deferred_bo_batches);
    simple_mtx_unlock(&device->rs_mtx);
@@ -1763,7 +1788,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
       }
    }
    if (result == VK_SUCCESS)
-      result = pvr_volcanic_write_xfb_counters(&work);
+      result = pvr_volcanic_write_xfb_counters(&work, accepted_out);
    memcpy(xfb_offsets, work.xfb.offsets, sizeof(work.xfb.offsets));
    if (submitted && !waited) {
       /* GPU may still be reading expanded streams/tables, direct-draw state
@@ -1792,8 +1817,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                   "indirect draw fence wait failed (%d)",
                                   result);
    }
-   if (recorded_batch)
-      vk_free(&device->vk.alloc, recorded_batch);
+   pvr_volcanic_free_cmd_bo_batch(device, recorded_batch);
    if (deferred_rt)
       vk_free(&device->vk.alloc, deferred_rt);
    pvr_volcanic_cmd_buffer_reset_state(&work);
@@ -1803,7 +1827,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
 static VkResult pvr_volcanic_submit_transfer_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
-   struct pvr_volcanic_sub_cmd *sub_cmd)
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool *accepted_out)
 {
    /* The previous GPU job or merged semaphore wait owns this dependency.
     * vk_sync_wait handles DRM syncobjs that implement only wait_many.
@@ -1814,7 +1839,7 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
       if (result != VK_SUCCESS)
          return result;
    }
-   return pvr_volcanic_execute_transfer_sub_cmd(device, sub_cmd);
+   return pvr_volcanic_execute_transfer_sub_cmd(device, sub_cmd, accepted_out);
 }
 
 static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
@@ -1888,10 +1913,12 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             }
             any_work_accepted = true;
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_TRANSFER) {
-            result = pvr_volcanic_submit_transfer_sub_cmd(device, queue, sub_cmd);
+            result = pvr_volcanic_submit_transfer_sub_cmd(device,
+                                                          queue,
+                                                          sub_cmd,
+                                                          &any_work_accepted);
             if (result != VK_SUCCESS)
                goto out;
-            any_work_accepted = true;
          } else if (sub_cmd->indirect_draws.size) {
             result = pvr_volcanic_submit_indirect(queue,
                                                   cmd_buffer,
@@ -1910,6 +1937,26 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                goto out;
             any_work_accepted = true;
          }
+      }
+   }
+
+   if (any_compute_submitted && submit_batch) {
+      int batch_fd = -1;
+      VkResult exp_res = VK_ERROR_DEVICE_LOST;
+      if (queue->volcanic_wait_sync) {
+         exp_res = vk_sync_export_sync_file(&device->vk,
+                                            queue->volcanic_wait_sync,
+                                            &batch_fd);
+      }
+      if (exp_res == VK_SUCCESS && batch_fd >= 0) {
+         submit_batch->sync_fd = batch_fd;
+      } else {
+         pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
+         submit_batch = NULL;
+         result = vk_device_set_lost(&device->vk,
+                                     "compute batch sync export failed (%d)",
+                                     exp_res);
+         goto out;
       }
    }
 
@@ -1942,30 +1989,14 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    }
 
 out:
+   if (any_work_accepted || (result == VK_SUCCESS && submit->wait_count > 0U))
+      p_atomic_inc(&queue->volcanic_submit_seq);
+
    if (result == VK_SUCCESS) {
       if (any_compute_submitted && submit_batch) {
-         int batch_fd = -1;
-         VkResult exp_res = VK_ERROR_DEVICE_LOST;
-         if (queue->volcanic_wait_sync) {
-            exp_res = vk_sync_export_sync_file(&device->vk,
-                                               queue->volcanic_wait_sync,
-                                               &batch_fd);
-         }
-         if (exp_res == VK_SUCCESS && batch_fd >= 0) {
-            for (uint32_t i = 0U; i < submit_batch->count; i++)
-               p_atomic_inc(&submit_batch->bos[i]->ref_count);
-            submit_batch->sync_fd = batch_fd;
-            list_addtail(&submit_batch->link,
-                         &queue->volcanic_inflight_bo_batches);
-            submit_batch = NULL;
-         } else {
-            pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
-            submit_batch = NULL;
-            result = vk_device_set_lost(
-               &device->vk,
-               "compute batch sync export failed (%d)",
-               exp_res);
-         }
+         list_addtail(&submit_batch->link,
+                      &queue->volcanic_inflight_bo_batches);
+         submit_batch = NULL;
       }
    } else {
       if (any_compute_submitted && submit_batch &&
@@ -1973,16 +2004,67 @@ out:
          pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
          submit_batch = NULL;
       }
-      if (any_work_accepted && result != VK_ERROR_DEVICE_LOST) {
+      if (result == VK_ERROR_DEVICE_LOST || any_work_accepted) {
          result = vk_device_set_lost(&device->vk,
-                                     "partial queue submission failed (%d)",
+                                     "queue submission failed (%d)",
                                      result);
       }
    }
 
-   if (submit_batch)
-      vk_free(&device->vk.alloc, submit_batch);
+   pvr_volcanic_free_cmd_bo_batch(device, submit_batch);
 
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+PVR_PER_ARCH(QueueSubmit2)(VkQueue _queue,
+                           uint32_t submitCount,
+                           const VkSubmitInfo2 *pSubmits,
+                           VkFence _fence)
+{
+   VK_FROM_HANDLE(pvr_queue, queue, _queue);
+
+   if (queue->vk.submit.mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
+       submitCount > 1U) {
+      bool any_submitted = false;
+      for (uint32_t i = 0U; i < submitCount; i++) {
+         const bool is_last = (i == submitCount - 1U);
+         const bool non_empty =
+            pSubmits[i].commandBufferInfoCount > 0U ||
+            pSubmits[i].waitSemaphoreInfoCount > 0U ||
+            pSubmits[i].signalSemaphoreInfoCount > 0U;
+         if (!is_last && !non_empty)
+            continue;
+
+         VkResult result = vk_common_QueueSubmit2(
+            _queue, 1U, &pSubmits[i], is_last ? _fence : VK_NULL_HANDLE);
+         if (result != VK_SUCCESS) {
+            if (any_submitted || result == VK_ERROR_DEVICE_LOST) {
+               return vk_device_set_lost(&queue->device->vk,
+                                         "queue submission failed (%d)",
+                                         result);
+            }
+            return result;
+         }
+         if (non_empty)
+            any_submitted = true;
+      }
+      return VK_SUCCESS;
+   }
+
+   const uint32_t start_seq = p_atomic_read(&queue->volcanic_submit_seq);
+   const enum vk_queue_submit_mode start_mode = queue->vk.submit.mode;
+   VkResult result =
+      vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
+   if (result != VK_SUCCESS &&
+       (result == VK_ERROR_DEVICE_LOST ||
+        p_atomic_read(&queue->volcanic_submit_seq) != start_seq ||
+        queue->vk.submit.mode != start_mode)) {
+      return vk_device_set_lost(
+         &queue->device->vk,
+         "queue submission failed after work was accepted (%d)",
+         result);
+   }
    return result;
 }
 
@@ -2051,6 +2133,9 @@ err_vk_queue_finish:
 static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
 {
    struct pvr_device *device = queue->device;
+
+   if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+      vk_queue_stop_submit_thread(&queue->vk);
 
    if (queue->volcanic_wait_sync) {
       if (vk_sync_wait(&device->vk,
@@ -2140,6 +2225,11 @@ VkResult pvr_volcanic_queues_create(struct pvr_device *device,
 
 void pvr_volcanic_queues_destroy(struct pvr_device *device)
 {
+   for (uint32_t i = 0U; i < device->queue_count; i++) {
+      if (device->queues[i].vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+         vk_queue_stop_submit_thread(&device->queues[i].vk);
+   }
+
    for (uint32_t i = 0U; i < device->queue_count; i++)
       pvr_volcanic_queue_finish(&device->queues[i]);
 

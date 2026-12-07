@@ -106,13 +106,24 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
    return rt;
 }
 
-void pvr_volcanic_rt_cache_fini(struct pvr_device *device)
+void pvr_volcanic_rt_cache_fini(struct pvr_device *device, bool unquiesced)
 {
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
-   for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++)
+   for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
+      struct pvr_rt_dataset *rt_dataset =
+         device->volcanic_rt_cache.entries[i].rt_dataset;
+      if (unquiesced)
+         pvr_volcanic_render_target_dataset_destroy_unquiesced_host(rt_dataset);
+      else
+         pvr_volcanic_render_target_dataset_destroy(rt_dataset);
+   }
+   if (unquiesced) {
+      pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
+         device->volcanic_rt_cache.last_dump);
+   } else {
       pvr_volcanic_render_target_dataset_destroy(
-         device->volcanic_rt_cache.entries[i].rt_dataset);
-   pvr_volcanic_render_target_dataset_destroy(device->volcanic_rt_cache.last_dump);
+         device->volcanic_rt_cache.last_dump);
+   }
    device->volcanic_rt_cache.last_dump = NULL;
    device->volcanic_rt_cache.count = 0U;
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
@@ -5356,7 +5367,8 @@ static VkResult read_xfb_counter(struct pvr_volcanic_cmd_buffer *work,
    return unmap_draw_buffer(ref.buffer, false);
 }
 
-VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work)
+VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work,
+                                         bool *modified_out)
 {
    util_dynarray_foreach(&work->xfb_counter_writes, struct pvr_volcanic_counter_write, write) {
       void *data;
@@ -5364,6 +5376,8 @@ VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work)
                                         sizeof(write->value), true, &data);
       if (result != VK_SUCCESS)
          return result;
+      if (modified_out)
+         *modified_out = true;
       memcpy(data, &write->value, sizeof(write->value));
       result = unmap_draw_buffer(write->ref.buffer, true);
       if (result != VK_SUCCESS)

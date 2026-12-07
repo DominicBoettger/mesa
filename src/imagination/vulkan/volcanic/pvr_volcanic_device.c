@@ -839,7 +839,7 @@ err_free_list_destroy:
    } else {
       pvr_free_list_destroy(device->global_free_list);
    }
-   pvr_volcanic_rt_cache_fini(device);
+   pvr_volcanic_rt_cache_fini(device, unquiesced);
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);
@@ -870,7 +870,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_volcanic_shmem_pool_fini(device);
 
    const bool unquiesced = device->ws->compute_teardown_unquiesced;
-   pvr_volcanic_rt_cache_fini(device);
+   pvr_volcanic_rt_cache_fini(device, unquiesced);
    for (uint32_t i = 0U; i < device->tile_buffer_state.buffer_count; i++) {
       pvr_volcanic_release_bo(device,
                               &device->tile_buffer_state.buffers[i],
@@ -890,7 +890,12 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
                              &device->volcanic_deferred_rt_datasets,
                              link) {
       list_del(&deferred_rt->link);
-      pvr_volcanic_render_target_dataset_destroy(deferred_rt->rt_dataset);
+      if (unquiesced) {
+         pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
+            deferred_rt->rt_dataset);
+      } else {
+         pvr_volcanic_render_target_dataset_destroy(deferred_rt->rt_dataset);
+      }
       vk_free(&device->vk.alloc, deferred_rt);
    }
 
