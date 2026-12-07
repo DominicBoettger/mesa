@@ -148,18 +148,17 @@ void pvr_volcanic_pack_cdm_fence_kernel_dep(pvr_dev_addr_t pds_data_offset,
                                           pvr_dev_addr_t pds_code_offset,
                                           uint32_t pds_data_size_chunks,
                                           uint32_t sd_type,
+                                          bool use_ext_block_type,
                                           uint32_t dwords_out[static 8])
 {
-   /* Volcanic CDM non-terminating PDS fence block emitted immediately before
-    * the dealloc-fence-and-terminate block: block_type=3 (COMPUTE_KERNEL_EXT),
-    * pds_seq_dep (BIT(27)), event_object_present=0,
-    * usc_common_shared=0, usc_target=ALL, 1x1x1 workgroup, max_instances=1.
+   /* Volcanic CDM non-terminating PDS fence block: CSF5 uses block_type=3
+    * (COMPUTE_KERNEL_EXT), while CSF4 (< 5) uses block_type=0 (COMPUTE_KERNEL).
     */
    const struct pvr_volcanic_cdm_kernel_info info = {
-      .use_ext_block_type = true,
+      .use_ext_block_type = use_ext_block_type,
       .indirect_present = false,
       .event_object_present = false,
-      .pds_seq_dep = true,
+      .pds_seq_dep = use_ext_block_type,
       .wg_mode = 0U,
       .usc_unified_size = 0U,
       .pds_temp_size = 0U,
@@ -192,6 +191,7 @@ void pvr_volcanic_pack_cdm_fence_kernel(pvr_dev_addr_t pds_data_offset,
                                           pds_code_offset,
                                           pds_data_size_chunks,
                                           VOLCANIC_CDMCTRL_SD_TYPE_PDS,
+                                          true,
                                           dwords_out);
 }
 
@@ -254,6 +254,30 @@ uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
    }
 
    return word;
+}
+
+uint64_t pvr_volcanic_pack_pds_doutu_src0_for_dev(
+   const struct pvr_device_info *dev_info,
+   pvr_dev_addr_t usc_exec_offset,
+   uint32_t usc_temps,
+   bool mode,
+   bool sample_rate,
+   bool instance_rate)
+{
+   const uint32_t cdm_csf =
+      PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
+   if (cdm_csf < 5U) {
+      const uint32_t temps_2reg = (usc_temps + 1U) >> 1;
+      assert((usc_exec_offset.addr & 3U) == 0U);
+      assert(temps_2reg <= 0x7fU);
+      return (usc_exec_offset.addr & UINT64_C(0xfffffffc)) |
+             ((uint64_t)(mode ? 1U : 0U) << 32) |
+             ((uint64_t)(sample_rate ? 1U : 0U) << 33) |
+             ((uint64_t)temps_2reg << 35);
+   }
+
+   return pvr_volcanic_pack_pds_doutu_src0(
+      usc_exec_offset, usc_temps, mode, sample_rate, instance_rate);
 }
 
 /* Noipa: GCC analyzes the visible definition when pack is inlined/called
@@ -471,7 +495,7 @@ void pvr_volcanic_emit_compute_pds(
        *   PVR_VOLCANIC_WGID_1COMP=1:        emit 1-component WGID.x (0x80000001)
        *   PVR_VOLCANIC_WGID_SRC0_TEMP1=1:   use temp64[1] (0x61 -> 0xf0001b09)
        */
-      uint32_t wgid_dest = VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE;
+      uint32_t wgid_dest = info->wgid_dest;
       const char *wgid_dest_env = getenv("PVR_VOLCANIC_WGID_DEST");
       if (wgid_dest_env && wgid_dest_env[0] >= '0' && wgid_dest_env[0] <= '3' &&
           wgid_dest_env[1] == '\0') {

@@ -34,6 +34,7 @@
 #include "fw-api/pvr_rogue_fwif_rf.h"
 #include "pvr_device_info.h"
 #include "pvr_srv.h"
+#include "pvr_srv_bo.h"
 #include "pvr_srv_bridge.h"
 #include "pvr_srv_job_common.h"
 #include "pvr_srv_job_compute.h"
@@ -43,6 +44,65 @@
 #include "util/os_file.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
+#include "vk_sync.h"
+
+struct pvr_volcanic_fwif_cdm_regs {
+   uint64_t tpu_border_colour_table;
+   uint64_t tpu_tag_cdm_ctrl;
+   uint64_t cdm_ctrl_stream_base;
+   uint64_t cdm_cb_queue;
+   uint32_t cdm_resume_pds1;
+   uint32_t pad_24;
+   uint64_t cdm_context_state_base_addr;
+   uint32_t cdm_item;
+   uint32_t pad_34;
+} __attribute__((aligned(8)));
+
+struct pvr_volcanic_fwif_cmd_cdm {
+   uint32_t frame_num;
+   uint32_t pad_04;
+   struct pvr_volcanic_fwif_cdm_regs regs;
+   uint32_t flags;
+   uint32_t num_shareds;
+   uint32_t max_num_temp_regions;
+   uint32_t usc_tasks_stride;
+   uint64_t reserved_50;
+   uint32_t wgp_checksum[8];
+} __attribute__((aligned(8)));
+
+struct pvr_volcanic_csf4_fwif_cdm_regs {
+   uint64_t tpu_border_colour_table;
+   uint64_t tpu_yuv_csc_coeff;
+   uint64_t cdm_cb_queue;
+   uint64_t cdm_cb_base;
+   uint32_t cdm_cb;
+   uint32_t pad_2c;
+   uint64_t cdm_stack_state;
+   uint64_t cdm_resume_pds1;
+   uint64_t cdm_context_state_base_addr;
+   uint32_t cdm_item;
+   uint32_t compute_cluster;
+} __attribute__((aligned(8)));
+
+struct pvr_volcanic_csf4_fwif_cmd_cdm {
+   uint32_t frame_num;
+   uint32_t pad_04;
+   struct pvr_volcanic_csf4_fwif_cdm_regs regs;
+   uint32_t flags;
+   uint32_t max_num_of_tasks;
+   uint32_t max_num_temp_regions;
+   uint32_t usc_tasks_stride;
+   uint32_t pad_60;
+   uint32_t execute_count;
+   uint64_t secure_csw[4];
+} __attribute__((aligned(8)));
+
+static bool pvr_volcanic_uses_umq(const struct pvr_device_info *dev_info)
+{
+   const uint32_t cdm_csf =
+      PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 0U);
+   return cdm_csf >= 2U && cdm_csf <= 4U;
+}
 
 VkResult pvr_srv_winsys_compute_ctx_create(
    struct pvr_winsys *ws,
@@ -50,27 +110,6 @@ VkResult pvr_srv_winsys_compute_ctx_create(
    const struct pvr_device_info *dev_info,
    struct pvr_winsys_compute_ctx **const ctx_out)
 {
-   /* TODO: handle non-rogue GPUs */
-   assert(dev_info->ident.arch == PVR_DEVICE_ARCH_ROGUE);
-   const struct pvr_rogue_winsys_compute_ctx_static_state *rogue_state =
-      &create_info->static_state.rogue;
-
-   struct rogue_fwif_static_computecontext_state static_state = {
-		.ctx_switch_regs = {
-			.cdm_context_pds0 = rogue_state->cdm_ctx_store_pds0,
-			.cdm_context_pds0_b = rogue_state->cdm_ctx_store_pds0_b,
-			.cdm_context_pds1 = rogue_state->cdm_ctx_store_pds1,
-
-			.cdm_terminate_pds = rogue_state->cdm_ctx_terminate_pds,
-			.cdm_terminate_pds1 = rogue_state->cdm_ctx_terminate_pds1,
-
-			.cdm_resume_pds0 = rogue_state->cdm_ctx_resume_pds0,
-			.cdm_resume_pds0_b = rogue_state->cdm_ctx_resume_pds0_b,
-		},
-	};
-
-   struct rogue_fwif_rf_cmd reset_cmd = { 0 };
-
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ws);
    struct pvr_srv_winsys_compute_ctx *srv_ctx;
    VkResult result;
@@ -86,22 +125,102 @@ VkResult pvr_srv_winsys_compute_ctx_create(
    if (result != VK_SUCCESS)
       goto err_free_srv_ctx;
 
-   /* TODO: Add support for reset framework. Currently we subtract
-    * reset_cmd.regs size from reset_cmd size to only pass empty flags field.
-    */
-   result = pvr_srv_rgx_create_compute_context(
-      ws->render_fd,
-      pvr_srv_from_winsys_priority(create_info->priority),
-      sizeof(reset_cmd) - sizeof(reset_cmd.regs),
-      (uint8_t *)&reset_cmd,
-      srv_ws->server_memctx_data,
-      sizeof(static_state),
-      (uint8_t *)&static_state,
-      0U,
-      RGX_CONTEXT_FLAG_DISABLESLR,
-      0U,
-      UINT_MAX,
-      &srv_ctx->handle);
+   if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      uint8_t volcanic_ctx_data[120] = { 0 };
+      if (create_info->static_state.volcanic.cdm_ctx_terminate_pds) {
+         uint64_t tp0 = create_info->static_state.volcanic.cdm_ctx_terminate_pds;
+         uint64_t tp1 = create_info->static_state.volcanic.cdm_ctx_terminate_pds1;
+         memcpy(volcanic_ctx_data + 0x10, &tp0, sizeof(tp0));
+         memcpy(volcanic_ctx_data + 0x18, &tp1, sizeof(tp1));
+      }
+
+      if (pvr_volcanic_uses_umq(dev_info)) {
+         pvr_dev_addr_t cbq_addr = PVR_DEV_ADDR_INVALID;
+
+         result = pvr_srv_winsys_buffer_create(
+            ws,
+            4096U,
+            4096U,
+            PVR_WINSYS_BO_TYPE_GPU,
+            PVR_WINSYS_BO_FLAG_CPU_ACCESS | PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
+            &srv_ctx->cb_queue_bo);
+         if (result != VK_SUCCESS)
+            goto err_close_timeline;
+
+         result = pvr_srv_winsys_heap_alloc(&srv_ws->general_heap.base,
+                                            4096U,
+                                            4096U,
+                                            &srv_ctx->cb_queue_vma);
+         if (result != VK_SUCCESS)
+            goto err_destroy_cbq_bo;
+
+         result = pvr_srv_winsys_vma_map(srv_ctx->cb_queue_vma,
+                                         srv_ctx->cb_queue_bo,
+                                         0U,
+                                         4096U,
+                                         &cbq_addr);
+         if (result != VK_SUCCESS)
+            goto err_free_cbq_vma;
+
+         result = pvr_srv_winsys_buffer_map(srv_ctx->cb_queue_bo, NULL);
+         if (result != VK_SUCCESS)
+            goto err_unmap_cbq_vma;
+
+         memset(srv_ctx->cb_queue_bo->map, 0, 4096U);
+         srv_ctx->cb_queue_va = cbq_addr.addr;
+      }
+
+      result = pvr_srv_rgx_create_compute_context(
+         ws->render_fd,
+         srv_ws->abi,
+         pvr_srv_from_winsys_priority(create_info->priority),
+         0U,
+         NULL,
+         srv_ws->server_memctx_data,
+         sizeof(volcanic_ctx_data),
+         volcanic_ctx_data,
+         0U,
+         RGX_CONTEXT_FLAG_DISABLESLR,
+         srv_ctx->cb_queue_va ? (srv_ctx->cb_queue_va + 0x400ULL) : 0ULL,
+         UINT_MAX,
+         &srv_ctx->handle);
+      if (result != VK_SUCCESS)
+         goto err_unmap_cbq_bo;
+   } else {
+      assert(dev_info->ident.arch == PVR_DEVICE_ARCH_ROGUE);
+      const struct pvr_rogue_winsys_compute_ctx_static_state *rogue_state =
+         &create_info->static_state.rogue;
+      struct rogue_fwif_static_computecontext_state static_state = {
+         .ctx_switch_regs = {
+            .cdm_context_pds0 = rogue_state->cdm_ctx_store_pds0,
+            .cdm_context_pds0_b = rogue_state->cdm_ctx_store_pds0_b,
+            .cdm_context_pds1 = rogue_state->cdm_ctx_store_pds1,
+            .cdm_terminate_pds = rogue_state->cdm_ctx_terminate_pds,
+            .cdm_terminate_pds1 = rogue_state->cdm_ctx_terminate_pds1,
+            .cdm_resume_pds0 = rogue_state->cdm_ctx_resume_pds0,
+            .cdm_resume_pds0_b = rogue_state->cdm_ctx_resume_pds0_b,
+         },
+      };
+      struct rogue_fwif_rf_cmd reset_cmd = { 0 };
+
+      /* TODO: Add support for reset framework. Currently we subtract
+       * reset_cmd.regs size from reset_cmd size to only pass empty flags field.
+       */
+      result = pvr_srv_rgx_create_compute_context(
+         ws->render_fd,
+         srv_ws->abi,
+         pvr_srv_from_winsys_priority(create_info->priority),
+         sizeof(reset_cmd) - sizeof(reset_cmd.regs),
+         (uint8_t *)&reset_cmd,
+         srv_ws->server_memctx_data,
+         sizeof(static_state),
+         (uint8_t *)&static_state,
+         0U,
+         RGX_CONTEXT_FLAG_DISABLESLR,
+         0U,
+         UINT_MAX,
+         &srv_ctx->handle);
+   }
    if (result != VK_SUCCESS)
       goto err_close_timeline;
 
@@ -111,6 +230,18 @@ VkResult pvr_srv_winsys_compute_ctx_create(
 
    return VK_SUCCESS;
 
+err_unmap_cbq_bo:
+   if (srv_ctx->cb_queue_bo && srv_ctx->cb_queue_bo->map)
+      pvr_srv_winsys_buffer_unmap(srv_ctx->cb_queue_bo, false);
+err_unmap_cbq_vma:
+   if (srv_ctx->cb_queue_vma && srv_ctx->cb_queue_vma->bo)
+      pvr_srv_winsys_vma_unmap(srv_ctx->cb_queue_vma);
+err_free_cbq_vma:
+   if (srv_ctx->cb_queue_vma)
+      pvr_srv_winsys_heap_free(srv_ctx->cb_queue_vma);
+err_destroy_cbq_bo:
+   if (srv_ctx->cb_queue_bo)
+      pvr_srv_winsys_buffer_destroy(srv_ctx->cb_queue_bo);
 err_close_timeline:
    close(srv_ctx->timeline);
 
@@ -127,6 +258,161 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
       to_pvr_srv_winsys_compute_ctx(ctx);
 
    pvr_srv_rgx_destroy_compute_context(srv_ws->base.render_fd, srv_ctx->handle);
+   if (srv_ctx->cb_queue_bo && srv_ctx->cb_queue_bo->map)
+      pvr_srv_winsys_buffer_unmap(srv_ctx->cb_queue_bo, false);
+   if (srv_ctx->cb_queue_vma && srv_ctx->cb_queue_vma->bo)
+      pvr_srv_winsys_vma_unmap(srv_ctx->cb_queue_vma);
+   if (srv_ctx->cb_queue_vma)
+      pvr_srv_winsys_heap_free(srv_ctx->cb_queue_vma);
+   if (srv_ctx->cb_queue_bo)
+      pvr_srv_winsys_buffer_destroy(srv_ctx->cb_queue_bo);
    close(srv_ctx->timeline);
    vk_free(srv_ws->base.alloc, srv_ctx);
+}
+
+VkResult pvr_volcanic_srv_winsys_compute_submit(
+   const struct pvr_winsys_compute_ctx *ctx,
+   const struct pvr_winsys_compute_submit_info *submit_info,
+   const struct pvr_device_info *dev_info,
+   struct vk_sync *signal_sync)
+{
+   const struct pvr_srv_winsys_compute_ctx *srv_ctx =
+      to_pvr_srv_winsys_compute_ctx(ctx);
+   const struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ctx->ws);
+   const uint8_t *stream = submit_info->fw_stream;
+   struct pvr_volcanic_fwif_cmd_cdm cmd = { 0 };
+   struct pvr_volcanic_csf4_fwif_cmd_cdm csf4_cmd = { 0 };
+   uint64_t border_color_table = 0;
+   uint64_t cdm_ctrl_stream_base = 0;
+   uint64_t cdm_context_state_base = 0;
+   uint32_t cdm_resume_pds1 = 0;
+   uint32_t cdm_item = 0;
+   uint32_t compute_cluster = 0;
+   uint32_t off = 8U; /* Skip 64-bit KMD_STREAM_HDR. */
+   const uint8_t *cmd_ptr;
+   uint32_t cmd_sz;
+   int in_fd = -1;
+   int fence = -1;
+   VkResult result;
+
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cdm_regs) == 56);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cmd_cdm) == 120);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_csf4_fwif_cdm_regs) == 72);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_csf4_fwif_cmd_cdm) == 136);
+
+   assert(submit_info->fw_stream_len >= 36U);
+
+   memcpy(&border_color_table, stream + off, sizeof(uint64_t));
+   off += sizeof(uint64_t);
+   memcpy(&cdm_ctrl_stream_base, stream + off, sizeof(uint64_t));
+   off += sizeof(uint64_t);
+   memcpy(&cdm_context_state_base, stream + off, sizeof(uint64_t));
+   off += sizeof(uint64_t);
+   memcpy(&cdm_resume_pds1, stream + off, sizeof(uint32_t));
+   off += sizeof(uint32_t);
+
+   if (PVR_HAS_FEATURE(dev_info, compute_morton_capable) &&
+       off + sizeof(uint32_t) <= submit_info->fw_stream_len) {
+      memcpy(&cdm_item, stream + off, sizeof(uint32_t));
+      off += sizeof(uint32_t);
+   }
+
+   if (PVR_HAS_FEATURE(dev_info, cluster_grouping) &&
+       off + sizeof(uint32_t) <= submit_info->fw_stream_len) {
+      memcpy(&compute_cluster, stream + off, sizeof(uint32_t));
+      off += sizeof(uint32_t);
+   }
+
+   if (pvr_volcanic_uses_umq(dev_info)) {
+      for (unsigned slot = 0U; slot < 4U; slot++) {
+         uint64_t *cbq_slot =
+            (uint64_t *)((uint8_t *)srv_ctx->cb_queue_bo->map + slot * 0x80U);
+         cbq_slot[0] = UINT64_MAX;
+         cbq_slot[1] = 0ULL;
+      }
+      uint32_t *rr_init = (uint32_t *)((uint8_t *)srv_ctx->cb_queue_bo->map + 0x400);
+      rr_init[0] = 0U;
+      rr_init[1] = 0U;
+
+      const uint64_t yuv_csc_va =
+         srv_ws->general_heap.base.static_data_carveout_addr.addr +
+         FWIF_GENERAL_HEAP_YUV_CSC_OFFSET_BYTES;
+
+      csf4_cmd.frame_num = submit_info->frame_num;
+      csf4_cmd.regs.tpu_border_colour_table = border_color_table >> 2;
+      csf4_cmd.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
+      csf4_cmd.regs.cdm_cb_queue = srv_ctx->cb_queue_va;
+      csf4_cmd.regs.cdm_cb_base = cdm_ctrl_stream_base;
+      csf4_cmd.regs.cdm_cb = 0xffffffffU;
+      csf4_cmd.regs.pad_2c = 0U;
+      csf4_cmd.regs.cdm_stack_state = srv_ctx->cb_queue_va + 0x800ULL;
+      csf4_cmd.regs.cdm_resume_pds1 = (uint64_t)cdm_resume_pds1;
+      csf4_cmd.regs.cdm_context_state_base_addr =
+         cdm_context_state_base & ~UINT64_C(0x7f);
+      csf4_cmd.regs.cdm_item = 0U;
+      csf4_cmd.regs.compute_cluster = 0U;
+      csf4_cmd.flags =
+         0x100U | (submit_info->flags.prevent_all_overlap ? BITFIELD_BIT(1) : 0U);
+
+      cmd_ptr = (const uint8_t *)&csf4_cmd;
+      cmd_sz = sizeof(csf4_cmd);
+   } else {
+      cmd.frame_num = submit_info->frame_num;
+      cmd.regs.tpu_border_colour_table = border_color_table;
+      cmd.regs.tpu_tag_cdm_ctrl = 0x2000000020ULL;
+      cmd.regs.cdm_ctrl_stream_base = cdm_ctrl_stream_base;
+      cmd.regs.cdm_context_state_base_addr = cdm_context_state_base;
+      cmd.regs.cdm_cb_queue =
+         cdm_context_state_base ? (cdm_context_state_base + 0x800ULL) : 0ULL;
+      cmd.regs.cdm_resume_pds1 = cdm_resume_pds1;
+      cmd.regs.cdm_item = cdm_item;
+      cmd.flags = BITFIELD_BIT(4) |
+                  (submit_info->flags.prevent_all_overlap ? BITFIELD_BIT(1) : 0U);
+
+      cmd_ptr = (const uint8_t *)&cmd;
+      cmd_sz = sizeof(cmd);
+   }
+
+   __asm__ volatile("dsb sy" ::: "memory");
+
+   if (submit_info->wait) {
+      struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);
+
+      if (srv_wait_sync->fd >= 0) {
+         in_fd = os_dupfd_cloexec(srv_wait_sync->fd);
+         if (in_fd == -1) {
+            return vk_errorf(NULL,
+                             VK_ERROR_OUT_OF_HOST_MEMORY,
+                             "dup called on wait sync failed, Errno: %s",
+                             strerror(errno));
+         }
+      }
+   }
+
+   do {
+      result = pvr_srv_rgx_kick_cdm(srv_ws->base.render_fd,
+                                    srv_ws->abi,
+                                    srv_ctx->handle,
+                                    in_fd,
+                                    srv_ctx->timeline,
+                                    "freepvr-cdm",
+                                    cmd_sz,
+                                    cmd_ptr,
+                                    submit_info->frame_num,
+                                    &fence);
+   } while (result == VK_NOT_READY);
+
+   if (in_fd >= 0)
+      close(in_fd);
+
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (signal_sync) {
+      pvr_srv_set_sync_payload(to_srv_sync(signal_sync), fence);
+   } else if (fence >= 0) {
+      close(fence);
+   }
+
+   return VK_SUCCESS;
 }

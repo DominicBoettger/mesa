@@ -49,6 +49,9 @@
 #define PVR_SRV_TRANSFER_3D_HEAP_IDENT "TQ3DParameters"
 #define PVR_SRV_USCCODE_HEAP_IDENT "USC Code"
 #define PVR_SRV_VISIBILITY_TEST_HEAP_IDENT "Visibility Test"
+#define PVR_SRV_PDS_INDIRECT_HEAP_IDENT "PDS Indirect State"
+#define PVR_SRV_VDM_DCE_HEAP_IDENT "Component Control"
+#define PVR_SRV_TEXTURE_STATE_HEAP_IDENT "Texture State"
 
 #define FWIF_PDS_HEAP_TOTAL_BYTES 4096
 #define FWIF_PDS_HEAP_VDM_SYNC_OFFSET_BYTES 0
@@ -61,6 +64,31 @@
 /*******************************************
     structure definitions
  *******************************************/
+struct pvr_srv_abi {
+   uint32_t ddk_major;
+   uint32_t ddk_minor;
+   uint32_t ddk_build;
+   uint32_t build_options;
+   bool is_ddk25_plus;
+   bool has_sync_prim_bridge;
+   uint32_t mm_pmr_unref;
+   uint32_t mm_new_ram_pmr;
+   uint32_t mm_ctx_create;
+   uint32_t mm_ctx_destroy;
+   uint32_t mm_heap_create;
+   uint32_t mm_heap_destroy;
+   uint32_t mm_map_pmr;
+   uint32_t mm_unmap_pmr;
+   uint32_t mm_heap_cfg_count;
+   uint32_t mm_heap_cfg_details;
+   uint32_t mm_reserve_range;
+   uint32_t mm_unreserve_range;
+   uint32_t mm_map_pages;
+   uint32_t mm_unmap_pages;
+   uint32_t dmabuf_export;
+   uint32_t rgxcmp_kick_cdm;
+};
+
 struct pvr_srv_winsys_heap {
    struct pvr_winsys_heap base;
 
@@ -69,6 +97,8 @@ struct pvr_srv_winsys_heap {
 
 struct pvr_srv_winsys {
    struct pvr_winsys base;
+
+   const struct pvr_srv_abi *abi;
 
    struct pvr_device *presignaled_sync_device;
    struct pvr_srv_sync *presignaled_sync;
@@ -81,13 +111,20 @@ struct pvr_srv_winsys {
    /* Required heaps */
    struct pvr_srv_winsys_heap general_heap;
    struct pvr_srv_winsys_heap pds_heap;
-   struct pvr_srv_winsys_heap transfer_3d_heap;
    struct pvr_srv_winsys_heap usc_heap;
    struct pvr_srv_winsys_heap vis_test_heap;
 
    /* Optional heaps */
+   bool transfer_3d_heap_present;
+   struct pvr_srv_winsys_heap transfer_3d_heap;
    bool rgn_hdr_heap_present;
    struct pvr_srv_winsys_heap rgn_hdr_heap;
+   bool pds_indirect_heap_present;
+   struct pvr_srv_winsys_heap pds_indirect_heap;
+   bool vdm_dce_heap_present;
+   struct pvr_srv_winsys_heap vdm_dce_heap;
+   bool texture_state_heap_present;
+   struct pvr_srv_winsys_heap texture_state_heap;
 
    /* vma's for carveout memory regions */
    struct pvr_winsys_vma *pds_vma;

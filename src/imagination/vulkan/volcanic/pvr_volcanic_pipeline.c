@@ -1669,9 +1669,15 @@ static VkResult pvr_volcanic_upload_compute_pds(
 
    if (!strip_doutw &&
        cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U) {
+      const uint32_t cdm_csf =
+         PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
+                               cdm_control_stream_format,
+                               5U);
       pds_info.has_workgroup_id = true;
       pds_info.workgroup_id_reg =
          cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start;
+      pds_info.wgid_dest =
+         (cdm_csf < 5U) ? 3U : VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE;
       const bool x_only = cs_data->volcanic.wgid_comps == 1;
       const bool narrow = x_only && (device->usc_compute_wgid_x_coeff_bo ||
          debug_get_bool_option("PVR_VOLCANIC_WGID_1COMP", false));
@@ -1686,12 +1692,17 @@ static VkResult pvr_volcanic_upload_compute_pds(
          /* Allocate 2 temp regs (temps_2reg=1) so r0 is legally allocated for
           * STMOV's DST_REG = TEMP[0].
           */
-         pds_info.coeff_doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
-            coeff_usc_exec_offset, 2U, false, false, false);
+         pds_info.coeff_doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
+            &device->pdevice->dev_info,
+            coeff_usc_exec_offset,
+            2U,
+            false,
+            false,
+            false);
       }
    }
 
-   const pvr_dev_addr_t usc_exec_offset = PVR_DEV_ADDR(
+   pvr_dev_addr_t usc_exec_offset = PVR_DEV_ADDR(
       (pipeline->compute.shader_bo->dev_addr.addr -
        device->heaps.usc_heap->base_addr.addr) +
       pipeline->compute.entry_offset);
@@ -1709,8 +1720,13 @@ static VkResult pvr_volcanic_upload_compute_pds(
          main_doutu_mode = true;
    }
 
-   pds_info.doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
-      usc_exec_offset, pipeline->compute.usc_temps, main_doutu_mode, false, false);
+   pds_info.doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
+      &device->pdevice->dev_info,
+      usc_exec_offset,
+      pipeline->compute.usc_temps,
+      main_doutu_mode,
+      false,
+      false);
 
    pvr_volcanic_emit_compute_pds(&pds_info, &pds_prog);
 
@@ -1755,6 +1771,23 @@ static VkResult pvr_volcanic_upload_compute_pds(
       for (uint32_t i = 0U; i < pds_prog.data_size_dw; i++)
          fprintf(stderr, " %08x", pds_prog.data[i]);
       fprintf(stderr, "\n");
+      {
+         struct pvr_suballoc_bo *pbo = pipeline->compute.pds_primary.pvr_bo;
+         const uint64_t code_va = device->heaps.pds_heap->base_addr.addr +
+                                  pipeline->compute.pds_primary.code_offset;
+         const uint32_t *code_map = (const uint32_t *)((const uint8_t *)pvr_bo_suballoc_get_map_addr(pbo) +
+                                                       (code_va - pbo->dev_addr.addr));
+         fprintf(stderr, "[pvr-volcanic]   pds_bo(va=0x%" PRIx64 "): %08x %08x\n",
+                 code_va, code_map[0], code_map[1]);
+      }
+      {
+         const uint64_t usc_va = pipeline->compute.shader_bo->dev_addr.addr +
+                                 pipeline->compute.entry_offset;
+         const uint32_t *usc_map = (const uint32_t *)((const uint8_t *)pvr_bo_suballoc_get_map_addr(pipeline->compute.shader_bo) +
+                                                      pipeline->compute.entry_offset);
+         fprintf(stderr, "[pvr-volcanic]   usc_bo(va=0x%" PRIx64 "): %08x %08x\n",
+                 usc_va, usc_map[0], usc_map[1]);
+      }
       if (pipeline->compute.const_pool_count > 0U) {
          fprintf(stderr,
                  "[pvr-volcanic]   const_pool(sh%u..sh%u, count=%u):",
@@ -1882,9 +1915,11 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
              bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_SH0 ||
              bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CS0);
          static const uint32_t volcanic_ctrl_end_usc[1] = { 0x8000031cU };
-         uint32_t min_dma_st_usc[16];
+         uint32_t min_dma_st_usc[32];
          unsigned min_dma_st_bytes = 0U;
          if (use_min_dma_st || use_dump_probe) {
+            unsigned off = 0U;
+            {
             /* Minimal 4-instruction (10-11 dword = 40-44 B, temps=3) clean-room
              * SSBO store shader v3 (min_dma_st) and ultra-minimal single-reg
              * dump_* probes (100% bit-identical r1=sr14*4, DMA.ST, CTRL.END):
@@ -1895,7 +1930,6 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
              *   3. DMA.ST   *(uint32_t *)(sh0:sh1 + r1) = r2 (4B, SF=4, fset=0, bypass+coh)
              *   4. CTRL.END fence_wait=1 (0x8000071c)
              */
-            unsigned off = 0U;
             struct pco_volcanic_int imul = {
                .op = PCO_VOLCANIC_INT_TEST_NONE,
                .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
@@ -2009,6 +2043,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                .fence_wait = 1U, /* wait on Wait-Fence 0 */
             };
             off += pco_volcanic_encode_ctrl(&end, min_dma_st_usc + off);
+            }
             assert(off <= ARRAY_SIZE(min_dma_st_usc));
             min_dma_st_bytes = off * sizeof(uint32_t);
          }
@@ -2111,6 +2146,14 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          memcpy(pipeline->compute.binary_copy, bin_data, bin_size);
          pipeline->compute.binary_size = bin_size;
          pipeline->binary_encoded = true;
+         if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+            const uint32_t *uw = (const uint32_t *)bin_data;
+            uint32_t udw = bin_size / sizeof(uint32_t);
+            fprintf(stderr, "[pvr-volcanic]   usc_bin(%uB/%udw):", bin_size, udw);
+            for (uint32_t u = 0; u < udw; u++)
+               fprintf(stderr, " %08x", uw[u]);
+            fprintf(stderr, "\n");
+         }
       }
 
       ralloc_free(mem_ctx);

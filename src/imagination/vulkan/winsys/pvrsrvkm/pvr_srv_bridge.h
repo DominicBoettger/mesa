@@ -886,7 +886,11 @@ VkResult pvr_srv_sw_sync_timeline_increment(int sw_timeline_fd,
    Bridge function prototypes
  ******************************************************************************/
 
-VkResult pvr_srv_connection_create(int fd, uint64_t *const bvnc_out);
+struct pvr_srv_abi;
+
+VkResult pvr_srv_connection_create(int fd,
+                                   const struct pvr_srv_abi *abi,
+                                   uint64_t *const bvnc_out);
 void pvr_srv_connection_destroy(int fd);
 
 VkResult pvr_srv_get_multicore_info(int fd,
@@ -905,8 +909,11 @@ VkResult pvr_srv_set_sync_primitive(int fd,
                                     uint32_t index,
                                     uint32_t value);
 
-VkResult pvr_srv_get_heap_count(int fd, uint32_t *const heap_count_out);
+VkResult pvr_srv_get_heap_count(int fd,
+                                const struct pvr_srv_abi *abi,
+                                uint32_t *const heap_count_out);
 VkResult pvr_srv_get_heap_details(int fd,
+                                  const struct pvr_srv_abi *abi,
                                   uint32_t heap_index,
                                   uint32_t buffer_size,
                                   char *const buffer_out,
@@ -916,26 +923,37 @@ VkResult pvr_srv_get_heap_details(int fd,
                                   uint32_t *const log2_page_size_out);
 
 VkResult pvr_srv_int_heap_create(int fd,
+                                 const struct pvr_srv_abi *abi,
+                                 uint32_t heap_index,
                                  pvr_dev_addr_t base_address,
                                  uint64_t size,
                                  uint32_t log2_page_size,
                                  void *server_memctx,
                                  void **const server_heap_out);
-void pvr_srv_int_heap_destroy(int fd, void *server_heap);
+void pvr_srv_int_heap_destroy(int fd,
+                              const struct pvr_srv_abi *abi,
+                              void *server_heap);
 
 VkResult pvr_srv_int_ctx_create(int fd,
+                                const struct pvr_srv_abi *abi,
                                 void **const server_memctx_out,
                                 void **const server_memctx_data_out);
-void pvr_srv_int_ctx_destroy(int fd, void *server_memctx);
+void pvr_srv_int_ctx_destroy(int fd,
+                             const struct pvr_srv_abi *abi,
+                             void *server_memctx);
 
 VkResult pvr_srv_int_reserve_addr(int fd,
+                                  const struct pvr_srv_abi *abi,
                                   void *server_heap,
                                   pvr_dev_addr_t addr,
                                   uint64_t size,
                                   void **const reservation_out);
-void pvr_srv_int_unreserve_addr(int fd, void *reservation);
+void pvr_srv_int_unreserve_addr(int fd,
+                                const struct pvr_srv_abi *abi,
+                                void *reservation);
 
 VkResult pvr_srv_alloc_pmr(int fd,
+                           const struct pvr_srv_abi *abi,
                            uint64_t size,
                            uint64_t block_size,
                            uint32_t phy_blocks,
@@ -944,9 +962,10 @@ VkResult pvr_srv_alloc_pmr(int fd,
                            uint64_t flags,
                            uint32_t pid,
                            void **const pmr_out);
-void pvr_srv_free_pmr(int fd, void *pmr);
+void pvr_srv_free_pmr(int fd, const struct pvr_srv_abi *abi, void *pmr);
 
 VkResult pvr_srv_int_map_pages(int fd,
+                               const struct pvr_srv_abi *abi,
                                void *reservation,
                                void *pmr,
                                uint32_t page_count,
@@ -954,17 +973,21 @@ VkResult pvr_srv_int_map_pages(int fd,
                                uint64_t flags,
                                pvr_dev_addr_t addr);
 void pvr_srv_int_unmap_pages(int fd,
+                             const struct pvr_srv_abi *abi,
                              void *reservation,
                              pvr_dev_addr_t dev_addr,
                              uint32_t page_count);
 
 VkResult pvr_srv_int_map_pmr(int fd,
+                             const struct pvr_srv_abi *abi,
                              void *server_heap,
                              void *reservation,
                              void *pmr,
                              uint64_t flags,
                              void **const mapping_out);
-void pvr_srv_int_unmap_pmr(int fd, void *mapping);
+void pvr_srv_int_unmap_pmr(int fd,
+                           const struct pvr_srv_abi *abi,
+                           void *mapping);
 
 VkResult pvr_srv_physmem_import_dmabuf(int fd,
                                        int buffer_fd,
@@ -972,10 +995,14 @@ VkResult pvr_srv_physmem_import_dmabuf(int fd,
                                        void **const pmr_out,
                                        uint64_t *const size_out,
                                        uint64_t *const align_out);
-VkResult pvr_srv_physmem_export_dmabuf(int fd, void *pmr, int *const fd_out);
+VkResult pvr_srv_physmem_export_dmabuf(int fd,
+                                       const struct pvr_srv_abi *abi,
+                                       void *pmr,
+                                       int *const fd_out);
 
 VkResult
 pvr_srv_rgx_create_compute_context(int fd,
+                                   const struct pvr_srv_abi *abi,
                                    uint32_t priority,
                                    uint32_t reset_framework_cmd_size,
                                    uint8_t *reset_framework_cmd,
@@ -1009,6 +1036,17 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
                                    uint64_t max_deadline_us,
                                    char *update_fence_name,
                                    int32_t *const update_fence_out);
+
+VkResult pvr_srv_rgx_kick_cdm(int fd,
+                              const struct pvr_srv_abi *abi,
+                              void *compute_context,
+                              int32_t check_fence_fd,
+                              int32_t update_timeline,
+                              const char *update_fence_name,
+                              uint32_t cmd_size,
+                              const uint8_t *dm_cmd,
+                              uint32_t ext_job_ref,
+                              int32_t *const update_fence_out);
 
 VkResult pvr_srv_rgx_create_transfer_context(int fd,
                                              uint32_t priority,

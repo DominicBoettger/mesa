@@ -146,6 +146,7 @@ static VkResult pvr_srv_heap_init(
    uint64_t size;
 
    result = pvr_srv_get_heap_details(srv_ws->base.render_fd,
+                                     srv_ws->abi,
                                      heap_idx,
                                      0,
                                      NULL,
@@ -175,6 +176,8 @@ static VkResult pvr_srv_heap_init(
 
    /* Create server-side counterpart of Device Memory heap */
    result = pvr_srv_int_heap_create(srv_ws->base.render_fd,
+                                    srv_ws->abi,
+                                    heap_idx,
                                     srv_heap->base.base_addr,
                                     srv_heap->base.size,
                                     srv_heap->base.log2_page_size,
@@ -194,7 +197,9 @@ static bool pvr_srv_heap_finish(struct pvr_srv_winsys *srv_ws,
    if (!pvr_winsys_helper_winsys_heap_finish(&srv_heap->base))
       return false;
 
-   pvr_srv_int_heap_destroy(srv_ws->base.render_fd, srv_heap->server_heap);
+   pvr_srv_int_heap_destroy(srv_ws->base.render_fd,
+                            srv_ws->abi,
+                            srv_heap->server_heap);
 
    return true;
 }
@@ -215,16 +220,20 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
    const struct pvr_winsys_static_data_offsets no_static_data_offsets = { 0 };
 
    char heap_name[PVR_SRV_DEVMEM_HEAPNAME_MAXLENGTH];
+   int texture_state_heap_idx = -1;
+   int pds_indirect_heap_idx = -1;
    int transfer_3d_heap_idx = -1;
    int vis_test_heap_idx = -1;
    int general_heap_idx = -1;
    int rgn_hdr_heap_idx = -1;
+   int vdm_dce_heap_idx = -1;
    int pds_heap_idx = -1;
    int usc_heap_idx = -1;
    uint32_t heap_count;
    VkResult result;
 
    result = pvr_srv_int_ctx_create(srv_ws->base.render_fd,
+                                   srv_ws->abi,
                                    &srv_ws->server_memctx,
                                    &srv_ws->server_memctx_data);
    if (result != VK_SUCCESS)
@@ -233,7 +242,9 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
    os_get_page_size(&srv_ws->base.page_size);
    srv_ws->base.log2_page_size = util_logbase2(srv_ws->base.page_size);
 
-   result = pvr_srv_get_heap_count(srv_ws->base.render_fd, &heap_count);
+   result = pvr_srv_get_heap_count(srv_ws->base.render_fd,
+                                   srv_ws->abi,
+                                   &heap_count);
    if (result != VK_SUCCESS)
       goto err_pvr_srv_int_ctx_destroy;
 
@@ -241,6 +252,7 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
 
    for (uint32_t i = 0; i < heap_count; i++) {
       result = pvr_srv_get_heap_details(srv_ws->base.render_fd,
+                                        srv_ws->abi,
                                         i,
                                         sizeof(heap_name),
                                         heap_name,
@@ -280,15 +292,29 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
       } else if (pvr_srv_heap_needs_init(vis_test_heap_idx, heap_name,
                                          PVR_SRV_VISIBILITY_TEST_HEAP_IDENT)) {
          vis_test_heap_idx = i;
+
+      } else if (pvr_srv_heap_needs_init(pds_indirect_heap_idx, heap_name,
+                                         PVR_SRV_PDS_INDIRECT_HEAP_IDENT)) {
+         pds_indirect_heap_idx = i;
+
+      } else if (pvr_srv_heap_needs_init(vdm_dce_heap_idx, heap_name,
+                                         PVR_SRV_VDM_DCE_HEAP_IDENT)) {
+         vdm_dce_heap_idx = i;
+
+      } else if (pvr_srv_heap_needs_init(texture_state_heap_idx, heap_name,
+                                         PVR_SRV_TEXTURE_STATE_HEAP_IDENT)) {
+         texture_state_heap_idx = i;
       }
    }
 
 #undef pvr_srv_heap_needs_init
 
-   /* Check for and initialise required heaps. */
+   /* Check for and initialise required heaps.
+    * Volcanic DDK 25.3+ omits the legacy TQ3DParameters heap.
+    */
    if (general_heap_idx == -1 || pds_heap_idx == -1 ||
-       transfer_3d_heap_idx == -1 || usc_heap_idx == -1 ||
-       vis_test_heap_idx == -1) {
+       (!srv_ws->abi->is_ddk25_plus && transfer_3d_heap_idx == -1) ||
+       usc_heap_idx == -1 || vis_test_heap_idx == -1) {
       result = vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
       goto err_pvr_srv_int_ctx_destroy;
    }
@@ -307,12 +333,16 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
    if (result != VK_SUCCESS)
       goto err_pvr_srv_heap_finish_general;
 
-   result = pvr_srv_heap_init(srv_ws,
-                              &srv_ws->transfer_3d_heap,
-                              transfer_3d_heap_idx,
-                              &no_static_data_offsets);
-   if (result != VK_SUCCESS)
-      goto err_pvr_srv_heap_finish_pds;
+   if (transfer_3d_heap_idx != -1) {
+      result = pvr_srv_heap_init(srv_ws,
+                                 &srv_ws->transfer_3d_heap,
+                                 transfer_3d_heap_idx,
+                                 &no_static_data_offsets);
+      if (result != VK_SUCCESS)
+         goto err_pvr_srv_heap_finish_pds;
+
+      srv_ws->transfer_3d_heap_present = true;
+   }
 
    result = pvr_srv_heap_init(srv_ws,
                               &srv_ws->usc_heap,
@@ -342,6 +372,45 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
       srv_ws->rgn_hdr_heap_present = false;
    }
 
+   if (pds_indirect_heap_idx != -1) {
+      result = pvr_srv_heap_init(srv_ws,
+                                 &srv_ws->pds_indirect_heap,
+                                 pds_indirect_heap_idx,
+                                 &no_static_data_offsets);
+      if (result != VK_SUCCESS)
+         goto err_pvr_srv_heap_finish_rgn_hdr;
+
+      srv_ws->pds_indirect_heap_present = true;
+   } else {
+      srv_ws->pds_indirect_heap_present = false;
+   }
+
+   if (vdm_dce_heap_idx != -1) {
+      result = pvr_srv_heap_init(srv_ws,
+                                 &srv_ws->vdm_dce_heap,
+                                 vdm_dce_heap_idx,
+                                 &no_static_data_offsets);
+      if (result != VK_SUCCESS)
+         goto err_pvr_srv_heap_finish_pds_indirect;
+
+      srv_ws->vdm_dce_heap_present = true;
+   } else {
+      srv_ws->vdm_dce_heap_present = false;
+   }
+
+   if (texture_state_heap_idx != -1) {
+      result = pvr_srv_heap_init(srv_ws,
+                                 &srv_ws->texture_state_heap,
+                                 texture_state_heap_idx,
+                                 &no_static_data_offsets);
+      if (result != VK_SUCCESS)
+         goto err_pvr_srv_heap_finish_vdm_dce;
+
+      srv_ws->texture_state_heap_present = true;
+   } else {
+      srv_ws->texture_state_heap_present = false;
+   }
+
    result =
       pvr_winsys_helper_allocate_static_memory(&srv_ws->base,
                                                pvr_srv_heap_alloc_carveout,
@@ -352,7 +421,7 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
                                                &srv_ws->pds_vma,
                                                &srv_ws->usc_vma);
    if (result != VK_SUCCESS)
-      goto err_pvr_srv_heap_finish_rgn_hdr;
+      goto err_pvr_srv_heap_finish_texture_state;
 
    result = pvr_winsys_helper_fill_static_memory(&srv_ws->base,
                                                  srv_ws->general_vma,
@@ -368,6 +437,18 @@ err_pvr_srv_free_static_memory:
                                         srv_ws->pds_vma,
                                         srv_ws->usc_vma);
 
+err_pvr_srv_heap_finish_texture_state:
+   if (srv_ws->texture_state_heap_present)
+      pvr_srv_heap_finish(srv_ws, &srv_ws->texture_state_heap);
+
+err_pvr_srv_heap_finish_vdm_dce:
+   if (srv_ws->vdm_dce_heap_present)
+      pvr_srv_heap_finish(srv_ws, &srv_ws->vdm_dce_heap);
+
+err_pvr_srv_heap_finish_pds_indirect:
+   if (srv_ws->pds_indirect_heap_present)
+      pvr_srv_heap_finish(srv_ws, &srv_ws->pds_indirect_heap);
+
 err_pvr_srv_heap_finish_rgn_hdr:
    if (srv_ws->rgn_hdr_heap_present)
       pvr_srv_heap_finish(srv_ws, &srv_ws->rgn_hdr_heap);
@@ -379,7 +460,8 @@ err_pvr_srv_heap_finish_usc:
    pvr_srv_heap_finish(srv_ws, &srv_ws->usc_heap);
 
 err_pvr_srv_heap_finish_transfer_3d:
-   pvr_srv_heap_finish(srv_ws, &srv_ws->transfer_3d_heap);
+   if (srv_ws->transfer_3d_heap_present)
+      pvr_srv_heap_finish(srv_ws, &srv_ws->transfer_3d_heap);
 
 err_pvr_srv_heap_finish_pds:
    pvr_srv_heap_finish(srv_ws, &srv_ws->pds_heap);
@@ -388,7 +470,9 @@ err_pvr_srv_heap_finish_general:
    pvr_srv_heap_finish(srv_ws, &srv_ws->general_heap);
 
 err_pvr_srv_int_ctx_destroy:
-   pvr_srv_int_ctx_destroy(srv_ws->base.render_fd, srv_ws->server_memctx);
+   pvr_srv_int_ctx_destroy(srv_ws->base.render_fd,
+                           srv_ws->abi,
+                           srv_ws->server_memctx);
 
    return result;
 }
@@ -398,6 +482,30 @@ static void pvr_srv_memctx_finish(struct pvr_srv_winsys *srv_ws)
    pvr_winsys_helper_free_static_memory(srv_ws->general_vma,
                                         srv_ws->pds_vma,
                                         srv_ws->usc_vma);
+
+   if (srv_ws->texture_state_heap_present) {
+      if (!pvr_srv_heap_finish(srv_ws, &srv_ws->texture_state_heap)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "Texture state heap in use, can not deinit");
+      }
+   }
+
+   if (srv_ws->vdm_dce_heap_present) {
+      if (!pvr_srv_heap_finish(srv_ws, &srv_ws->vdm_dce_heap)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "VDM DCE heap in use, can not deinit");
+      }
+   }
+
+   if (srv_ws->pds_indirect_heap_present) {
+      if (!pvr_srv_heap_finish(srv_ws, &srv_ws->pds_indirect_heap)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "PDS indirect heap in use, can not deinit");
+      }
+   }
 
    if (srv_ws->rgn_hdr_heap_present) {
       if (!pvr_srv_heap_finish(srv_ws, &srv_ws->rgn_hdr_heap)) {
@@ -416,10 +524,12 @@ static void pvr_srv_memctx_finish(struct pvr_srv_winsys *srv_ws)
    if (!pvr_srv_heap_finish(srv_ws, &srv_ws->usc_heap))
       vk_errorf(NULL, VK_ERROR_UNKNOWN, "USC heap in use, can not deinit");
 
-   if (!pvr_srv_heap_finish(srv_ws, &srv_ws->transfer_3d_heap)) {
-      vk_errorf(NULL,
-                VK_ERROR_UNKNOWN,
-                "Transfer 3D heap in use, can not deinit");
+   if (srv_ws->transfer_3d_heap_present) {
+      if (!pvr_srv_heap_finish(srv_ws, &srv_ws->transfer_3d_heap)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "Transfer 3D heap in use, can not deinit");
+      }
    }
 
    if (!pvr_srv_heap_finish(srv_ws, &srv_ws->pds_heap))
@@ -429,7 +539,9 @@ static void pvr_srv_memctx_finish(struct pvr_srv_winsys *srv_ws)
       vk_errorf(NULL, VK_ERROR_UNKNOWN, "General heap in use, can not deinit");
    }
 
-   pvr_srv_int_ctx_destroy(srv_ws->base.render_fd, srv_ws->server_memctx);
+   pvr_srv_int_ctx_destroy(srv_ws->base.render_fd,
+                           srv_ws->abi,
+                           srv_ws->server_memctx);
 }
 
 static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
@@ -442,7 +554,9 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
                       &srv_ws->presignaled_sync->base);
    }
 
-   pvr_srv_sync_prim_block_finish(srv_ws);
+   if (srv_ws->abi->has_sync_prim_bridge)
+      pvr_srv_sync_prim_block_finish(srv_ws);
+
    pvr_srv_memctx_finish(srv_ws);
    vk_free(ws->alloc, srv_ws);
    pvr_srv_connection_destroy(fd);
@@ -609,7 +723,10 @@ static void pvr_srv_winsys_get_heaps_info(struct pvr_winsys *ws,
 
    heaps->general_heap = &srv_ws->general_heap.base;
    heaps->pds_heap = &srv_ws->pds_heap.base;
-   heaps->transfer_frag_heap = &srv_ws->transfer_3d_heap.base;
+   if (srv_ws->transfer_3d_heap_present)
+      heaps->transfer_frag_heap = &srv_ws->transfer_3d_heap.base;
+   else
+      heaps->transfer_frag_heap = &srv_ws->general_heap.base;
    heaps->usc_heap = &srv_ws->usc_heap.base;
    heaps->vis_test_heap = &srv_ws->vis_test_heap.base;
 
@@ -618,9 +735,20 @@ static void pvr_srv_winsys_get_heaps_info(struct pvr_winsys *ws,
    else
       heaps->rgn_hdr_heap = &srv_ws->general_heap.base;
 
-   heaps->pds_indirect_heap = NULL;
-   heaps->vdm_dce_heap = NULL;
-   heaps->texture_state_heap = NULL;
+   if (srv_ws->pds_indirect_heap_present)
+      heaps->pds_indirect_heap = &srv_ws->pds_indirect_heap.base;
+   else
+      heaps->pds_indirect_heap = NULL;
+
+   if (srv_ws->vdm_dce_heap_present)
+      heaps->vdm_dce_heap = &srv_ws->vdm_dce_heap.base;
+   else
+      heaps->vdm_dce_heap = NULL;
+
+   if (srv_ws->texture_state_heap_present)
+      heaps->texture_state_heap = &srv_ws->texture_state_heap.base;
+   else
+      heaps->texture_state_heap = NULL;
 }
 
 #define PER_ARCH_FUNCS(arch)                                       \
@@ -650,6 +778,7 @@ static void pvr_srv_winsys_get_heaps_info(struct pvr_winsys *ws,
       struct vk_sync *signal_sync)
 
 PER_ARCH_FUNCS(rogue);
+PER_ARCH_FUNCS(volcanic);
 
 #define SRV_WINSYS(arch)                                                      \
    static const struct pvr_winsys_ops pvr_##arch##_srv_winsys_ops = {         \
@@ -684,33 +813,123 @@ PER_ARCH_FUNCS(rogue);
    }
 
 SRV_WINSYS(rogue);
+SRV_WINSYS(volcanic);
 
-static bool pvr_is_driver_compatible(int render_fd)
+static const struct pvr_srv_abi pvr_srv_abi_table[] = {
+   {
+      .ddk_major = 1U,
+      .ddk_minor = 17U,
+      .ddk_build = PVR_SRV_VERSION_BUILD,
+      .build_options = RGX_BUILD_OPTIONS,
+      .is_ddk25_plus = false,
+      .has_sync_prim_bridge = true,
+      .mm_pmr_unref = PVR_SRV_BRIDGE_MM_PMRUNREFUNLOCKPMR,
+      .mm_new_ram_pmr = PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR,
+      .mm_ctx_create = PVR_SRV_BRIDGE_MM_DEVMEMINTCTXCREATE,
+      .mm_ctx_destroy = PVR_SRV_BRIDGE_MM_DEVMEMINTCTXDESTROY,
+      .mm_heap_create = PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE,
+      .mm_heap_destroy = PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPDESTROY,
+      .mm_map_pmr = PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPMR,
+      .mm_unmap_pmr = PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPMR,
+      .mm_heap_cfg_count = PVR_SRV_BRIDGE_MM_HEAPCFGHEAPCOUNT,
+      .mm_heap_cfg_details = PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS,
+      .mm_reserve_range = PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGE,
+      .mm_unreserve_range = PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE,
+      .mm_map_pages = PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPAGES,
+      .mm_unmap_pages = PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES,
+      .dmabuf_export = PVR_SRV_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF,
+      .rgxcmp_kick_cdm = PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM2,
+   },
+   {
+      .ddk_major = 25U,
+      .ddk_minor = 3U,
+      .ddk_build = 6908880U,
+      .build_options = 0x80020018U,
+      .is_ddk25_plus = true,
+      .has_sync_prim_bridge = false,
+      .mm_pmr_unref = 7U,
+      .mm_new_ram_pmr = 8U,
+      .mm_ctx_create = 9U,
+      .mm_ctx_destroy = 10U,
+      .mm_heap_create = 11U,
+      .mm_heap_destroy = 12U,
+      .mm_map_pmr = 13U,
+      .mm_unmap_pmr = 14U,
+      .mm_heap_cfg_count = 22U,
+      .mm_heap_cfg_details = 24U,
+      .mm_reserve_range = 30U,
+      .mm_unreserve_range = 31U,
+      .mm_map_pages = 32U,
+      .mm_unmap_pages = 33U,
+      .dmabuf_export = 1U,
+      .rgxcmp_kick_cdm = 8U,
+   },
+   {
+      .ddk_major = 26U,
+      .ddk_minor = 1U,
+      .ddk_build = 6967606U,
+      .build_options = 0x80020018U,
+      .is_ddk25_plus = true,
+      .has_sync_prim_bridge = false,
+      .mm_pmr_unref = 7U,
+      .mm_new_ram_pmr = 8U,
+      .mm_ctx_create = 9U,
+      .mm_ctx_destroy = 10U,
+      .mm_heap_create = 11U,
+      .mm_heap_destroy = 12U,
+      .mm_map_pmr = 13U,
+      .mm_unmap_pmr = 14U,
+      .mm_heap_cfg_count = 23U,
+      .mm_heap_cfg_details = 25U,
+      .mm_reserve_range = 31U,
+      .mm_unreserve_range = 32U,
+      .mm_map_pages = 33U,
+      .mm_unmap_pages = 34U,
+      .dmabuf_export = 1U,
+      .rgxcmp_kick_cdm = 8U,
+   },
+};
+
+static const struct pvr_srv_abi *pvr_srv_select_abi(int render_fd)
 {
+   const struct pvr_srv_abi *selected = NULL;
    drmVersionPtr version;
 
    version = drmGetVersion(render_fd);
    if (!version)
-      return false;
+      return NULL;
 
    assert(strcmp(version->name, PVR_SRV_DRIVER_NAME) == 0);
 
-   /* Only the 1.17 driver is supported for now. */
-   if (version->version_major != PVR_SRV_VERSION_MAJ ||
-       version->version_minor != PVR_SRV_VERSION_MIN) {
+   for (unsigned i = 0; i < ARRAY_SIZE(pvr_srv_abi_table); i++) {
+      const struct pvr_srv_abi *entry = &pvr_srv_abi_table[i];
+
+      if ((uint32_t)version->version_major != entry->ddk_major ||
+          (uint32_t)version->version_minor != entry->ddk_minor) {
+         continue;
+      }
+
+      if (entry->is_ddk25_plus &&
+          (uint32_t)version->version_patchlevel != entry->ddk_build) {
+         continue;
+      }
+
+      selected = entry;
+      break;
+   }
+
+   if (!selected) {
       vk_errorf(NULL,
                 VK_ERROR_INCOMPATIBLE_DRIVER,
-                "Unsupported downstream driver version (%u.%u)",
+                "Unsupported downstream driver version (%u.%u.%u)",
                 version->version_major,
-                version->version_minor);
-      drmFreeVersion(version);
-
-      return false;
+                version->version_minor,
+                version->version_patchlevel);
    }
 
    drmFreeVersion(version);
 
-   return true;
+   return selected;
 }
 
 VkResult pvr_srv_winsys_create(const int render_fd,
@@ -718,18 +937,20 @@ VkResult pvr_srv_winsys_create(const int render_fd,
                                const VkAllocationCallbacks *alloc,
                                struct pvr_winsys **const ws_out)
 {
+   const struct pvr_srv_abi *abi;
    struct pvr_srv_winsys *srv_ws;
    VkResult result;
    uint64_t bvnc;
 
-   if (!pvr_is_driver_compatible(render_fd))
+   abi = pvr_srv_select_abi(render_fd);
+   if (!abi)
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
    result = pvr_srv_init_module(render_fd, PVR_SRVKM_MODULE_TYPE_SERVICES);
    if (result != VK_SUCCESS)
       goto err_out;
 
-   result = pvr_srv_connection_create(render_fd, &bvnc);
+   result = pvr_srv_connection_create(render_fd, abi, &bvnc);
    if (result != VK_SUCCESS)
       goto err_out;
 
@@ -740,21 +961,31 @@ VkResult pvr_srv_winsys_create(const int render_fd,
       goto err_pvr_srv_connection_destroy;
    }
 
+   srv_ws->abi = abi;
+
    int ret = pvr_device_info_init(&srv_ws->dev_info, bvnc);
    if (ret) {
-      return vk_errorf(NULL,
-                       VK_ERROR_INCOMPATIBLE_DRIVER,
-                       "Unsupported BVNC: %u.%u.%u.%u\n",
-                       PVR_BVNC_UNPACK_B(bvnc),
-                       PVR_BVNC_UNPACK_V(bvnc),
-                       PVR_BVNC_UNPACK_N(bvnc),
-                       PVR_BVNC_UNPACK_C(bvnc));
+      result = vk_errorf(NULL,
+                         VK_ERROR_INCOMPATIBLE_DRIVER,
+                         "Unsupported BVNC: %u.%u.%u.%u\n",
+                         PVR_BVNC_UNPACK_B(bvnc),
+                         PVR_BVNC_UNPACK_V(bvnc),
+                         PVR_BVNC_UNPACK_N(bvnc),
+                         PVR_BVNC_UNPACK_C(bvnc));
+      goto err_vk_free_srv_ws;
    }
 
    switch (srv_ws->dev_info.ident.arch) {
    case PVR_DEVICE_ARCH_ROGUE:
       srv_ws->base.ops = &pvr_rogue_srv_winsys_ops;
       break;
+   case PVR_DEVICE_ARCH_VOLCANIC:
+      srv_ws->base.is_volcanic = true;
+      srv_ws->base.ops = &pvr_volcanic_srv_winsys_ops;
+      break;
+   default:
+      result = vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
+      goto err_vk_free_srv_ws;
    }
 
    srv_ws->base.render_fd = render_fd;
@@ -778,9 +1009,11 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    if (result != VK_SUCCESS)
       goto err_vk_free_srv_ws;
 
-   result = pvr_srv_sync_prim_block_init(srv_ws);
-   if (result != VK_SUCCESS)
-      goto err_pvr_srv_memctx_finish;
+   if (srv_ws->abi->has_sync_prim_bridge) {
+      result = pvr_srv_sync_prim_block_init(srv_ws);
+      if (result != VK_SUCCESS)
+         goto err_pvr_srv_memctx_finish;
+   }
 
    *ws_out = &srv_ws->base;
 

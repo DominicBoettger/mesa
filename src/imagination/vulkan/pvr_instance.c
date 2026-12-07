@@ -13,6 +13,7 @@
 #include "pvr_instance.h"
 
 #include <fcntl.h>
+#include <stdio.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -180,48 +181,64 @@ pvr_physical_device_enumerate(struct vk_instance *const vk_instance)
    drmDevicePtr drm_display_device = NULL;
    drmDevicePtr drm_render_device = NULL;
    struct pvr_physical_device *pdevice;
-   drmDevicePtr *drm_devices;
+   drmDevicePtr *drm_devices = NULL;
+   char fallback_render_path[32] = { 0 };
+   char *fallback_nodes[DRM_NODE_MAX] = { NULL };
+   drmDevice fallback_dev = { 0 };
    int num_drm_devices = 0;
    VkResult result;
 
    result = pvr_get_drm_devices(instance, NULL, 0, &num_drm_devices);
-   if (result != VK_SUCCESS)
-      goto out;
+   if (result == VK_SUCCESS && num_drm_devices > 0) {
+      drm_devices = vk_alloc(&vk_instance->alloc,
+                             sizeof(*drm_devices) * num_drm_devices,
+                             8,
+                             VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+      if (!drm_devices) {
+         result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto out;
+      }
 
-   if (num_drm_devices == 0) {
-      result = VK_SUCCESS;
-      goto out;
+      result = pvr_get_drm_devices(instance, drm_devices, num_drm_devices, NULL);
+      if (result == VK_SUCCESS) {
+         /* First search for our render node... */
+         for (int i = 0; i < num_drm_devices; i++) {
+            drmDevice *const drm_dev = drm_devices[i];
+
+            if (drm_dev->bustype != DRM_BUS_PLATFORM)
+               continue;
+
+            if (!(drm_dev->available_nodes & BITFIELD_BIT(DRM_NODE_RENDER)))
+               continue;
+
+            if (!pvr_drm_device_is_compatible(drm_dev))
+               continue;
+
+            drm_render_device = drm_dev;
+            break;
+         }
+      }
    }
 
-   drm_devices = vk_alloc(&vk_instance->alloc,
-                          sizeof(*drm_devices) * num_drm_devices,
-                          8,
-                          VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
-   if (!drm_devices) {
-      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto out;
-   }
-
-   result = pvr_get_drm_devices(instance, drm_devices, num_drm_devices, NULL);
-   if (result != VK_SUCCESS)
-      goto out_free_drm_device_ptrs;
-
-   /* First search for our render node... */
-   for (int i = 0; i < num_drm_devices; i++) {
-      drmDevice *const drm_dev = drm_devices[i];
-
-      if (drm_dev->bustype != DRM_BUS_PLATFORM)
-         continue;
-
-      if (!(drm_dev->available_nodes & BITFIELD_BIT(DRM_NODE_RENDER)))
-         continue;
-
-
-      if (!pvr_drm_device_is_compatible(drm_dev))
-         continue;
-
-      drm_render_device = drm_dev;
-      break;
+   /* On SELinux-enforcing Android app contexts, opendir("/dev/dri") or sysfs
+    * compatible reads can fail with EACCES even though direct open() of
+    * /dev/dri/renderD128+ succeeds. Probe render nodes directly as a fallback.
+    */
+   if (!drm_render_device) {
+      for (unsigned minor_idx = 128; minor_idx < 136; minor_idx++) {
+         snprintf(fallback_render_path,
+                  sizeof(fallback_render_path),
+                  "/dev/dri/renderD%u",
+                  minor_idx);
+         fallback_nodes[DRM_NODE_RENDER] = fallback_render_path;
+         fallback_dev.nodes = fallback_nodes;
+         fallback_dev.available_nodes = BITFIELD_BIT(DRM_NODE_RENDER);
+         fallback_dev.bustype = DRM_BUS_PLATFORM;
+         if (pvr_drm_device_is_compatible(&fallback_dev)) {
+            drm_render_device = &fallback_dev;
+            break;
+         }
+      }
    }
 
    if (!drm_render_device) {
@@ -274,10 +291,12 @@ pvr_physical_device_enumerate(struct vk_instance *const vk_instance)
    if (PVR_IS_DEBUG_SET(INFO)) {
       pvr_physical_device_dump_info(
          pdevice,
-         drm_display_device
+         (drm_display_device && drm_display_device->deviceinfo.platform)
             ? drm_display_device->deviceinfo.platform->compatible
             : NULL,
-         drm_render_device->deviceinfo.platform->compatible);
+         drm_render_device->deviceinfo.platform
+            ? drm_render_device->deviceinfo.platform->compatible
+            : NULL);
    }
 
    list_add(&pdevice->vk.link, &vk_instance->physical_devices.list);
@@ -289,9 +308,9 @@ err_free_pdevice:
    vk_free(&vk_instance->alloc, pdevice);
 
 out_free_drm_devices:
-   drmFreeDevices(drm_devices, num_drm_devices);
+   if (drm_devices)
+      drmFreeDevices(drm_devices, num_drm_devices);
 
-out_free_drm_device_ptrs:
    vk_free(&vk_instance->alloc, drm_devices);
 
 out:

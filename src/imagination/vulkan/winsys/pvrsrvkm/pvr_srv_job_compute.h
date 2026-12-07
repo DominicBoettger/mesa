@@ -39,6 +39,10 @@ struct pvr_srv_winsys_compute_ctx {
    void *handle;
 
    int timeline;
+
+   struct pvr_winsys_bo *cb_queue_bo;
+   struct pvr_winsys_vma *cb_queue_vma;
+   uint64_t cb_queue_va;
 };
 
 #define to_pvr_srv_winsys_compute_ctx(ctx) \
@@ -62,5 +66,11 @@ VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
    const struct pvr_device_info *dev_info,
    struct vk_sync *signal_sync);
 #endif
+
+VkResult pvr_volcanic_srv_winsys_compute_submit(
+   const struct pvr_winsys_compute_ctx *ctx,
+   const struct pvr_winsys_compute_submit_info *submit_info,
+   const struct pvr_device_info *dev_info,
+   struct vk_sync *signal_sync);
 
 #endif /* PVR_SRV_JOB_COMPUTE_H */

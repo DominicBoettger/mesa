@@ -259,8 +259,33 @@ static VkResult pvr_volcanic_terminate_compute(struct pvr_csb *csb,
 {
    const struct pvr_pds_upload *fence =
       &csb->device->pds_compute_fence_program;
+   const uint32_t cdm_csf = PVR_GET_FEATURE_VALUE(&csb->device->pdevice->dev_info,
+                                                  cdm_control_stream_format,
+                                                  5U);
+   const struct pvr_pds_upload *usc_drain = &csb->device->nop_program.pds;
+   const bool emit_usc_drain = !already_fenced && usc_drain->pvr_bo;
 
-   /* On Volcanic DXT-48-1536, block_type=2 (0x80000000) is STREAM_RETURN
+   if (cdm_csf < 5U) {
+      const uint32_t term_dw = (emit_usc_drain ? 8U : 0U) + 1U;
+      pvr_csb_set_relocation_mark(csb);
+      uint32_t *dwords = pvr_arch_csb_alloc_dwords(csb, term_dw);
+      if (dwords) {
+         uint32_t *p = dwords;
+         if (emit_usc_drain) {
+            pvr_volcanic_pack_cdm_usc_drain_kernel(
+               PVR_DEV_ADDR(usc_drain->data_offset),
+               PVR_DEV_ADDR(usc_drain->code_offset),
+               DIV_ROUND_UP(usc_drain->data_size, 4U),
+               p);
+            p += 8U;
+         }
+         *p = pvr_volcanic_pack_cdm_terminate();
+      }
+      pvr_csb_clear_relocation_mark(csb);
+      return pvr_csb_get_status(csb);
+   }
+
+   /* On Volcanic DXT-48-1536 (CSF >= 5), block_type=2 (0x80000000) is STREAM_RETURN
     * (pops from CDM Stack State CR 0x0598), NOT STREAM_TERMINATE. Primary
     * CDM streams emit a non-terminating PDS fence block (block_type=3,
     * event_object_present=0, usc_common_shared=0) immediately followed by
@@ -269,8 +294,6 @@ static VkResult pvr_volcanic_terminate_compute(struct pvr_csb *csb,
     */
    assert(fence->pvr_bo != NULL);
 
-   const struct pvr_pds_upload *usc_drain = &csb->device->nop_program.pds;
-   const bool emit_usc_drain = !already_fenced && usc_drain->pvr_bo;
    const pvr_dev_addr_t fence_data = PVR_DEV_ADDR(fence->data_offset);
    const pvr_dev_addr_t fence_code = PVR_DEV_ADDR(fence->code_offset);
    const uint32_t fence_data_chunks = DIV_ROUND_UP(fence->data_size, 4U);
@@ -1069,6 +1092,9 @@ static void pvr_volcanic_emit_cdm_fence_with_dependency(
       return;
 
    /* Tier 1 moves the wait on prior USC waves to the DOUTC kick. */
+   const uint32_t cdm_csf = PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
+                                                  cdm_control_stream_format,
+                                                  5U);
    const bool emit_usc_drain = !wait_on_usc && device->nop_program.pds.pvr_bo;
    pvr_csb_set_relocation_mark(&sub_cmd->control_stream);
    uint32_t *p = pvr_arch_csb_alloc_dwords(&sub_cmd->control_stream,
@@ -1083,6 +1109,7 @@ static void pvr_volcanic_emit_cdm_fence_with_dependency(
          PVR_DEV_ADDR(fence->code_offset),
          DIV_ROUND_UP(fence->data_size, 4U),
          wait_on_usc ? VOLCANIC_CDMCTRL_SD_TYPE_USC : VOLCANIC_CDMCTRL_SD_TYPE_PDS,
+         cdm_csf >= 5U,
          p);
       sub_cmd->last_was_fence = true;
    } else {
@@ -1719,7 +1746,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       fprintf(stderr, "\n");
    }
 
-   const struct pvr_volcanic_cdm_kernel_info sh_info = {
+   struct pvr_volcanic_cdm_kernel_info sh_info = {
       .use_ext_block_type = false,
       .indirect_present = false,
       .pds_seq_dep = pds_seq_dep,
@@ -1904,10 +1931,12 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                                mode == PVR_VOLCANIC_CDM_FENCE_TIER3_PDS;
       sd_type = wait_on_pds ? VOLCANIC_CDMCTRL_SD_TYPE_PDS : VOLCANIC_CDMCTRL_SD_TYPE_USC;
    }
+   const uint32_t cdm_csf =
+      PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
    struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
       .indirect_present = false,
-      .pds_seq_dep = wait_on_load,
+      .pds_seq_dep = wait_on_load && cdm_csf >= 5U,
       .wg_mode = wg_mode,
       .usc_unified_size = (unified_dwords + 1U) >> 1,
       /* Volcanic CDMCTRL_KERNEL0.pds_temp_size is encoded in 4-dword (16-byte)
@@ -2048,7 +2077,7 @@ static VkResult pvr_volcanic_emit_internal_transfer_dispatch(
    }
    list_addtail(&sh_pds.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
 
-   const struct pvr_volcanic_cdm_kernel_info sh_info = {
+   struct pvr_volcanic_cdm_kernel_info sh_info = {
       .use_ext_block_type = false,
       .indirect_present = false,
       .pds_seq_dep = false,
@@ -2080,12 +2109,17 @@ static VkResult pvr_volcanic_emit_internal_transfer_dispatch(
       return cmd_buffer->status;
 
    /* 2. Build shipping IF1 compute primary PDS for 128-wide WG + WorkGroupID. */
+   const uint32_t cdm_csf = PVR_GET_FEATURE_VALUE(dev_info,
+                                                  cdm_control_stream_format,
+                                                  5U);
    struct pvr_volcanic_compute_pds_info pds_info = {
       .has_local_id = true,
       .local_id_reg = 0U,
       .has_workgroup_id = true,
       .workgroup_id_reg = 0U,
       .wgid_comps = 3U,
+      .wgid_dest = (cdm_csf < 5U) ? 3U
+                                  : VOLCANIC_PDSINST_DOUTD_DEST_UNIFIED_STORE,
    };
    struct pvr_suballoc_bo *coeff = device->usc_compute_wgid_x_coeff_bo;
    if (coeff)
@@ -2098,12 +2132,14 @@ static VkResult pvr_volcanic_emit_internal_transfer_dispatch(
          coeff->dev_addr.addr -
          device->heaps.usc_heap->base_addr.addr);
       pds_info.coeff_doutu_src0 =
-         pvr_volcanic_pack_pds_doutu_src0(coeff_exec, 2U, false, false, false);
+         pvr_volcanic_pack_pds_doutu_src0_for_dev(
+            &device->pdevice->dev_info, coeff_exec, 2U, false, false, false);
    }
    pvr_dev_addr_t usc_exec = PVR_DEV_ADDR(
       usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
    pds_info.doutu_src0 =
-      pvr_volcanic_pack_pds_doutu_src0(usc_exec, usc_temps, false, false, false);
+      pvr_volcanic_pack_pds_doutu_src0_for_dev(
+         &device->pdevice->dev_info, usc_exec, usc_temps, false, false, false);
 
    struct pvr_volcanic_compute_pds_prog pds_prog = { 0 };
    pvr_volcanic_emit_compute_pds(&pds_info, &pds_prog);

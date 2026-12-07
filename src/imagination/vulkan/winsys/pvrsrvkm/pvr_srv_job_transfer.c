@@ -66,12 +66,19 @@ VkResult pvr_srv_winsys_transfer_ctx_create(
                        PVR_SRV_TRANSFER_CONTEXT_INITIAL_CCB_SIZE_LOG2,
                        PVR_SRV_TRANSFER_CONTEXT_MAX_CCB_SIZE_LOG2);
 
-   srv_ctx = vk_alloc(ws->alloc,
-                      sizeof(*srv_ctx),
-                      8U,
-                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   srv_ctx = vk_zalloc(ws->alloc,
+                       sizeof(*srv_ctx),
+                       8U,
+                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!srv_ctx)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (ws->is_volcanic) {
+      srv_ctx->timeline_3d = -1;
+      srv_ctx->base.ws = ws;
+      *ctx_out = &srv_ctx->base;
+      return VK_SUCCESS;
+   }
 
    result = pvr_srv_create_timeline(ws->render_fd, &srv_ctx->timeline_3d);
    if (result != VK_SUCCESS)
@@ -115,8 +122,20 @@ void pvr_srv_winsys_transfer_ctx_destroy(struct pvr_winsys_transfer_ctx *ctx)
    struct pvr_srv_winsys_transfer_ctx *srv_ctx =
       to_pvr_srv_winsys_transfer_ctx(ctx);
 
-   pvr_srv_rgx_destroy_transfer_context(srv_ws->base.render_fd,
-                                        srv_ctx->handle);
-   close(srv_ctx->timeline_3d);
+   if (srv_ctx->handle) {
+      pvr_srv_rgx_destroy_transfer_context(srv_ws->base.render_fd,
+                                           srv_ctx->handle);
+   }
+   if (srv_ctx->timeline_3d >= 0)
+      close(srv_ctx->timeline_3d);
    vk_free(srv_ws->base.alloc, srv_ctx);
+}
+
+VkResult pvr_volcanic_srv_winsys_transfer_submit(
+   const struct pvr_winsys_transfer_ctx *ctx,
+   const struct pvr_winsys_transfer_submit_info *submit_info,
+   const struct pvr_device_info *const dev_info,
+   struct vk_sync *signal_sync)
+{
+   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
 }

@@ -177,6 +177,7 @@ foreach arch : ['rogue', 'volcanic']
     ],
     dependencies : [
       dep_csbgen,
+      dep_libdrm,
       dep_valgrind,
       idep_nir_headers,
       idep_pco_uscgen_programs_headers,
