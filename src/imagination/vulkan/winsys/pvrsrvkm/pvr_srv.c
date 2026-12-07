@@ -267,6 +267,11 @@ static int pvr_srv_deferred_bridge_thread(void *arg)
                                               local[i].gpu_fd,
                                               local[i].sw_timeline_fd,
                                               clean_ready);
+         if (!clean_ready) {
+            pvr_srv_winsys_mark_deferred_loss(
+               srv_ws,
+               "PVR Services deferred GPU fence signaled with error");
+         }
          any_done = true;
       }
 
@@ -340,6 +345,11 @@ void pvr_srv_winsys_watch_deferred_fence(struct pvr_srv_winsys *srv_ws,
    if (fast != 0) {
       pvr_srv_deferred_increment_and_close(srv_ws, gpu_fd, sw_timeline_fd,
                                            fast > 0);
+      if (fast < 0) {
+         pvr_srv_winsys_mark_deferred_loss(
+            srv_ws,
+            "PVR Services deferred GPU fence signaled with error");
+      }
       return;
    }
 

@@ -89,10 +89,12 @@ struct vk_queue {
       enum vk_queue_submit_mode mode;
 
       mtx_t mutex;
+      mtx_t flush_mutex;
       cnd_t push;
       cnd_t pop;
 
       struct list_head submits;
+      struct vk_queue_submit *inflight_submit;
 
       bool thread_run;
       thrd_t thread;
@@ -220,7 +222,8 @@ vk_queue_is_emulated(const struct vk_queue *queue)
 static inline bool
 vk_queue_is_empty(struct vk_queue *queue)
 {
-   return list_is_empty(&queue->submit.submits);
+   return list_is_empty(&queue->submit.submits) &&
+          queue->submit.inflight_submit == NULL;
 }
 
 static inline void
@@ -310,6 +313,7 @@ struct vk_queue_submit {
    bool _has_detached_wait_payload;
    struct vk_sync **_wait_temps;
    struct vk_sync **_signal_temps;
+   struct vk_sync **_signal_targets;
    struct vk_queue_idle_sync *_idle_sync;
    struct vk_sync_timeline_point **_wait_points;
    struct vk_sync_timeline_point **_signal_points;

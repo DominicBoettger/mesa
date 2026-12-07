@@ -518,17 +518,32 @@ vk_sync_timeline_wait_locked(struct vk_device *device,
                              enum vk_sync_wait_flags wait_flags,
                              uint64_t abs_timeout_ns)
 {
-   struct timespec abs_timeout_ts;
-   timespec_from_nsec(&abs_timeout_ts, abs_timeout_ns);
-
    /* Wait on the queue_submit condition variable until the timeline has a
     * time point pending that's at least as high as wait_value.
     */
    while (state->highest_pending < wait_value) {
+      if (vk_device_is_lost_no_report(device))
+         return VK_ERROR_DEVICE_LOST;
+
+      uint64_t step_deadline = abs_timeout_ns;
+      if ((wait_flags & VK_SYNC_WAIT_PENDING) && abs_timeout_ns > 0) {
+         const uint64_t slice_deadline =
+            (uint64_t)os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL);
+         if (slice_deadline < step_deadline)
+            step_deadline = slice_deadline;
+      }
+
+      struct timespec abs_timeout_ts;
+      timespec_from_nsec(&abs_timeout_ts, step_deadline);
       int ret = u_cnd_monotonic_timedwait(&state->cond, &state->mutex,
                                           &abs_timeout_ts);
-      if (ret == thrd_timedout)
-         return VK_TIMEOUT;
+      if (ret == thrd_timedout) {
+         if (abs_timeout_ns == 0 ||
+             (abs_timeout_ns < UINT64_MAX &&
+              (uint64_t)os_time_get_nano() >= abs_timeout_ns))
+            return VK_TIMEOUT;
+         continue;
+      }
 
       if (ret != thrd_success)
          return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_timedwait failed");

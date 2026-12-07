@@ -591,6 +591,12 @@ static VkResult pvr_srv_sync_init_deferred_sync_file(struct vk_device *device,
    int sw_fence_fd = -1;
    VkResult result;
 
+   mtx_lock(&srv_sync->mtx);
+   const bool already_ready = srv_sync->signaled || srv_sync->fd >= 0;
+   mtx_unlock(&srv_sync->mtx);
+   if (already_ready)
+      return pvr_srv_sync_export_sync_file(device, sync, sync_file);
+
    result = pvr_srv_create_timeline(srv_ws->base.render_fd, &timeline_fd);
    if (result != VK_SUCCESS)
       return result;
@@ -604,6 +610,12 @@ static VkResult pvr_srv_sync_init_deferred_sync_file(struct vk_device *device,
       goto err_close_timeline;
 
    mtx_lock(&srv_sync->mtx);
+   if (srv_sync->signaled || srv_sync->fd >= 0) {
+      mtx_unlock(&srv_sync->mtx);
+      close(sw_fence_fd);
+      close(timeline_fd);
+      return pvr_srv_sync_export_sync_file(device, sync, sync_file);
+   }
    assert(srv_sync->deferred_sw_timeline_fd < 0);
    srv_sync->deferred_sw_timeline_fd = timeline_fd;
    mtx_unlock(&srv_sync->mtx);
