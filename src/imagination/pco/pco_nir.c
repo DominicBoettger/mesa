@@ -1720,13 +1720,21 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (nir->info.stage == MESA_SHADER_COMPUTE && data->cs.global_shmem) {
-      /* On Volcanic, SR[9]*128 + SR[56] (cluster * 128 + local_addr_inst)
+      const uint32_t cdm_csf =
+         (is_volcanic && ctx->dev_info)
+            ? PVR_GET_FEATURE_VALUE(ctx->dev_info, cdm_control_stream_format, 5U)
+            : 5U;
+      /* On Volcanic CSF5+, SR[9]*128 + SR[56] (cluster * 128 + local_addr_inst)
        * uniquely identifies each resident workgroup across all clusters and
-       * multi-slot workgroups.
+       * multi-slot workgroups. On CSF4, SR[56] reads 0, so single-slot
+       * workgroups use SR[9]*128 + SR[11] (cluster * 128 + hardware USC slot)
+       * and multi-slot workgroups (> max_instances) index per cluster (SR[9])
+       * with Common Store starvation enforcing one WG per cluster.
        */
       unsigned usc_slots =
          is_volcanic ? 128U : PVR_GET_FEATURE_VALUE(ctx->dev_info, usc_slots, 0U);
-      unsigned shmem_max_inst = is_volcanic ? UINT32_MAX : max_instances;
+      unsigned shmem_max_inst =
+         (is_volcanic && cdm_csf >= 5U) ? UINT32_MAX : max_instances;
       NIR_PASS(_,
                nir,
                pco_nir_lower_shared_io_to_global,

@@ -341,7 +341,7 @@ static void test_volcanic_128wide_ballot(pco_ctx *volcanic_ctx)
    assert(!shader_has_intrinsic(b.shader, nir_intrinsic_elect));
    assert(shader_has_atomic_ior(b.shader));
 
-   /* Lower through full PCO IR + RA + fail-closed Volcanic encode. */
+   /* Lower through full PCO IR + RA + Volcanic encode. */
    pco_lower_nir(volcanic_ctx, b.shader, &data);
    nir_validate_shader(b.shader, "volcanic_128wide_ballot lower");
 
@@ -359,12 +359,8 @@ static void test_volcanic_128wide_ballot(pco_ctx *volcanic_ctx)
    pco_process_ir(volcanic_ctx, shader);
    pco_encode_ir(volcanic_ctx, shader);
 
-   assert(pco_shader_encode_status(shader) ==
-          PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA);
-   assert(pco_shader_binary_size(shader) == 0U);
-   struct pvr_stats stats = pco_get_pvr_stats(shader);
-   assert(stats.rogue.code_size == 0U);
-   assert(stats.rogue.inst_group_count > 0U);
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+   assert(pco_shader_binary_size(shader) > 0U);
 
    ralloc_free(b.shader);
    ralloc_free(mem_ctx);
@@ -6623,6 +6619,144 @@ static void test_volcanic_int_minmax_and_tiled_bounds(pco_ctx *volcanic_ctx)
    ralloc_free(mem_ctx);
 }
 
+static bool volcanic_scan_sr_usage(const uint32_t *words,
+                                   unsigned num_dwords,
+                                   uint16_t sr_index)
+{
+   unsigned off = 0;
+   while (off < num_dwords) {
+      enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+      unsigned len = pco_volcanic_packet_len(words + off, num_dwords - off);
+      assert(fam != PCO_VOLCANIC_FAM_INVALID);
+      assert(len >= 1U && off + len <= num_dwords);
+
+      if (fam == PCO_VOLCANIC_FAM_INT) {
+         struct pco_volcanic_int i;
+         assert(pco_volcanic_decode_int(words + off, num_dwords - off, &i, NULL));
+         if ((i.src0.bank == PCO_VOLCANIC_BANK_SR && i.src0.index == sr_index) ||
+             (i.src1.bank == PCO_VOLCANIC_BANK_SR && i.src1.index == sr_index) ||
+             (i.src2.bank == PCO_VOLCANIC_BANK_SR && i.src2.index == sr_index) ||
+             (i.src3.bank == PCO_VOLCANIC_BANK_SR && i.src3.index == sr_index))
+            return true;
+      } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT32 || fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+         struct pco_volcanic_bit b;
+         assert(pco_volcanic_decode_bit(words + off, num_dwords - off, &b, NULL));
+         if ((b.src0.bank == PCO_VOLCANIC_BANK_SR && b.src0.index == sr_index) ||
+             (b.src1.bank == PCO_VOLCANIC_BANK_SR && b.src1.index == sr_index) ||
+             (b.src2.bank == PCO_VOLCANIC_BANK_SR && b.src2.index == sr_index) ||
+             (b.src3.bank == PCO_VOLCANIC_BANK_SR && b.src3.index == sr_index))
+            return true;
+      } else if (fam == PCO_VOLCANIC_FAM_MOV) {
+         struct pco_volcanic_mov m;
+         assert(pco_volcanic_decode_mov(words + off, num_dwords - off, &m, NULL));
+         if (m.src.bank == PCO_VOLCANIC_BANK_SR && m.src.index == sr_index)
+            return true;
+      }
+      off += len;
+   }
+   return false;
+}
+
+static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
+                                                    const struct pvr_device_runtime_info *rt_info)
+{
+   struct pvr_device_info csf4_info = { 0 };
+   assert(pvr_device_info_init(&csf4_info, PVR_BVNC_PACK(70, 3, 2448, 1042)) == 0);
+   assert(PVR_GET_FEATURE_VALUE(&csf4_info, cdm_control_stream_format, 0U) == 4U);
+
+   pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, rt_info, NULL);
+   assert(csf4_ctx != NULL);
+
+   void *mem_ctx = ralloc_context(NULL);
+
+   const struct {
+      pco_ctx *ctx;
+      uint16_t expect_slot_sr;
+      uint16_t forbid_slot_sr;
+      bool expect_multislot_uses_slot;
+   } cases[] = {
+      {
+         .ctx = csf4_ctx,
+         .expect_slot_sr = PCO_VOLCANIC_SR_SLOT_NUM,
+         .forbid_slot_sr = PCO_VOLCANIC_SR_LOCAL_ADDR_INST_NUM,
+         .expect_multislot_uses_slot = false,
+      },
+      {
+         .ctx = volcanic_ctx,
+         .expect_slot_sr = PCO_VOLCANIC_SR_LOCAL_ADDR_INST_NUM,
+         .forbid_slot_sr = PCO_VOLCANIC_SR_SLOT_NUM,
+         .expect_multislot_uses_slot = true,
+      },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      /* Single-slot global_shmem compute kernel must select SR[11] on CSF4
+       * and SR[56] on CSF5+.
+       */
+      {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                        pco_ctx_nir_options(cases[i].ctx),
+                                                        "csf_global_shmem_128");
+         b.shader->info.workgroup_size[0] = 128;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         b.shader->info.shared_size = 64;
+
+         nir_def *lid = nir_load_local_invocation_index(&b);
+         nir_def *off = nir_ishl_imm(&b, nir_u2u32(&b, nir_umod_imm(&b, lid, 16)), 2);
+         nir_store_shared(&b, lid, off, .write_mask = 1, .align_mul = 4);
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+         nir_def *val = nir_load_shared(&b, 1, 32, off, .align_mul = 4);
+         nir_def *gaddr = nir_vec2(&b, nir_ishl_imm(&b, lid, 2), nir_imm_int(&b, 0));
+         nir_store_global_2x32(&b, val, gaddr, .write_mask = 1, .align_mul = 4);
+
+         pco_data data = {
+            .cs.global_shmem = true,
+            .common.uses.barriers = true,
+         };
+         pco_shader *shader = compile_compute_end_to_end(cases[i].ctx, b.shader, &data, mem_ctx);
+         assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+
+         const uint32_t *words = pco_shader_binary_data(shader);
+         unsigned ndw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+         assert(volcanic_scan_sr_usage(words, ndw, cases[i].expect_slot_sr));
+         assert(!volcanic_scan_sr_usage(words, ndw, cases[i].forbid_slot_sr));
+         ralloc_free(b.shader);
+      }
+
+      /* Multi-slot (wg=256) global_shmem must drop load_slot_num_pco on CSF4
+       * (cluster-indexed) while preserving it on CSF5+.
+       */
+      {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                        pco_ctx_nir_options(cases[i].ctx),
+                                                        "csf_global_shmem_256");
+         b.shader->info.workgroup_size[0] = 256;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         b.shader->info.shared_size = 64;
+
+         nir_def *lid = nir_load_local_invocation_index(&b);
+         nir_store_shared(&b, lid, nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+
+         pco_data data = {
+            .cs.global_shmem = true,
+         };
+         pco_preprocess_nir(cases[i].ctx, b.shader, &data);
+         pco_lower_nir(cases[i].ctx, b.shader, &data);
+         assert(shader_has_intrinsic(b.shader, nir_intrinsic_load_slot_num_pco) ==
+                cases[i].expect_multislot_uses_slot);
+         ralloc_free(b.shader);
+      }
+   }
+
+   ralloc_free(mem_ctx);
+   ralloc_free(csf4_ctx);
+}
+
 int main(void)
 {
    struct pvr_device_info rogue_info = { 0 };
@@ -6693,6 +6827,7 @@ int main(void)
    test_volcanic_msaa_no_isp_feedback(volcanic_ctx);
    test_volcanic_color_only_discard(volcanic_ctx);
    test_volcanic_int_minmax_and_tiled_bounds(volcanic_ctx);
+   test_volcanic_csf4_global_shmem_slot_sr(volcanic_ctx, &runtime_info);
 
    /* Packet 54 §2.3: ISA_PSB_RD r0 <- pout0 must encode 0x802000ac. */
    {

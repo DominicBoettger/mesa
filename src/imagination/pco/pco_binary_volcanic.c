@@ -3804,19 +3804,28 @@ static enum pco_volcanic_cc vmap_exec_cnd(enum pco_exec_cnd cnd)
    }
 }
 
-static bool vmap_sr(unsigned pco_sr, uint16_t *volcanic_sr_out)
+static bool vmap_sr(const struct pvr_device_info *dev_info,
+                    unsigned pco_sr,
+                    uint16_t *volcanic_sr_out)
 {
    switch (pco_sr) {
    case PCO_SR_INST_NUM:
       *volcanic_sr_out = PCO_VOLCANIC_SR_INST_NUM;
       return true;
-   case PCO_SR_SLOT_NUM:
-      /* Volcanic SR[56] (LOCAL_ADDR_INST_NUM, 0..127) is the hardware
+   case PCO_SR_SLOT_NUM: {
+      const uint32_t cdm_csf =
+         dev_info ? PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U)
+                  : 5U;
+      /* On CSF5+, SR[56] (LOCAL_ADDR_INST_NUM, 0..127) is the hardware
        * per-workgroup local-memory block ID shared identically across all
-       * waves in a workgroup and disjoint across concurrent resident WGs.
+       * waves in a workgroup. On CSF4, SR[56] reads 0, so single-slot
+       * workgroups use hardware USC slot ID SR[11] (0..63).
        */
-      *volcanic_sr_out = PCO_VOLCANIC_SR_LOCAL_ADDR_INST_NUM;
+      *volcanic_sr_out = cdm_csf < 5U
+                            ? PCO_VOLCANIC_SR_SLOT_NUM
+                            : PCO_VOLCANIC_SR_LOCAL_ADDR_INST_NUM;
       return true;
+   }
    case PCO_SR_CLUSTER_NUM:
       /* Volcanic SR[9] is the 6-cluster ID (0..5), matching coeff_usc spill. */
       *volcanic_sr_out = PCO_VOLCANIC_SR_LOCAL_MEM_BASE;
@@ -4088,7 +4097,7 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
 
    case PCO_REG_CLASS_SPEC: {
       uint16_t vsr = 0;
-      if (!vmap_sr(ref.val, &vsr))
+      if (!vmap_sr(vc->pco_ctx ? vc->pco_ctx->dev_info : NULL, ref.val, &vsr))
          return false;
       *out = pco_vreg(PCO_VOLCANIC_BANK_SR, vsr);
       return true;

@@ -649,9 +649,11 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->volcanic.min_vtxins = pvr_volcanic_get_min_vtxins();
    const char *keep_env = getenv("PVR_VOLCANIC_KEEP_PDS_FENCE");
    device->volcanic.keep_pds_fence = !(keep_env && strcmp(keep_env, "0") == 0);
+   const uint32_t cdm_csf =
+      PVR_GET_FEATURE_VALUE(&pdevice->dev_info, cdm_control_stream_format, 5U);
    const char *split_env = getenv("PVR_VOLCANIC_BARRIER_SPLIT_SUBCMD");
    device->volcanic.split_barrier_subcmd =
-      split_env && strcmp(split_env, "1") == 0;
+      split_env ? (strcmp(split_env, "1") == 0) : (cdm_csf < 5U);
    const char *single_doutd_env = getenv("PVR_VOLCANIC_SINGLE_DOUTD");
    device->volcanic.single_doutd =
       single_doutd_env && strcmp(single_doutd_env, "1") == 0;

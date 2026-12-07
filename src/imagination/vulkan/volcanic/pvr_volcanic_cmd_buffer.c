@@ -1933,6 +1933,26 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    }
    const uint32_t cdm_csf =
       PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
+   const uint32_t max_instances =
+      pipeline ? pipeline->compute.max_instances
+               : volcanic_get_max_instances_per_task(dev_info);
+   /* KERNEL8.usc_common_size counts 16-dword (64-byte) Common Store units,
+    * matching shared_load (DIV_ROUND_UP(sh_dwords, 16U)). A nonzero size
+    * also enables the coefficient update task used for WorkGroupID.
+    *
+    * On CSF4, multi-slot global_shmem shaders index by cluster only (SR[9]),
+    * so starve Common Store to keep at most one workgroup resident per cluster.
+    */
+   uint32_t usc_common_size = MAX2(
+      DIV_ROUND_UP(local_mem_bytes, 64U),
+      (pipeline && pipeline->compute.has_workgroup_id) ? 1U : 0U);
+   if (cdm_csf < 5U && pipeline && pipeline->compute.global_shmem &&
+       pipeline->compute.shared_size > 0U && wg_invocations > max_instances) {
+      const uint32_t starve_dwords =
+         (uint32_t)MIN2(cmd_buffer->device->pdevice->dev_runtime_info.max_coeffs,
+                        (uint64_t)2047U * 16U);
+      usc_common_size = MAX2(usc_common_size, DIV_ROUND_UP(starve_dwords, 16U));
+   }
    struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
       .indirect_present = false,
@@ -1961,16 +1981,9 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       .workgroup_x = groupCountX - 1U,
       .workgroup_y = groupCountY - 1U,
       .workgroup_z = groupCountZ - 1U,
-      .max_instances = pipeline ? pipeline->compute.max_instances
-                                : volcanic_get_max_instances_per_task(dev_info),
+      .max_instances = max_instances,
       .event_type = has_real_pds ? 2U : 0U,
-      /* KERNEL8.usc_common_size counts 16-dword (64-byte) Common Store units,
-       * matching shared_load (DIV_ROUND_UP(sh_dwords, 16U)). A nonzero size
-       * also enables the coefficient update task used for WorkGroupID.
-       */
-      .usc_common_size = MAX2(
-         DIV_ROUND_UP(local_mem_bytes, 64U),
-         (pipeline && pipeline->compute.has_workgroup_id) ? 1U : 0U),
+      .usc_common_size = usc_common_size,
       /* Flatten 2D/3D compute workgroups to 1D (wg_invocations, 1, 1) so
        * Volcanic CDM loads linear LocalInvocationIndex (0..wg_invocations-1)
        * into vi0, matching Mesa PCO's 3D LocalInvocationID derivation from vi0.

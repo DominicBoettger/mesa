@@ -40,6 +40,7 @@
 #include "pvr_srv_job_compute.h"
 #include "pvr_srv_sync.h"
 #include "pvr_winsys.h"
+#include "util/libsync.h"
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "vk_alloc.h"
@@ -293,6 +294,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
    uint32_t cmd_sz;
    int in_fd = -1;
    int fence = -1;
+   bool wait_drained = false;
    VkResult result;
 
    STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cdm_regs) == 56);
@@ -324,6 +326,21 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
    }
 
    if (pvr_volcanic_uses_umq(dev_info)) {
+      /* srv_ctx->cb_queue_bo is shared across submits on this UMQ compute
+       * context; drain any prior in-flight dependency before resetting slots.
+       */
+      if (submit_info->wait) {
+         struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);
+         if (srv_wait_sync->fd >= 0) {
+            if (sync_wait(srv_wait_sync->fd, -1)) {
+               if (errno == ENOMEM)
+                  return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+               return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+            }
+            wait_drained = true;
+         }
+      }
+
       for (unsigned slot = 0U; slot < 4U; slot++) {
          uint64_t *cbq_slot =
             (uint64_t *)((uint8_t *)srv_ctx->cb_queue_bo->map + slot * 0x80U);
@@ -375,7 +392,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
 
    __asm__ volatile("dsb sy" ::: "memory");
 
-   if (submit_info->wait) {
+   if (submit_info->wait && !wait_drained) {
       struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);
 
       if (srv_wait_sync->fd >= 0) {
