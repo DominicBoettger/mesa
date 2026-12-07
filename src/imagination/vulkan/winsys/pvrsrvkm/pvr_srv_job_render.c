@@ -117,6 +117,12 @@ VkResult pvr_srv_winsys_free_list_create(
    if (!srv_free_list)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   if (ws->is_volcanic) {
+      srv_free_list->base.ws = ws;
+      *free_list_out = &srv_free_list->base;
+      return VK_SUCCESS;
+   }
+
    if (parent_free_list) {
       srv_free_list->parent = to_pvr_srv_winsys_free_list(parent_free_list);
       parent_handle = srv_free_list->parent->handle;
@@ -162,7 +168,10 @@ void pvr_srv_winsys_free_list_destroy(struct pvr_winsys_free_list *free_list)
    struct pvr_srv_winsys_free_list *srv_free_list =
       to_pvr_srv_winsys_free_list(free_list);
 
-   pvr_srv_rgx_destroy_free_list(srv_ws->base.render_fd, srv_free_list->handle);
+   if (srv_free_list->handle) {
+      pvr_srv_rgx_destroy_free_list(srv_ws->base.render_fd,
+                                    srv_free_list->handle);
+   }
    vk_free(srv_ws->base.alloc, srv_free_list);
 }
 
@@ -243,6 +252,14 @@ VkResult pvr_srv_winsys_render_ctx_create(
    if (!srv_ctx)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      srv_ctx->timeline_geom = -1;
+      srv_ctx->timeline_frag = -1;
+      srv_ctx->base.ws = ws;
+      *ctx_out = &srv_ctx->base;
+      return VK_SUCCESS;
+   }
+
    result = pvr_srv_create_timeline(ws->render_fd, &srv_ctx->timeline_geom);
    if (result != VK_SUCCESS)
       goto err_free_srv_ctx;
@@ -301,8 +318,32 @@ void pvr_srv_winsys_render_ctx_destroy(struct pvr_winsys_render_ctx *ctx)
    struct pvr_srv_winsys_render_ctx *srv_ctx =
       to_pvr_srv_winsys_render_ctx(ctx);
 
-   pvr_srv_rgx_destroy_render_context(srv_ws->base.render_fd, srv_ctx->handle);
-   close(srv_ctx->timeline_frag);
-   close(srv_ctx->timeline_geom);
+   if (srv_ctx->handle) {
+      pvr_srv_rgx_destroy_render_context(srv_ws->base.render_fd,
+                                         srv_ctx->handle);
+   }
+   if (srv_ctx->timeline_frag >= 0)
+      close(srv_ctx->timeline_frag);
+   if (srv_ctx->timeline_geom >= 0)
+      close(srv_ctx->timeline_geom);
    vk_free(srv_ws->base.alloc, srv_ctx);
+}
+
+VkResult pvr_volcanic_srv_render_target_dataset_create(
+   struct pvr_winsys *ws,
+   const struct pvr_winsys_rt_dataset_create_info *create_info,
+   const struct pvr_device_info *dev_info,
+   struct pvr_winsys_rt_dataset **const rt_dataset_out)
+{
+   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+VkResult pvr_volcanic_srv_winsys_render_submit(
+   const struct pvr_winsys_render_ctx *ctx,
+   const struct pvr_winsys_render_submit_info *submit_info,
+   const struct pvr_device_info *dev_info,
+   struct vk_sync *signal_sync_geom,
+   struct vk_sync *signal_sync_frag)
+{
+   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
 }

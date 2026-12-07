@@ -62,4 +62,10 @@ VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
    struct vk_sync *signal_sync);
 #endif
 
+VkResult pvr_volcanic_srv_winsys_transfer_submit(
+   const struct pvr_winsys_transfer_ctx *ctx,
+   const struct pvr_winsys_transfer_submit_info *submit_info,
+   const struct pvr_device_info *const dev_info,
+   struct vk_sync *signal_sync);
+
 #endif /* PVR_SRV_JOB_TRANSFER_H */

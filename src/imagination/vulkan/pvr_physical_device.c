@@ -922,8 +922,8 @@ static bool pvr_physical_device_get_properties(
 
       /* Vulkan 1.2 / VK_KHR_driver_properties */
       .driverID = VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA,
-      .driverName = "Imagination open-source Mesa driver",
-      .driverInfo = "Mesa " PACKAGE_VERSION MESA_GIT_SHA1,
+      .driverName = "FreePVR",
+      .driverInfo = "https://freesilicon.org | Mesa " PACKAGE_VERSION MESA_GIT_SHA1,
       .conformanceVersion = {
          .major = 1,
          .minor = 4,
@@ -1093,14 +1093,14 @@ static bool pvr_physical_device_get_properties(
    } else if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support)) {
       snprintf(properties->deviceName,
                sizeof(properties->deviceName),
-               "PowerVR %s %s MC%u",
+               "PowerVR %s %s MC%u (FreePVR — FreeSilicon.org)",
                dev_info->ident.series_name,
                dev_info->ident.public_name,
                dev_runtime_info->core_count);
    } else {
       snprintf(properties->deviceName,
                sizeof(properties->deviceName),
-               "PowerVR %s %s",
+               "PowerVR %s %s (FreePVR — FreeSilicon.org)",
                dev_info->ident.series_name,
                dev_info->ident.public_name);
    }
@@ -1260,7 +1260,7 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    primary_path = drm_render_device->nodes[DRM_NODE_PRIMARY];
    pdevice->has_primary = false;
    pdevice->primary_devid = 0;
-   if (!stat(primary_path, &primary_stat)) {
+   if (primary_path && !stat(primary_path, &primary_stat)) {
       pdevice->has_primary = true;
       pdevice->primary_devid = primary_stat.st_rdev;
    }
@@ -1292,6 +1292,7 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       goto err_pvr_winsys_destroy;
 
    if (!pvr_device_is_conformant(&pdevice->dev_info)) {
+#ifndef __ANDROID__
       if (!os_get_option("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
          result = vk_errorf(instance,
                             VK_ERROR_INCOMPATIBLE_DRIVER,
@@ -1302,8 +1303,9 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
                             pdevice->dev_info.ident.public_name);
          goto err_pvr_winsys_destroy;
       }
+#endif
 
-      vk_warn_non_conformant_implementation("powervr");
+      vk_warn_non_conformant_implementation("FreePVR");
    }
 
    /* Setup available memory heaps and types */

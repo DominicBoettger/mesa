@@ -26,6 +26,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <xf86drm.h>
 
@@ -109,7 +111,7 @@ static void buffer_release(struct pvr_srv_winsys_bo *srv_bo)
       return;
 
    ws = srv_bo->base.ws;
-   pvr_srv_free_pmr(ws->render_fd, srv_bo->pmr);
+   pvr_srv_free_pmr(ws->render_fd, to_pvr_srv_winsys(ws)->abi, srv_bo->pmr);
 
    if (srv_bo->is_display_buffer)
       pvr_winsys_helper_display_buffer_destroy(ws, srv_bo->handle);
@@ -118,7 +120,7 @@ static void buffer_release(struct pvr_srv_winsys_bo *srv_bo)
    vk_free(ws->alloc, srv_bo);
 }
 
-static uint64_t pvr_srv_get_alloc_flags(uint32_t ws_flags)
+static uint64_t pvr_srv_get_alloc_flags(bool is_ddk25_plus, uint32_t ws_flags)
 {
    /* TODO: For now we assume that buffers should always be accessible to the
     * kernel and that the PVR_WINSYS_BO_FLAG_CPU_ACCESS flag only applies to
@@ -127,20 +129,23 @@ static uint64_t pvr_srv_get_alloc_flags(uint32_t ws_flags)
     */
    uint64_t srv_flags =
       PVR_SRV_MEMALLOCFLAG_GPU_READABLE | PVR_SRV_MEMALLOCFLAG_GPU_WRITEABLE |
-      PVR_SRV_MEMALLOCFLAG_KERNEL_CPU_MAPPABLE |
       PVR_SRV_MEMALLOCFLAG_CPU_UNCACHED_WC | PVR_SRV_MEMALLOCFLAG_ZERO_ON_ALLOC;
+
+   if (!is_ddk25_plus)
+      srv_flags |= PVR_SRV_MEMALLOCFLAG_KERNEL_CPU_MAPPABLE;
 
    if (ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS) {
       srv_flags |= PVR_SRV_MEMALLOCFLAG_CPU_READABLE |
                    PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE;
    }
 
-   if (ws_flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED)
+   if ((ws_flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED) ||
+       (is_ddk25_plus && (ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS)))
       srv_flags |= PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED;
    else
       srv_flags |= PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT;
 
-   if (ws_flags & PVR_WINSYS_BO_FLAG_PM_FW_PROTECT)
+   if (!is_ddk25_plus && (ws_flags & PVR_WINSYS_BO_FLAG_PM_FW_PROTECT))
       srv_flags |= PVR_SRV_MEMALLOCFLAG_DEVICE_FLAG(PM_FW_PROTECT);
 
    return srv_flags;
@@ -153,8 +158,9 @@ VkResult pvr_srv_winsys_buffer_create(struct pvr_winsys *ws,
                                       uint32_t ws_flags,
                                       struct pvr_winsys_bo **const bo_out)
 {
-   const uint64_t srv_flags = pvr_srv_get_alloc_flags(ws_flags);
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ws);
+   const uint64_t srv_flags =
+      pvr_srv_get_alloc_flags(srv_ws->abi->is_ddk25_plus, ws_flags);
    struct pvr_srv_winsys_bo *srv_bo;
    VkResult result;
 
@@ -184,16 +190,16 @@ VkResult pvr_srv_winsys_buffer_create(struct pvr_winsys *ws,
 
       srv_bo->base.is_imported = true;
    } else {
-      result =
-         pvr_srv_alloc_pmr(ws->render_fd,
-                           size,
-                           size,
-                           1,
-                           1,
-                           ws->log2_page_size,
-                           (srv_flags & PVR_SRV_MEMALLOCFLAGS_PMRFLAGSMASK),
-                           getpid(),
-                           &srv_bo->pmr);
+      result = pvr_srv_alloc_pmr(ws->render_fd,
+                                 srv_ws->abi,
+                                 size,
+                                 size,
+                                 1,
+                                 1,
+                                 ws->log2_page_size,
+                                 (srv_flags & PVR_SRV_MEMALLOCFLAGS_PMRFLAGSMASK),
+                                 getpid(),
+                                 &srv_bo->pmr);
    }
 
    if (result != VK_SUCCESS)
@@ -290,7 +296,10 @@ VkResult pvr_srv_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
    int ret;
 
    if (!srv_bo->is_display_buffer)
-      return pvr_srv_physmem_export_dmabuf(ws->render_fd, srv_bo->pmr, fd_out);
+      return pvr_srv_physmem_export_dmabuf(ws->render_fd,
+                                           to_pvr_srv_winsys(ws)->abi,
+                                           srv_bo->pmr,
+                                           fd_out);
 
    /* For display buffers, export using saved buffer handle */
    ret = drmPrimeHandleToFD(ws->display_fd, srv_bo->handle, DRM_CLOEXEC | DRM_RDWR, fd_out);
@@ -423,6 +432,7 @@ VkResult pvr_srv_heap_alloc_carveout(struct pvr_winsys_heap *heap,
 
    /* Reserve the virtual range in the MMU and create a mapping structure */
    result = pvr_srv_int_reserve_addr(ws->render_fd,
+                                     to_pvr_srv_winsys(ws)->abi,
                                      srv_heap->server_heap,
                                      carveout_dev_addr,
                                      size,
@@ -467,12 +477,16 @@ VkResult pvr_srv_winsys_heap_alloc(struct pvr_winsys_heap *heap,
       goto err_out;
    }
 
+   if (srv_ws->abi->is_ddk25_plus && size >= (1ULL << 20))
+      alignment = MAX2(alignment, 1ULL << 21);
+
    result = pvr_winsys_helper_heap_alloc(heap, size, alignment, &srv_vma->base);
    if (result != VK_SUCCESS)
       goto err_pvr_srv_free_vma;
 
    /* Reserve the virtual range in the MMU and create a mapping structure. */
    result = pvr_srv_int_reserve_addr(srv_ws->base.render_fd,
+                                     srv_ws->abi,
                                      srv_heap->server_heap,
                                      srv_vma->base.dev_addr,
                                      srv_vma->base.size,
@@ -503,7 +517,9 @@ void pvr_srv_winsys_heap_free(struct pvr_winsys_vma *vma)
    assert(!vma->bo);
 
    /* Remove mapping handle and underlying reservation. */
-   pvr_srv_int_unreserve_addr(srv_ws->base.render_fd, srv_vma->reservation);
+   pvr_srv_int_unreserve_addr(srv_ws->base.render_fd,
+                              srv_ws->abi,
+                              srv_vma->reservation);
 
    /* Check if we are dealing with carveout address range. */
    if (vma->dev_addr.addr <
@@ -553,6 +569,7 @@ VkResult pvr_srv_winsys_vma_map(struct pvr_winsys_vma *vma,
 
       /* Map the requested pmr */
       result = pvr_srv_int_map_pmr(srv_ws->base.render_fd,
+                                   srv_ws->abi,
                                    srv_heap->server_heap,
                                    srv_vma->reservation,
                                    srv_bo->pmr,
@@ -573,6 +590,7 @@ VkResult pvr_srv_winsys_vma_map(struct pvr_winsys_vma *vma,
 
       /* Map the requested pages */
       result = pvr_srv_int_map_pages(srv_ws->base.render_fd,
+                                     srv_ws->abi,
                                      srv_vma->reservation,
                                      srv_bo->pmr,
                                      phys_page_count,
@@ -609,10 +627,13 @@ void pvr_srv_winsys_vma_unmap(struct pvr_winsys_vma *vma)
 
    if (srv_bo->is_display_buffer) {
       /* Unmap the requested pmr */
-      pvr_srv_int_unmap_pmr(srv_ws->base.render_fd, srv_vma->mapping);
+      pvr_srv_int_unmap_pmr(srv_ws->base.render_fd,
+                            srv_ws->abi,
+                            srv_vma->mapping);
    } else {
       /* Unmap requested pages */
       pvr_srv_int_unmap_pages(srv_ws->base.render_fd,
+                              srv_ws->abi,
                               srv_vma->reservation,
                               vma->dev_addr,
                               vma->mapped_size >> srv_ws->base.log2_page_size);

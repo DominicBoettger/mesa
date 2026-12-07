@@ -96,4 +96,17 @@ void PVR_PER_ARCH(srv_geometry_cmd_init)(
    const struct pvr_device_info *const dev_info);
 #endif
 
+VkResult pvr_volcanic_srv_winsys_render_submit(
+   const struct pvr_winsys_render_ctx *ctx,
+   const struct pvr_winsys_render_submit_info *submit_info,
+   const struct pvr_device_info *dev_info,
+   struct vk_sync *signal_sync_geom,
+   struct vk_sync *signal_sync_frag);
+
+VkResult pvr_volcanic_srv_render_target_dataset_create(
+   struct pvr_winsys *ws,
+   const struct pvr_winsys_rt_dataset_create_info *create_info,
+   const struct pvr_device_info *dev_info,
+   struct pvr_winsys_rt_dataset **const rt_dataset_out);
+
 #endif /* PVR_SRV_JOB_RENDER_H */

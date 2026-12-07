@@ -83,10 +83,13 @@ VkResult pvr_volcanic_compute_ctx_create(
       device->heaps.general_heap,
       volcanic_get_cdm_context_resume_buffer_size(dev_info),
       volcanic_get_cdm_context_resume_buffer_alignment(dev_info),
-      0,
+      PVR_BO_ALLOC_FLAG_CPU_MAPPED,
       &ctx->context_state_bo);
    if (result != VK_SUCCESS)
       goto err_free_ctx;
+   memset(ctx->context_state_bo->bo->map,
+          0,
+          volcanic_get_cdm_context_resume_buffer_size(dev_info));
 
    result = device->ws->ops->compute_ctx_create(device->ws,
                                                 &create_info,
@@ -340,7 +343,10 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
          (sub_cmd->num_shared_regs > 0U)
             ? (DIV_ROUND_UP(sub_cmd->num_shared_regs, 64U) << 13)
             : 0U,
-      .compute_cluster_mask = 0U,
+      .compute_cluster_mask =
+         PVR_HAS_FEATURE(dev_info, cluster_grouping)
+            ? ((1U << PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 1U)) - 1U)
+            : 0U,
       .force_linear_morton = device->volcanic.force_linear_morton,
    };
 
@@ -376,6 +382,12 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
       for (uint32_t i = 0U; i < fw_dw; i++)
          fprintf(stderr, " %08x", fw_words[i]);
       fprintf(stderr, "\n");
+      fprintf(stderr,
+              "[pvr-volcanic]   heaps: general=0x%" PRIx64 " pds=0x%" PRIx64
+              " usc=0x%" PRIx64 "\n",
+              device->heaps.general_heap->base_addr.addr,
+              device->heaps.pds_heap->base_addr.addr,
+              device->heaps.usc_heap->base_addr.addr);
       pvr_volcanic_dump_compute_stream(&sub_cmd->control_stream);
    }
 

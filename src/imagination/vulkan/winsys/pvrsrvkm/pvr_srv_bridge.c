@@ -38,13 +38,19 @@
 #include "util/macros.h"
 #include "vk_log.h"
 
-#define vk_bridge_err(vk_err, bridge_func, bridge_ret)  \
-   vk_errorf(NULL,                                      \
-             vk_err,                                    \
-             "%s failed, PVR_SRV_ERROR: %d, Errno: %s", \
-             bridge_func,                               \
-             (bridge_ret).error,                        \
-             strerror(errno))
+#define vk_bridge_err(vk_err, bridge_func, bridge_ret)        \
+   ({                                                         \
+      mesa_loge("%s failed, PVR_SRV_ERROR: %d, Errno: %s",    \
+                bridge_func,                                  \
+                (bridge_ret).error,                           \
+                strerror(errno));                             \
+      vk_errorf(NULL,                                         \
+                vk_err,                                       \
+                "%s failed, PVR_SRV_ERROR: %d, Errno: %s",    \
+                bridge_func,                                  \
+                (bridge_ret).error,                           \
+                strerror(errno));                             \
+   })
 
 static int pvr_srv_bridge_call(int fd,
                                uint8_t bridge_id,
@@ -157,13 +163,18 @@ VkResult pvr_srv_sw_sync_timeline_increment(int sw_timeline_fd,
    return VK_SUCCESS;
 }
 
-VkResult pvr_srv_connection_create(int fd, uint64_t *const bvnc_out)
+VkResult pvr_srv_connection_create(int fd,
+                                   const struct pvr_srv_abi *abi,
+                                   uint64_t *const bvnc_out)
 {
    struct pvr_srv_bridge_connect_cmd cmd = {
       .flags = PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT,
-      .build_options = RGX_BUILD_OPTIONS,
-      .DDK_version = PVR_SRV_VERSION,
-      .DDK_build = PVR_SRV_VERSION_BUILD,
+      .build_options = abi->is_ddk25_plus ? abi->build_options : RGX_BUILD_OPTIONS,
+      .DDK_version = abi->is_ddk25_plus
+                        ? (((abi->ddk_major & 0xFFFFU) << 16U) |
+                           (abi->ddk_minor & 0xFFFFU))
+                        : PVR_SRV_VERSION,
+      .DDK_build = abi->is_ddk25_plus ? abi->ddk_build : PVR_SRV_VERSION_BUILD,
    };
 
    /* Initialize ret.error to a default error */
@@ -340,7 +351,9 @@ pvr_srv_set_sync_primitive(int fd, void *handle, uint32_t index, uint32_t value)
    return VK_SUCCESS;
 }
 
-VkResult pvr_srv_get_heap_count(int fd, uint32_t *const heap_count_out)
+VkResult pvr_srv_get_heap_count(int fd,
+                                const struct pvr_srv_abi *abi,
+                                uint32_t *const heap_count_out)
 {
    struct pvr_srv_heap_count_cmd cmd = {
       .heap_config_index = 0,
@@ -354,7 +367,7 @@ VkResult pvr_srv_get_heap_count(int fd, uint32_t *const heap_count_out)
 
    result = pvr_srv_bridge_call(fd,
                                 PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_HEAPCFGHEAPCOUNT,
+                                abi->mm_heap_cfg_count,
                                 &cmd,
                                 sizeof(cmd),
                                 &ret,
@@ -371,32 +384,54 @@ VkResult pvr_srv_get_heap_count(int fd, uint32_t *const heap_count_out)
 }
 
 VkResult pvr_srv_int_heap_create(int fd,
+                                 const struct pvr_srv_abi *abi,
+                                 uint32_t heap_index,
                                  pvr_dev_addr_t base_address,
                                  uint64_t size,
                                  uint32_t log2_page_size,
                                  void *server_memctx,
                                  void **const server_heap_out)
 {
-   struct pvr_srv_devmem_int_heap_create_cmd cmd = {
-      .server_memctx = server_memctx,
-      .base_addr = base_address,
-      .size = size,
-      .log2_page_size = log2_page_size,
-   };
-
    struct pvr_srv_devmem_int_heap_create_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
-
    int result;
 
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
+   if (abi->is_ddk25_plus) {
+      struct {
+         void *server_memctx;
+         uint32_t heap_config_index;
+         uint32_t heap_index;
+      } PACKED cmd25 = {
+         .server_memctx = server_memctx,
+         .heap_config_index = 0,
+         .heap_index = heap_index,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_heap_create,
+                                   &cmd25,
+                                   sizeof(cmd25),
+                                   &ret,
+                                   sizeof(ret));
+   } else {
+      struct pvr_srv_devmem_int_heap_create_cmd cmd = {
+         .server_memctx = server_memctx,
+         .base_addr = base_address,
+         .size = size,
+         .log2_page_size = log2_page_size,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_heap_create,
+                                   &cmd,
+                                   sizeof(cmd),
+                                   &ret,
+                                   sizeof(ret));
+   }
+
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE",
@@ -408,7 +443,9 @@ VkResult pvr_srv_int_heap_create(int fd,
    return VK_SUCCESS;
 }
 
-void pvr_srv_int_heap_destroy(int fd, void *server_heap)
+void pvr_srv_int_heap_destroy(int fd,
+                              const struct pvr_srv_abi *abi,
+                              void *server_heap)
 {
    struct pvr_srv_devmem_int_heap_destroy_cmd cmd = {
       .server_heap = server_heap,
@@ -422,7 +459,7 @@ void pvr_srv_int_heap_destroy(int fd, void *server_heap)
 
    result = pvr_srv_bridge_call(fd,
                                 PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPDESTROY,
+                                abi->mm_heap_destroy,
                                 &cmd,
                                 sizeof(cmd),
                                 &ret,
@@ -439,6 +476,7 @@ void pvr_srv_int_heap_destroy(int fd, void *server_heap)
  * are allowed to be NULL.
  */
 VkResult pvr_srv_get_heap_details(int fd,
+                                  const struct pvr_srv_abi *abi,
                                   uint32_t heap_index,
                                   uint32_t buffer_size,
                                   char *const buffer_out,
@@ -463,7 +501,7 @@ VkResult pvr_srv_get_heap_details(int fd,
 
    result = pvr_srv_bridge_call(fd,
                                 PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS,
+                                abi->mm_heap_cfg_details,
                                 &cmd,
                                 sizeof(cmd),
                                 &ret,
@@ -491,7 +529,9 @@ VkResult pvr_srv_get_heap_details(int fd,
    return VK_SUCCESS;
 }
 
-void pvr_srv_int_ctx_destroy(int fd, void *server_memctx)
+void pvr_srv_int_ctx_destroy(int fd,
+                             const struct pvr_srv_abi *abi,
+                             void *server_memctx)
 {
    struct pvr_srv_devmem_int_ctx_destroy_cmd cmd = {
       .server_memctx = server_memctx,
@@ -505,7 +545,7 @@ void pvr_srv_int_ctx_destroy(int fd, void *server_memctx)
 
    result = pvr_srv_bridge_call(fd,
                                 PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTCTXDESTROY,
+                                abi->mm_ctx_destroy,
                                 &cmd,
                                 sizeof(cmd),
                                 &ret,
@@ -518,26 +558,43 @@ void pvr_srv_int_ctx_destroy(int fd, void *server_memctx)
 }
 
 VkResult pvr_srv_int_ctx_create(int fd,
+                                const struct pvr_srv_abi *abi,
                                 void **const server_memctx_out,
                                 void **const server_memctx_data_out)
 {
-   struct pvr_srv_devmem_int_ctx_create_cmd cmd = {
-      .kernel_memory_ctx = false,
-   };
-
    struct pvr_srv_devmem_int_ctx_create_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
-
    int result;
 
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTCTXCREATE,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
+   if (abi->is_ddk25_plus) {
+      struct {
+         uint8_t kernel_memory_ctx;
+      } PACKED cmd25 = {
+         .kernel_memory_ctx = 0,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_ctx_create,
+                                   &cmd25,
+                                   sizeof(cmd25),
+                                   &ret,
+                                   sizeof(ret));
+   } else {
+      struct pvr_srv_devmem_int_ctx_create_cmd cmd = {
+         .kernel_memory_ctx = false,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_ctx_create,
+                                   &cmd,
+                                   sizeof(cmd),
+                                   &ret,
+                                   sizeof(ret));
+   }
+
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTCTXCREATE",
@@ -551,30 +608,51 @@ VkResult pvr_srv_int_ctx_create(int fd,
 }
 
 VkResult pvr_srv_int_reserve_addr(int fd,
+                                  const struct pvr_srv_abi *abi,
                                   void *server_heap,
                                   pvr_dev_addr_t addr,
                                   uint64_t size,
                                   void **const reservation_out)
 {
-   struct pvr_srv_devmem_int_reserve_range_cmd cmd = {
-      .server_heap = server_heap,
-      .addr = addr,
-      .size = size,
-   };
-
    struct pvr_srv_devmem_int_reserve_range_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
-
    int result;
 
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGE,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
+   if (abi->is_ddk25_plus) {
+      struct {
+         pvr_dev_addr_t addr;
+         uint64_t size;
+         void *server_heap;
+      } PACKED cmd25 = {
+         .addr = addr,
+         .size = size,
+         .server_heap = server_heap,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_reserve_range,
+                                   &cmd25,
+                                   sizeof(cmd25),
+                                   &ret,
+                                   sizeof(ret));
+   } else {
+      struct pvr_srv_devmem_int_reserve_range_cmd cmd = {
+         .server_heap = server_heap,
+         .addr = addr,
+         .size = size,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_reserve_range,
+                                   &cmd,
+                                   sizeof(cmd),
+                                   &ret,
+                                   sizeof(ret));
+   }
+
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGE",
@@ -586,7 +664,9 @@ VkResult pvr_srv_int_reserve_addr(int fd,
    return VK_SUCCESS;
 }
 
-void pvr_srv_int_unreserve_addr(int fd, void *reservation)
+void pvr_srv_int_unreserve_addr(int fd,
+                                const struct pvr_srv_abi *abi,
+                                void *reservation)
 {
    struct pvr_srv_bridge_in_devmem_int_unreserve_range_cmd cmd = {
       .reservation = reservation,
@@ -600,7 +680,7 @@ void pvr_srv_int_unreserve_addr(int fd, void *reservation)
 
    result = pvr_srv_bridge_call(fd,
                                 PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE,
+                                abi->mm_unreserve_range,
                                 &cmd,
                                 sizeof(cmd),
                                 &ret,
@@ -613,6 +693,7 @@ void pvr_srv_int_unreserve_addr(int fd, void *reservation)
 }
 
 VkResult pvr_srv_alloc_pmr(int fd,
+                           const struct pvr_srv_abi *abi,
                            uint64_t size,
                            uint64_t block_size,
                            uint32_t phy_blocks,
@@ -622,10 +703,60 @@ VkResult pvr_srv_alloc_pmr(int fd,
                            uint32_t pid,
                            void **const pmr_out)
 {
-   const char *annotation = "VK PHYSICAL ALLOCATION";
+   const char *annotation =
+      abi->is_ddk25_plus ? "freepvr" : "VK PHYSICAL ALLOCATION";
    const uint32_t annotation_size =
       strnlen(annotation, DEVMEM_ANNOTATION_MAX_LEN - 1) + 1;
    uint32_t mapping_table = 0;
+
+   if (abi->is_ddk25_plus) {
+      struct {
+         uint64_t size;
+         uint32_t *mapping_table;
+         const char *annotation;
+         uint32_t annotation_len;
+         uint32_t log2_page_size;
+         uint32_t num_phys_chunks;
+         uint32_t num_virt_chunks;
+         uint32_t pdump_flags;
+         uint32_t pid;
+         uint64_t flags;
+      } PACKED cmd25 = {
+         .size = size,
+         .mapping_table = &mapping_table,
+         .annotation = annotation,
+         .annotation_len = annotation_size,
+         .log2_page_size = log2_page_size,
+         .num_phys_chunks = phy_blocks,
+         .num_virt_chunks = virt_blocks,
+         .pdump_flags = 0x00000000U,
+         .pid = pid,
+         .flags = flags,
+      };
+      struct {
+         void *pmr;
+         enum pvr_srv_error error;
+         uint64_t out_flags;
+      } PACKED ret25 = {
+         .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+      };
+
+      int result = pvr_srv_bridge_call(fd,
+                                       PVR_SRV_BRIDGE_MM,
+                                       abi->mm_new_ram_pmr,
+                                       &cmd25,
+                                       sizeof(cmd25),
+                                       &ret25,
+                                       sizeof(ret25));
+      if (result || ret25.error != PVR_SRV_OK) {
+         return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
+                              "PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDPMR",
+                              ret25);
+      }
+
+      *pmr_out = ret25.pmr;
+      return VK_SUCCESS;
+   }
 
    struct pvr_srv_physmem_new_ram_backed_locked_pmr_cmd cmd = {
       .size = size,
@@ -649,7 +780,7 @@ VkResult pvr_srv_alloc_pmr(int fd,
 
    result = pvr_srv_bridge_call(fd,
                                 PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR,
+                                abi->mm_new_ram_pmr,
                                 &cmd,
                                 sizeof(cmd),
                                 &ret,
@@ -665,7 +796,7 @@ VkResult pvr_srv_alloc_pmr(int fd,
    return VK_SUCCESS;
 }
 
-void pvr_srv_free_pmr(int fd, void *pmr)
+void pvr_srv_free_pmr(int fd, const struct pvr_srv_abi *abi, void *pmr)
 {
    struct pvr_srv_pmr_unref_unlock_pmr_cmd cmd = {
       .pmr = pmr,
@@ -679,7 +810,7 @@ void pvr_srv_free_pmr(int fd, void *pmr)
 
    result = pvr_srv_bridge_call(fd,
                                 PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_PMRUNREFUNLOCKPMR,
+                                abi->mm_pmr_unref,
                                 &cmd,
                                 sizeof(cmd),
                                 &ret,
@@ -692,6 +823,7 @@ void pvr_srv_free_pmr(int fd, void *pmr)
 }
 
 VkResult pvr_srv_int_map_pages(int fd,
+                               const struct pvr_srv_abi *abi,
                                void *reservation,
                                void *pmr,
                                uint32_t page_count,
@@ -699,28 +831,54 @@ VkResult pvr_srv_int_map_pages(int fd,
                                uint64_t flags,
                                pvr_dev_addr_t addr)
 {
-   struct pvr_srv_devmem_int_map_pages_cmd cmd = {
-      .reservation = reservation,
-      .pmr = pmr,
-      .page_count = page_count,
-      .page_offset = page_offset,
-      .flags = flags,
-      .addr = addr,
-   };
-
    struct pvr_srv_devmem_int_map_pages_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
-
    int result;
 
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPAGES,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
+   if (abi->is_ddk25_plus) {
+      struct {
+         void *pmr;
+         void *reservation;
+         uint32_t page_count;
+         uint32_t phys_page_offset;
+         uint32_t virt_page_offset;
+         uint64_t flags;
+      } PACKED cmd25 = {
+         .pmr = pmr,
+         .reservation = reservation,
+         .page_count = page_count,
+         .phys_page_offset = page_offset,
+         .virt_page_offset = 0U,
+         .flags = flags,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_map_pages,
+                                   &cmd25,
+                                   sizeof(cmd25),
+                                   &ret,
+                                   sizeof(ret));
+   } else {
+      struct pvr_srv_devmem_int_map_pages_cmd cmd = {
+         .reservation = reservation,
+         .pmr = pmr,
+         .page_count = page_count,
+         .page_offset = page_offset,
+         .flags = flags,
+         .addr = addr,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_map_pages,
+                                   &cmd,
+                                   sizeof(cmd),
+                                   &ret,
+                                   sizeof(ret));
+   }
+
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
                            "PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPAGES",
@@ -731,29 +889,50 @@ VkResult pvr_srv_int_map_pages(int fd,
 }
 
 void pvr_srv_int_unmap_pages(int fd,
+                             const struct pvr_srv_abi *abi,
                              void *reservation,
                              pvr_dev_addr_t dev_addr,
                              uint32_t page_count)
 {
-   struct pvr_srv_devmem_int_unmap_pages_cmd cmd = {
-      .reservation = reservation,
-      .dev_addr = dev_addr,
-      .page_count = page_count,
-   };
-
    struct pvr_srv_devmem_int_unmap_pages_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
-
    int result;
 
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
+   if (abi->is_ddk25_plus) {
+      struct {
+         void *reservation;
+         uint32_t page_count;
+         uint32_t virt_page_offset;
+      } PACKED cmd25 = {
+         .reservation = reservation,
+         .page_count = page_count,
+         .virt_page_offset = 0U,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_unmap_pages,
+                                   &cmd25,
+                                   sizeof(cmd25),
+                                   &ret,
+                                   sizeof(ret));
+   } else {
+      struct pvr_srv_devmem_int_unmap_pages_cmd cmd = {
+         .reservation = reservation,
+         .dev_addr = dev_addr,
+         .page_count = page_count,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_unmap_pages,
+                                   &cmd,
+                                   sizeof(cmd),
+                                   &ret,
+                                   sizeof(ret));
+   }
+
    if (result || ret.error != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_UNKNOWN,
                     "PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES",
@@ -762,12 +941,49 @@ void pvr_srv_int_unmap_pages(int fd,
 }
 
 VkResult pvr_srv_int_map_pmr(int fd,
+                             const struct pvr_srv_abi *abi,
                              void *server_heap,
                              void *reservation,
                              void *pmr,
                              uint64_t flags,
                              void **const mapping_out)
 {
+   struct pvr_srv_devmem_int_map_pmr_ret ret = {
+      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+   int result;
+
+   if (abi->is_ddk25_plus) {
+      struct {
+         void *pmr;
+         void *reservation;
+      } PACKED cmd25 = {
+         .pmr = pmr,
+         .reservation = reservation,
+      };
+      struct {
+         enum pvr_srv_error error;
+      } PACKED ret25 = {
+         .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_map_pmr,
+                                   &cmd25,
+                                   sizeof(cmd25),
+                                   &ret25,
+                                   sizeof(ret25));
+      if (result || ret25.error != PVR_SRV_OK) {
+         return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
+                              "PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPMR",
+                              ret25);
+      }
+
+      *mapping_out = reservation;
+      return VK_SUCCESS;
+   }
+
    struct pvr_srv_devmem_int_map_pmr_cmd cmd = {
       .server_heap = server_heap,
       .reservation = reservation,
@@ -775,15 +991,9 @@ VkResult pvr_srv_int_map_pmr(int fd,
       .flags = flags,
    };
 
-   struct pvr_srv_devmem_int_map_pmr_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-   };
-
-   int result;
-
    result = pvr_srv_bridge_call(fd,
                                 PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPMR,
+                                abi->mm_map_pmr,
                                 &cmd,
                                 sizeof(cmd),
                                 &ret,
@@ -799,7 +1009,9 @@ VkResult pvr_srv_int_map_pmr(int fd,
    return VK_SUCCESS;
 }
 
-void pvr_srv_int_unmap_pmr(int fd, void *mapping)
+void pvr_srv_int_unmap_pmr(int fd,
+                           const struct pvr_srv_abi *abi,
+                           void *mapping)
 {
    struct pvr_srv_devmem_int_unmap_pmr_cmd cmd = {
       .mapping = mapping,
@@ -813,7 +1025,7 @@ void pvr_srv_int_unmap_pmr(int fd, void *mapping)
 
    result = pvr_srv_bridge_call(fd,
                                 PVR_SRV_BRIDGE_MM,
-                                PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPMR,
+                                abi->mm_unmap_pmr,
                                 &cmd,
                                 sizeof(cmd),
                                 &ret,
@@ -865,7 +1077,10 @@ VkResult pvr_srv_physmem_import_dmabuf(int fd,
    return VK_SUCCESS;
 }
 
-VkResult pvr_srv_physmem_export_dmabuf(int fd, void *pmr, int *const fd_out)
+VkResult pvr_srv_physmem_export_dmabuf(int fd,
+                                       const struct pvr_srv_abi *abi,
+                                       void *pmr,
+                                       int *const fd_out)
 {
    struct pvr_srv_phys_mem_export_dmabuf_cmd cmd = {
       .pmr = pmr,
@@ -879,7 +1094,7 @@ VkResult pvr_srv_physmem_export_dmabuf(int fd, void *pmr, int *const fd_out)
 
    result = pvr_srv_bridge_call(fd,
                                 PVR_SRV_BRIDGE_DMABUF,
-                                PVR_SRV_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF,
+                                abi->dmabuf_export,
                                 &cmd,
                                 sizeof(cmd),
                                 &ret,
@@ -1048,6 +1263,7 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
 
 VkResult
 pvr_srv_rgx_create_compute_context(int fd,
+                                   const struct pvr_srv_abi *abi,
                                    uint32_t priority,
                                    uint32_t reset_framework_cmd_size,
                                    uint8_t *reset_framework_cmd,
@@ -1060,32 +1276,66 @@ pvr_srv_rgx_create_compute_context(int fd,
                                    uint32_t max_deadline_ms,
                                    void **const compute_context_out)
 {
-   struct pvr_srv_rgx_create_compute_context_cmd cmd = {
-      .priority = priority,
-      .reset_framework_cmd_size = reset_framework_cmd_size,
-      .reset_framework_cmd = reset_framework_cmd,
-      .priv_data = priv_data,
-      .static_compute_context_state_size = static_compute_context_state_size,
-      .static_compute_context_state = static_compute_context_state,
-      .packed_ccb_size = packed_ccb_size,
-      .context_flags = context_flags,
-      .robustness_address = robustness_address,
-      .max_deadline_ms = max_deadline_ms,
-   };
-
    struct pvr_srv_rgx_create_compute_context_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
-
    int result;
 
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXCMP,
-                                PVR_SRV_BRIDGE_RGXCMP_RGXCREATECOMPUTECONTEXT,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
+   if (abi->is_ddk25_plus) {
+      struct {
+         uint64_t robustness_address;
+         void *priv_data;
+         uint8_t *comp_ctx_data;
+         uint8_t *framework_cmd;
+         int32_t priority;
+         uint32_t comp_ctx_data_size;
+         uint32_t context_flags;
+         uint32_t framework_cmd_size;
+         uint32_t max_deadline_ms;
+         uint32_t packed_ccb_size_u88;
+      } PACKED cmd25 = {
+         .robustness_address = robustness_address,
+         .priv_data = priv_data,
+         .comp_ctx_data = static_compute_context_state,
+         .framework_cmd = reset_framework_cmd,
+         .priority = (int32_t)priority,
+         .comp_ctx_data_size = static_compute_context_state_size,
+         .context_flags = context_flags,
+         .framework_cmd_size = reset_framework_cmd_size,
+         .max_deadline_ms = max_deadline_ms,
+         .packed_ccb_size_u88 = packed_ccb_size,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_RGXCMP,
+                                   PVR_SRV_BRIDGE_RGXCMP_RGXCREATECOMPUTECONTEXT,
+                                   &cmd25,
+                                   sizeof(cmd25),
+                                   &ret,
+                                   sizeof(ret));
+   } else {
+      struct pvr_srv_rgx_create_compute_context_cmd cmd = {
+         .priority = priority,
+         .reset_framework_cmd_size = reset_framework_cmd_size,
+         .reset_framework_cmd = reset_framework_cmd,
+         .priv_data = priv_data,
+         .static_compute_context_state_size = static_compute_context_state_size,
+         .static_compute_context_state = static_compute_context_state,
+         .packed_ccb_size = packed_ccb_size,
+         .context_flags = context_flags,
+         .robustness_address = robustness_address,
+         .max_deadline_ms = max_deadline_ms,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_RGXCMP,
+                                   PVR_SRV_BRIDGE_RGXCMP_RGXCREATECOMPUTECONTEXT,
+                                   &cmd,
+                                   sizeof(cmd),
+                                   &ret,
+                                   sizeof(ret));
+   }
+
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_RGXCMP_RGXCREATECOMPUTECONTEXT",
@@ -1185,6 +1435,91 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
 
       return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
                            "PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM2",
+                           ret);
+   }
+
+   *update_fence_out = ret.update_fence;
+
+   return VK_SUCCESS;
+}
+
+VkResult pvr_srv_rgx_kick_cdm(int fd,
+                              const struct pvr_srv_abi *abi,
+                              void *compute_context,
+                              int32_t check_fence_fd,
+                              int32_t update_timeline,
+                              const char *update_fence_name,
+                              uint32_t cmd_size,
+                              const uint8_t *dm_cmd,
+                              uint32_t ext_job_ref,
+                              int32_t *const update_fence_out)
+{
+   struct {
+      uint64_t deadline_in_us;
+      void *compute_ctx;
+      uint32_t *client_update_offset;
+      uint32_t *client_update_value;
+      uint32_t *sync_pmr_flags;
+      const uint8_t *dm_cmd;
+      const char *update_fence_name;
+      void **client_update_ufo_sync_prim_block;
+      void **sync_pmrs;
+      int32_t check_fence_fd;
+      int32_t export_fence_to_signal;
+      int32_t update_timeline;
+      uint32_t client_update_count;
+      uint32_t cmd_size;
+      uint32_t ext_job_ref;
+      uint32_t num_of_workgroups;
+      uint32_t num_of_workitems;
+      uint32_t pdump_flags;
+      uint32_t sync_pmr_count;
+   } PACKED cmd = {
+      .deadline_in_us = 0,
+      .compute_ctx = compute_context,
+      .client_update_offset = NULL,
+      .client_update_value = NULL,
+      .sync_pmr_flags = NULL,
+      .dm_cmd = dm_cmd,
+      .update_fence_name = update_fence_name,
+      .client_update_ufo_sync_prim_block = NULL,
+      .sync_pmrs = NULL,
+      .check_fence_fd = check_fence_fd,
+      .export_fence_to_signal = -1,
+      .update_timeline = update_timeline,
+      .client_update_count = 0,
+      .cmd_size = cmd_size,
+      .ext_job_ref = ext_job_ref,
+      .num_of_workgroups = 0,
+      .num_of_workitems = 0,
+      .pdump_flags = 0,
+      .sync_pmr_count = 0,
+   };
+
+   struct {
+      enum pvr_srv_error error;
+      int32_t update_fence;
+      uint32_t int_job_ref;
+   } PACKED ret = {
+      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+      .update_fence = -1,
+   };
+
+   int result;
+
+   result = pvr_srv_bridge_call(fd,
+                                PVR_SRV_BRIDGE_RGXCMP,
+                                abi->rgxcmp_kick_cdm,
+                                &cmd,
+                                sizeof(cmd),
+                                &ret,
+                                sizeof(ret));
+   if (result || ret.error != PVR_SRV_OK) {
+      if (result == PVR_SRV_ERROR_RETRY || ret.error == PVR_SRV_ERROR_RETRY)
+         return VK_NOT_READY;
+
+      return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM",
                            ret);
    }
 

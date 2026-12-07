@@ -24,7 +24,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <xf86drm.h>
@@ -35,19 +38,40 @@
 
 VkResult pvr_srv_create_timeline(int render_fd, int *const fd_out)
 {
+   char fallback_path[64];
    const char *render_path;
    VkResult result;
    int fd;
 
-   render_path = drmGetRenderDeviceNameFromFd(render_fd);
-   if (!render_path) {
-      return vk_errorf(NULL,
-                       VK_ERROR_UNKNOWN,
-                       "Could not get render path from fd.");
+   /* On Android pvrsrvkm (DDK 25.3+), sync timelines are opened
+    * directly from /dev/pvr_sync without PVR_SRVKM_SYNC_INIT.
+    */
+   fd = open("/dev/pvr_sync", O_CLOEXEC | O_RDWR);
+   if (fd >= 0) {
+      *fd_out = fd;
+      return VK_SUCCESS;
    }
 
-   fd = open(render_path, O_CLOEXEC | O_RDWR);
-   drmFree((void *)render_path);
+   render_path = drmGetRenderDeviceNameFromFd(render_fd);
+   if (render_path) {
+      fd = open(render_path, O_CLOEXEC | O_RDWR);
+      drmFree((void *)render_path);
+   } else {
+      struct stat st;
+
+      if (fstat(render_fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+         return vk_errorf(NULL,
+                          VK_ERROR_UNKNOWN,
+                          "Could not get render path from fd.");
+      }
+
+      snprintf(fallback_path,
+               sizeof(fallback_path),
+               "/dev/dri/renderD%u",
+               (unsigned)minor(st.st_rdev));
+      fd = open(fallback_path, O_CLOEXEC | O_RDWR);
+   }
+
    if (fd == -1) {
       return vk_errorf(NULL,
                        VK_ERROR_UNKNOWN,

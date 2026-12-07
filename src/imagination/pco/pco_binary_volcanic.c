@@ -3942,10 +3942,15 @@ enum pco_volcanic_wgid_mode {
    PCO_VOLCANIC_WGID_CS_W0 = 10,
 };
 
-static enum pco_volcanic_wgid_mode vget_wgid_mode(void)
+static enum pco_volcanic_wgid_mode vget_wgid_mode(const struct pvr_device_info *dev_info)
 {
    const char *env = getenv("PVR_VOLCANIC_WGID_BANK");
-   if (!env || !env[0] || strcmp(env, "dma_spill") == 0)
+   if (!env || !env[0]) {
+      const uint32_t cdm_csf =
+         dev_info ? PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U) : 5U;
+      return cdm_csf < 5U ? PCO_VOLCANIC_WGID_CS_W0 : PCO_VOLCANIC_WGID_DMA_SPILL;
+   }
+   if (strcmp(env, "dma_spill") == 0)
       return PCO_VOLCANIC_WGID_DMA_SPILL;
    if (strcmp(env, "ldmov_flat") == 0)
       return PCO_VOLCANIC_WGID_LDMOV_FLAT;
@@ -4030,7 +4035,8 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
 
    case PCO_REG_CLASS_COEFF:
       if (vc->shader->stage == MESA_SHADER_COMPUTE) {
-         const enum pco_volcanic_wgid_mode wmode = vget_wgid_mode();
+         const enum pco_volcanic_wgid_mode wmode =
+            vget_wgid_mode(vc->shader->ctx->dev_info);
          if (wmode == PCO_VOLCANIC_WGID_ZERO) {
             *out = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
             return true;
@@ -4200,7 +4206,8 @@ static bool vemit_mov_convert(struct vemit_ctx *vc,
 {
    if (src.bank == PCO_VOLCANIC_BANK_CS &&
        vc->shader->stage == MESA_SHADER_COMPUTE) {
-      const enum pco_volcanic_wgid_mode wmode = vget_wgid_mode();
+      const enum pco_volcanic_wgid_mode wmode =
+         vget_wgid_mode(vc->shader->ctx->dev_info);
       if (wmode == PCO_VOLCANIC_WGID_DMA_SPILL) {
          /* Verbatim shipping Volcanic compute WorkGroupID spill load (Option B
           * compact 8-SH layout: sh4:sh5 = spill BO VA, sh6 = spill stride,
@@ -4325,7 +4332,7 @@ static bool vemit_mov_convert(struct vemit_ctx *vc,
       (src.bank == PCO_VOLCANIC_BANK_CS) ||
       (src.bank == PCO_VOLCANIC_BANK_CF &&
        vc->shader->stage == MESA_SHADER_COMPUTE &&
-       vget_wgid_mode() == PCO_VOLCANIC_WGID_CF_W0);
+       vget_wgid_mode(vc->shader->ctx->dev_info) == PCO_VOLCANIC_WGID_CF_W0);
    /* Graphics pack/unpack consumers track D0. Compute can use D1 when
     * the conversion would otherwise wait on its own counter.
     */
@@ -8200,7 +8207,7 @@ imadd64_unfolded:
          return false;
 
       const char *writer = getenv("PVR_VOLCANIC_COEFF_USC_MODE");
-      if (vget_wgid_mode() == PCO_VOLCANIC_WGID_DMA_SPILL &&
+      if (vget_wgid_mode(vc->shader->ctx->dev_info) == PCO_VOLCANIC_WGID_DMA_SPILL &&
           (!writer || !writer[0] || strcmp(writer, "dma_spill") == 0) &&
           !debug_get_bool_option("PVR_VOLCANIC_SPILL_UNCACHED", false)) {
          /* The default coefficient shader writes vi0..vi2 at offsets 0/4/8.

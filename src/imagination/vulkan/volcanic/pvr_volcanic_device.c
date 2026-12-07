@@ -177,7 +177,8 @@ pvr_volcanic_init_compute_usc_drain_program(struct pvr_device *device)
       device->nop_program.usc->dev_addr.addr -
       device->heaps.usc_heap->base_addr.addr);
    const uint64_t doutu_src0 =
-      pvr_volcanic_pack_pds_doutu_src0(usc_exec, 0U, false, false, false);
+      pvr_volcanic_pack_pds_doutu_src0_for_dev(
+         &device->pdevice->dev_info, usc_exec, 0U, false, false, false);
 
    const uint32_t pds_data[4] = {
       (uint32_t)(doutu_src0 & 0xffffffffU),
@@ -341,9 +342,14 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
       0x8000071cU,
    };
 
+   const uint32_t cdm_csf = PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
+                                                  cdm_control_stream_format,
+                                                  5U);
    const char *mode_env = getenv("PVR_VOLCANIC_COEFF_USC_MODE");
-   if (mode_env && strcmp(mode_env, "none") == 0) {
+   if ((mode_env && strcmp(mode_env, "none") == 0) ||
+       ((!mode_env || !mode_env[0]) && cdm_csf < 5U)) {
       device->usc_compute_wgid_coeff_bo = NULL;
+      device->usc_compute_wgid_x_coeff_bo = NULL;
       if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
          fprintf(stderr,
                  "[pvr-volcanic] compute wgid coeff-update USC: mode=none "

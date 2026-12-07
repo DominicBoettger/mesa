@@ -52,6 +52,7 @@ struct pvr_volcanic_compute_pds_info {
    bool has_workgroup_id;
    uint32_t workgroup_id_reg;
    uint32_t wgid_comps;
+   uint32_t wgid_dest;
 };
 
 struct pvr_volcanic_compute_pds_prog {
@@ -365,6 +366,7 @@ void pvr_volcanic_pack_cdm_fence_kernel_dep(pvr_dev_addr_t pds_data_offset,
                                           pvr_dev_addr_t pds_code_offset,
                                           uint32_t pds_data_size_chunks,
                                           uint32_t sd_type,
+                                          bool use_ext_block_type,
                                           uint32_t dwords_out[static 8]);
 
 void pvr_volcanic_pack_cdm_terminate_kernel(pvr_dev_addr_t pds_data_offset,
@@ -378,6 +380,14 @@ uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
                                           bool mode,
                                           bool sample_rate,
                                           bool instance_rate);
+
+uint64_t pvr_volcanic_pack_pds_doutu_src0_for_dev(
+   const struct pvr_device_info *dev_info,
+   pvr_dev_addr_t usc_exec_offset,
+   uint32_t usc_temps,
+   bool mode,
+   bool sample_rate,
+   bool instance_rate);
 
 void pvr_volcanic_pack_pds_doutd_dma(uint32_t dest_offset_dwords,
                                      uint32_t bsize_dwords,
