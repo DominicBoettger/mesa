@@ -292,6 +292,14 @@ struct vk_sync_type {
                                 struct vk_sync *sync,
                                 int *sync_file);
 
+   /** Initialize a newly-created binary sync object with a pending
+    *  exportable sync file that will signal when this sync object later
+    *  receives its completion payload.
+    */
+   VkResult (*init_deferred_sync_file)(struct vk_device *device,
+                                       struct vk_sync *sync,
+                                       int *sync_file);
+
    /** Permanently imports the given handle or name into this vk_sync
     *
     * This replaces the guts of the given vk_sync with whatever is in the object.

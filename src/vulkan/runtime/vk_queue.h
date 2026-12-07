@@ -250,6 +250,11 @@ VkResult vk_queue_enable_submit_thread(struct vk_queue *queue);
 
 VkResult vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out);
 
+VkResult MUST_CHECK
+vk_device_export_deferred_sync_file(struct vk_device *device,
+                                    struct vk_sync *sync,
+                                    int *sync_file);
+
 uint64_t vk_queue_get_max_abs_timeout_ns(void);
 
 VkResult PRINTFLIKE(4, 5)
@@ -304,6 +309,7 @@ struct vk_queue_submit {
    bool _has_binary_permanent_semaphore_wait;
    bool _has_detached_wait_payload;
    struct vk_sync **_wait_temps;
+   struct vk_sync **_signal_temps;
    struct vk_queue_idle_sync *_idle_sync;
    struct vk_sync_timeline_point **_wait_points;
    struct vk_sync_timeline_point **_signal_points;

@@ -25,16 +25,14 @@
 
 #include "vk_alloc.h"
 #include "vk_debug_report.h"
-#include "vk_device.h"
 #include "vk_util.h"
 
 #include "util/macros.h"
 #include "util/os_time.h"
 
 #ifndef _WIN32
-#include <errno.h>
-#include <poll.h>
 #include <sys/eventfd.h>
+#include <libsync.h>
 #endif
 
 static VkResult
@@ -143,16 +141,6 @@ dzn_sync_wait(struct vk_device *device,
 
    STACK_ARRAY(ID3D12Fence *, fences, wait_count);
    STACK_ARRAY(uint64_t, values, wait_count);
-   if (!fences || !values) {
-      STACK_ARRAY_FINISH(fences);
-      STACK_ARRAY_FINISH(values);
-#ifdef _WIN32
-      CloseHandle(event);
-#else
-      close(event_fd);
-#endif
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
 
    for (uint32_t i = 0; i < wait_count; i++) {
       struct dzn_sync *sync = container_of(waits[i].sync, struct dzn_sync, vk);
@@ -182,110 +170,36 @@ dzn_sync_wait(struct vk_device *device,
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   static const uint64_t poll_interval_ns = 10ULL * 1000ULL * 1000ULL;
-   VkResult ret = VK_SUCCESS;
-
-   for (;;) {
-      if (vk_device_is_lost_no_report(device)) {
-         ret = VK_ERROR_DEVICE_LOST;
-         break;
-      }
-
 #ifdef _WIN32
-      DWORD timeout_ms;
-      static const DWORD timeout_slice_ms = 10;
-
-      if (abs_timeout_ns == OS_TIMEOUT_INFINITE) {
-         timeout_ms = timeout_slice_ms;
-      } else {
-         uint64_t cur_time = os_time_get_nano();
-         uint64_t rel_timeout_ns =
-            abs_timeout_ns > cur_time ? abs_timeout_ns - cur_time : 0;
-         uint64_t slice_ns = MIN2(rel_timeout_ns, poll_interval_ns);
-
-         timeout_ms = (slice_ns / 1000000) + (slice_ns % 1000000 ? 1 : 0);
-      }
-
-      DWORD res = WaitForSingleObject(event, timeout_ms);
-      if (res == WAIT_OBJECT_0) {
-         ret = vk_device_check_status(device);
-         break;
-      } else if (res != WAIT_TIMEOUT) {
-         ret = vk_error(device, VK_ERROR_UNKNOWN);
-         break;
-      }
+   DWORD timeout_ms;
+   static const DWORD timeout_infinite = INFINITE;
 #else
-      uint64_t slice_deadline;
-      if (abs_timeout_ns == 0) {
-         slice_deadline = 0;
-      } else {
-         slice_deadline = os_time_get_absolute_timeout(poll_interval_ns);
-         if (abs_timeout_ns != OS_TIMEOUT_INFINITE &&
-             slice_deadline > abs_timeout_ns) {
-            slice_deadline = abs_timeout_ns;
-         }
-      }
-
-      struct pollfd pfd = {
-         .fd = event_fd,
-         .events = POLLIN,
-      };
-      bool slice_timed_out = false;
-
-      for (;;) {
-         int timeout_ms = 0;
-         if (slice_deadline > 0) {
-            uint64_t cur_time = os_time_get_nano();
-            uint64_t rel_ns =
-               slice_deadline > cur_time ? slice_deadline - cur_time : 0;
-            uint64_t rel_ms = (rel_ns / 1000000) + (rel_ns % 1000000 ? 1 : 0);
-            timeout_ms = (int)MIN2(rel_ms, (uint64_t)INT_MAX);
-         }
-
-         int poll_ret = poll(&pfd, 1, timeout_ms);
-         if (poll_ret > 0) {
-            if (pfd.revents & (POLLERR | POLLNVAL)) {
-               ret = vk_error(device, VK_ERROR_UNKNOWN);
-               goto done_wait;
-            }
-            ret = vk_device_check_status(device);
-            goto done_wait;
-         }
-         if (poll_ret == 0) {
-            slice_timed_out = true;
-            break;
-         }
-         if (errno != EINTR && errno != EAGAIN) {
-            ret = vk_error(device, VK_ERROR_UNKNOWN);
-            goto done_wait;
-         }
-         if (slice_deadline == 0 || os_time_get_nano() >= slice_deadline) {
-            slice_timed_out = true;
-            break;
-         }
-      }
-      assert(slice_timed_out);
+   int timeout_ms;
+   static const int timeout_infinite = -1;
 #endif
 
-      if (vk_device_check_status(device) == VK_ERROR_DEVICE_LOST) {
-         ret = VK_ERROR_DEVICE_LOST;
-         break;
-      }
+   if (abs_timeout_ns == OS_TIMEOUT_INFINITE) {
+      timeout_ms = timeout_infinite;
+   } else {
+      uint64_t cur_time = os_time_get_nano();
+      uint64_t rel_timeout_ns =
+         abs_timeout_ns > cur_time ? abs_timeout_ns - cur_time : 0;
 
-      if (abs_timeout_ns == 0 ||
-          (abs_timeout_ns != OS_TIMEOUT_INFINITE &&
-           os_time_get_nano() >= abs_timeout_ns)) {
-         ret = VK_TIMEOUT;
-         break;
-      }
+      timeout_ms = (rel_timeout_ns / 1000000) + (rel_timeout_ns % 1000000 ? 1 : 0);
    }
 
-#ifndef _WIN32
-done_wait:
-#endif
 #ifdef _WIN32
+   DWORD res =
+      WaitForSingleObject(event, timeout_ms);
+
    CloseHandle(event);
+   VkResult ret = VK_SUCCESS;
+   if (res == WAIT_TIMEOUT)
+      ret = VK_TIMEOUT;
+   else if (res != WAIT_OBJECT_0)
+      ret = vk_error(device, VK_ERROR_UNKNOWN);
 #else
+   VkResult ret = sync_wait(event_fd, timeout_ms) != 0 ? VK_TIMEOUT : VK_SUCCESS;
    close(event_fd);
 #endif
 

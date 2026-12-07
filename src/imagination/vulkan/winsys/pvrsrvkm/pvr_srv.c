@@ -22,14 +22,19 @@
  */
 
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <xf86drm.h>
 
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
+#include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_srv.h"
 #include "pvr_srv_bo.h"
@@ -49,9 +54,297 @@
 #include "util/macros.h"
 #include "util/os_misc.h"
 #include "util/u_atomic.h"
+#include "vk_device.h"
 #include "vk_log.h"
 #include "vk_sync.h"
 #include "vk_sync_timeline.h"
+
+static bool pvr_srv_deferred_bridge_init(struct pvr_srv_winsys *srv_ws)
+{
+   struct pvr_srv_deferred_bridge *bridge = &srv_ws->deferred_bridge;
+
+   bridge->wake_pipe[0] = -1;
+   bridge->wake_pipe[1] = -1;
+
+   if (mtx_init(&bridge->mtx, mtx_plain) != thrd_success)
+      return false;
+
+   bridge->mtx_initialized = true;
+   return true;
+}
+
+static void pvr_srv_deferred_bridge_wake(int wake_wr)
+{
+   if (wake_wr < 0)
+      return;
+
+   uint8_t byte = 1;
+   ssize_t ret;
+   do {
+      ret = write(wake_wr, &byte, sizeof(byte));
+   } while (ret < 0 && errno == EINTR);
+}
+
+static void pvr_srv_deferred_bridge_finish(struct pvr_srv_winsys *srv_ws)
+{
+   struct pvr_srv_deferred_bridge *bridge = &srv_ws->deferred_bridge;
+
+   if (!bridge->mtx_initialized)
+      return;
+
+   mtx_lock(&bridge->mtx);
+   bridge->stop = true;
+   const bool started = bridge->started;
+   const int wake_wr = bridge->wake_pipe[1];
+   mtx_unlock(&bridge->mtx);
+
+   if (started) {
+      pvr_srv_deferred_bridge_wake(wake_wr);
+      thrd_join(bridge->thread, NULL);
+      bridge->started = false;
+   }
+
+   for (uint32_t i = 0; i < bridge->count; i++) {
+      if (pvr_sync_fd_poll_ready(bridge->watches[i].gpu_fd) > 0) {
+         pvr_srv_sw_sync_timeline_increment(bridge->watches[i].sw_timeline_fd,
+                                            NULL);
+      }
+      close(bridge->watches[i].gpu_fd);
+      close(bridge->watches[i].sw_timeline_fd);
+   }
+   bridge->count = 0;
+
+   if (bridge->wake_pipe[0] >= 0) {
+      close(bridge->wake_pipe[0]);
+      bridge->wake_pipe[0] = -1;
+   }
+   if (bridge->wake_pipe[1] >= 0) {
+      close(bridge->wake_pipe[1]);
+      bridge->wake_pipe[1] = -1;
+   }
+
+   free(bridge->watches);
+   free(bridge->thread_watches);
+   free(bridge->pollfds);
+   bridge->watches = NULL;
+   bridge->thread_watches = NULL;
+   bridge->pollfds = NULL;
+   bridge->capacity = 0;
+
+   mtx_destroy(&bridge->mtx);
+   bridge->mtx_initialized = false;
+}
+
+static int pvr_srv_deferred_bridge_thread(void *arg)
+{
+   struct pvr_srv_winsys *srv_ws = arg;
+   struct pvr_srv_deferred_bridge *bridge = &srv_ws->deferred_bridge;
+
+   for (;;) {
+      mtx_lock(&bridge->mtx);
+      if (bridge->stop) {
+         const uint32_t stop_count = bridge->count;
+         struct pvr_srv_deferred_watch *local = bridge->thread_watches;
+         if (stop_count > 0)
+            memcpy(local, bridge->watches, stop_count * sizeof(*local));
+         bridge->count = 0;
+         mtx_unlock(&bridge->mtx);
+
+         for (uint32_t i = 0; i < stop_count; i++) {
+            if (pvr_sync_fd_poll_ready(local[i].gpu_fd) > 0) {
+               pvr_srv_sw_sync_timeline_increment(local[i].sw_timeline_fd,
+                                                  NULL);
+            }
+            close(local[i].gpu_fd);
+            close(local[i].sw_timeline_fd);
+         }
+         return 0;
+      }
+
+      const uint32_t n = bridge->count;
+      struct pvr_srv_deferred_watch *local = bridge->thread_watches;
+      struct pollfd *pfds = bridge->pollfds;
+
+      pfds[0] = (struct pollfd){
+         .fd = bridge->wake_pipe[0],
+         .events = POLLIN,
+      };
+      if (n > 0) {
+         memcpy(local, bridge->watches, n * sizeof(*local));
+         for (uint32_t i = 0; i < n; i++) {
+            pfds[1 + i] = (struct pollfd){
+               .fd = local[i].gpu_fd,
+               .events = POLLIN,
+            };
+         }
+      }
+      mtx_unlock(&bridge->mtx);
+
+      int poll_ret;
+      do {
+         poll_ret = poll(pfds, 1 + n, -1);
+      } while (poll_ret < 0 && (errno == EINTR || errno == EAGAIN));
+
+      if (poll_ret < 0)
+         return 0;
+
+      if (pfds[0].revents & POLLIN) {
+         uint8_t drain[64];
+         while (read(pfds[0].fd, drain, sizeof(drain)) > 0)
+            ;
+      }
+
+      bool any_done = false;
+      for (uint32_t i = 0; i < n; i++) {
+         if (pfds[1 + i].revents == 0) {
+            local[i].id = 0;
+            continue;
+         }
+
+         if (!(pfds[1 + i].revents & (POLLERR | POLLNVAL)) &&
+             pvr_sync_fd_check_status(local[i].gpu_fd) == 0) {
+            pvr_srv_sw_sync_timeline_increment(local[i].sw_timeline_fd, NULL);
+         }
+         close(local[i].gpu_fd);
+         close(local[i].sw_timeline_fd);
+         any_done = true;
+      }
+
+      if (any_done) {
+         mtx_lock(&bridge->mtx);
+         for (uint32_t i = 0; i < n; i++) {
+            if (local[i].id == 0)
+               continue;
+            for (uint32_t j = 0; j < bridge->count; j++) {
+               if (bridge->watches[j].id == local[i].id) {
+                  bridge->watches[j] = bridge->watches[--bridge->count];
+                  break;
+               }
+            }
+         }
+         mtx_unlock(&bridge->mtx);
+      }
+   }
+}
+
+static bool pvr_srv_set_pipe_flags(int fd)
+{
+   int fd_flags = fcntl(fd, F_GETFD);
+   if (fd_flags < 0 || fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0)
+      return false;
+
+   int fl_flags = fcntl(fd, F_GETFL);
+   if (fl_flags < 0 || fcntl(fd, F_SETFL, fl_flags | O_NONBLOCK) < 0)
+      return false;
+
+   return true;
+}
+
+void pvr_srv_winsys_watch_deferred_fence(struct pvr_srv_winsys *srv_ws,
+                                         int gpu_fd,
+                                         int sw_timeline_fd)
+{
+   if (gpu_fd < 0 || sw_timeline_fd < 0) {
+      if (gpu_fd >= 0)
+         close(gpu_fd);
+      if (sw_timeline_fd >= 0)
+         close(sw_timeline_fd);
+      return;
+   }
+
+   const int fast = pvr_sync_fd_poll_ready(gpu_fd);
+   if (fast != 0) {
+      if (fast > 0)
+         pvr_srv_sw_sync_timeline_increment(sw_timeline_fd, NULL);
+      close(gpu_fd);
+      close(sw_timeline_fd);
+      return;
+   }
+
+   struct pvr_srv_deferred_bridge *bridge = &srv_ws->deferred_bridge;
+   mtx_lock(&bridge->mtx);
+
+   if (bridge->stop) {
+      mtx_unlock(&bridge->mtx);
+      if (pvr_sync_fd_poll_ready(gpu_fd) > 0)
+         pvr_srv_sw_sync_timeline_increment(sw_timeline_fd, NULL);
+      close(gpu_fd);
+      close(sw_timeline_fd);
+      return;
+   }
+
+   if (bridge->wake_pipe[0] < 0) {
+      int pfd[2];
+      if (pipe(pfd) != 0)
+         goto err_unlock_close;
+      if (!pvr_srv_set_pipe_flags(pfd[0]) || !pvr_srv_set_pipe_flags(pfd[1])) {
+         close(pfd[0]);
+         close(pfd[1]);
+         goto err_unlock_close;
+      }
+      bridge->wake_pipe[0] = pfd[0];
+      bridge->wake_pipe[1] = pfd[1];
+   }
+
+   if (bridge->count == bridge->capacity) {
+      if (bridge->capacity > UINT32_MAX / 2)
+         goto err_unlock_close;
+      const uint32_t new_cap = bridge->capacity ? bridge->capacity * 2 : 8;
+      if (new_cap > (SIZE_MAX / sizeof(struct pollfd)) - 1 ||
+          new_cap > SIZE_MAX / sizeof(struct pvr_srv_deferred_watch)) {
+         goto err_unlock_close;
+      }
+
+      struct pvr_srv_deferred_watch *new_watches =
+         realloc(bridge->watches, new_cap * sizeof(*new_watches));
+      if (!new_watches)
+         goto err_unlock_close;
+      bridge->watches = new_watches;
+
+      struct pvr_srv_deferred_watch *new_thread_watches =
+         realloc(bridge->thread_watches, new_cap * sizeof(*new_thread_watches));
+      if (!new_thread_watches)
+         goto err_unlock_close;
+      bridge->thread_watches = new_thread_watches;
+
+      struct pollfd *new_pollfds =
+         realloc(bridge->pollfds, (1 + (size_t)new_cap) * sizeof(*new_pollfds));
+      if (!new_pollfds)
+         goto err_unlock_close;
+      bridge->pollfds = new_pollfds;
+
+      bridge->capacity = new_cap;
+   }
+
+   if (!bridge->started) {
+      if (thrd_create(&bridge->thread, pvr_srv_deferred_bridge_thread, srv_ws) !=
+          thrd_success) {
+         goto err_unlock_close;
+      }
+      bridge->started = true;
+   }
+
+   bridge->watches[bridge->count++] = (struct pvr_srv_deferred_watch){
+      .id = ++bridge->next_id,
+      .gpu_fd = gpu_fd,
+      .sw_timeline_fd = sw_timeline_fd,
+   };
+   const int wake_wr = bridge->wake_pipe[1];
+   mtx_unlock(&bridge->mtx);
+
+   pvr_srv_deferred_bridge_wake(wake_wr);
+   return;
+
+err_unlock_close:
+   mtx_unlock(&bridge->mtx);
+   close(gpu_fd);
+   close(sw_timeline_fd);
+   p_atomic_set(&srv_ws->base.device_lost, 1);
+   if (srv_ws->base.vk_device) {
+      vk_device_set_lost(srv_ws->base.vk_device,
+                         "Failed to watch deferred PVR Services fence");
+   }
+}
 
 /* carveout_size can be 0 when no carveout is needed. carveout_address must
  * be 0 if carveout_size is 0.
@@ -596,6 +889,8 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ws);
    int fd = ws->render_fd;
 
+   pvr_srv_deferred_bridge_finish(srv_ws);
+
    if (srv_ws->presignaled_sync) {
       vk_sync_destroy(&srv_ws->presignaled_sync_device->vk,
                       &srv_ws->presignaled_sync->base);
@@ -1031,6 +1326,10 @@ VkResult pvr_srv_winsys_create(const int render_fd,
 
    srv_ws->abi = abi;
    simple_mtx_init(&srv_ws->presignaled_sync_mtx, mtx_plain);
+   if (!pvr_srv_deferred_bridge_init(srv_ws)) {
+      result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_vk_free_srv_ws;
+   }
 
    int ret = pvr_device_info_init(&srv_ws->dev_info, bvnc);
    if (ret) {
@@ -1093,6 +1392,7 @@ err_pvr_srv_memctx_finish:
    pvr_srv_memctx_finish(srv_ws);
 
 err_vk_free_srv_ws:
+   pvr_srv_deferred_bridge_finish(srv_ws);
    simple_mtx_destroy(&srv_ws->presignaled_sync_mtx);
    vk_free(alloc, srv_ws);
 

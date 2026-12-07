@@ -348,10 +348,8 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    pthread_mutex_lock(&device->submit_mutex);
 
    void *submit = tu_submit_create(device);
-   if (!submit) {
-      pthread_mutex_unlock(&device->submit_mutex);
+   if (!submit)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
 
    for (uint32_t i = 0; i < vk_submit->buffer_bind_count; i++) {
       const VkSparseBufferMemoryBindInfo *bind = &vk_submit->buffer_binds[i];
@@ -424,13 +422,6 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    bool u_trace_enabled = u_trace_should_process(&queue->device->trace_context);
    struct util_dynarray dump_cmds;
    struct tu_cs *autotune_cs = NULL;
-   bool submit_locked = false;
-   struct tu_cmd_buffer **cmd_buffers = NULL;
-   uint32_t cmdbuf_count = 0;
-   bool has_trace_points = false;
-   struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
-   void *submit = NULL;
-   VkResult result = VK_SUCCESS;
 
    if (vk_submit->buffer_bind_count ||
        vk_submit->image_bind_count ||
@@ -446,16 +437,17 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
       tu_dbg_log_gmem_load_store_skips(device);
 
    pthread_mutex_lock(&device->submit_mutex);
-   submit_locked = true;
 
-   cmd_buffers =
+   struct tu_cmd_buffer **cmd_buffers =
       reinterpret_cast<struct tu_cmd_buffer **>(vk_submit->command_buffers);
-   cmdbuf_count = vk_submit->command_buffer_count;
+   uint32_t cmdbuf_count = vk_submit->command_buffer_count;
 
-   result = tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
+   VkResult result =
+      tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
    if (result != VK_SUCCESS)
-      goto fail_create_submit;
+      return result;
 
+   bool has_trace_points = false;
    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
                  "vk must be first member of tu_cmd_buffer");
    for (unsigned i = 0; i < vk_submit->command_buffer_count; i++) {
@@ -463,11 +455,11 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
          has_trace_points = true;
    }
 
-   submit = tu_submit_create(device);
-   if (!submit) {
-      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
+
+   void *submit = tu_submit_create(device);
+   if (!submit)
       goto fail_create_submit;
-   }
 
    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
                                            cmd_buffers, cmdbuf_count);
@@ -576,7 +568,6 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    if (result != VK_SUCCESS) {
       pthread_mutex_unlock(&device->submit_mutex);
-      submit_locked = false;
       goto out;
    }
 
@@ -606,24 +597,14 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    device->submit_count++;
 
    pthread_mutex_unlock(&device->submit_mutex);
-   submit_locked = false;
    pthread_cond_broadcast(&queue->device->timeline_cond);
 
    u_trace_context_process(&device->trace_context, false);
 
 out:
-   if (submit_locked) {
-      pthread_mutex_unlock(&device->submit_mutex);
-      submit_locked = false;
-   }
    tu_submit_finish(device, submit);
 
 fail_create_submit:
-   if (submit_locked) {
-      pthread_mutex_unlock(&device->submit_mutex);
-      submit_locked = false;
-   }
-   util_dynarray_fini(&dump_cmds);
    if (cmd_buffers != reinterpret_cast<struct tu_cmd_buffer **>(vk_submit->command_buffers))
       vk_free(&queue->device->vk.alloc, cmd_buffers);
 

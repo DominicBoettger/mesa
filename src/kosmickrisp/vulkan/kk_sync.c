@@ -87,8 +87,7 @@ const struct vk_sync_type kk_sync_type = {
    .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_GPU_WAIT |
                VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL |
                VK_SYNC_FEATURE_WAIT_PENDING |
-               VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL |
-               VK_SYNC_FEATURE_SLICED_WAIT,
+               VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL,
    .init = kk_timeline_init,
    .finish = kk_timeline_finish,
    .signal = kk_timeline_signal,
