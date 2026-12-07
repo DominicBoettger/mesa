@@ -23,6 +23,8 @@
 
 #include "pvr_srv_job_transfer.h"
 
+#include <sched.h>
+
 #include "util/os_file.h"
 
 #include "vk_log.h"
@@ -202,6 +204,7 @@ VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
 
    job_num = submit_info->job_num;
 
+   const uint64_t retry_deadline = pvr_srv_kick_retry_deadline_ns();
    do {
       result = pvr_srv_rgx_submit_transfer2(srv_ws->base.render_fd,
                                             srv_ctx->handle,
@@ -223,6 +226,13 @@ VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
                                             NULL,
                                             NULL,
                                             &fence);
+      if (result == VK_NOT_READY) {
+         if ((uint64_t)os_time_get_nano() >= retry_deadline) {
+            result = vk_error(NULL, VK_ERROR_DEVICE_LOST);
+            break;
+         }
+         sched_yield();
+      }
    } while (result == VK_NOT_READY);
 
    if (result != VK_SUCCESS)

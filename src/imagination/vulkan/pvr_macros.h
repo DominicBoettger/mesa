@@ -16,6 +16,8 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
 
 #include "util/u_debug.h"
 
@@ -105,6 +107,31 @@ static inline void pvr_cpu_to_device_barrier(void)
 #endif
 }
 
+struct pvr_sync_file_info_uapi {
+   char name[32];
+   int32_t status;
+   uint32_t flags;
+   uint32_t num_fences;
+   uint32_t pad;
+   uint64_t sync_fence_info;
+};
+#define PVR_SYNC_IOC_FILE_INFO \
+   _IOWR('>', 4, struct pvr_sync_file_info_uapi)
+
+static inline int pvr_sync_fd_check_status(int fd)
+{
+   struct pvr_sync_file_info_uapi info = { 0 };
+   int ret;
+   do {
+      ret = ioctl(fd, PVR_SYNC_IOC_FILE_INFO, &info);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+   if (ret == 0 && info.status < 0) {
+      errno = EIO;
+      return -1;
+   }
+   return 0;
+}
+
 static inline int pvr_sync_fd_poll_ready(int fd)
 {
    struct pollfd pfd = {
@@ -117,6 +144,8 @@ static inline int pvr_sync_fd_poll_ready(int fd)
          errno = EINVAL;
          return -1;
       }
+      if (pvr_sync_fd_check_status(fd) < 0)
+         return -1;
       return 1;
    }
    if (ret == 0 || errno == EINTR || errno == EAGAIN)

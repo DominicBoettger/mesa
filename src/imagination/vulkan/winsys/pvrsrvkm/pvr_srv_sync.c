@@ -136,6 +136,8 @@ static int pvr_sync_fd_wait_until(int fd, uint64_t abs_timeout_ns)
             errno = EINVAL;
             return -1;
          }
+         if (pvr_sync_fd_check_status(fd) < 0)
+            return -1;
          return 0;
       }
       if (ret == 0) {

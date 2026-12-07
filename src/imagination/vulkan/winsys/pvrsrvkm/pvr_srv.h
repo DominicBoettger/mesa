@@ -33,8 +33,10 @@
 #include "pvr_winsys.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/simple_mtx.h"
 #include "util/vma.h"
+#include "vk_queue.h"
 
 /*******************************************
    Misc defines
@@ -152,5 +154,13 @@ struct pvr_srv_winsys {
 
 VkResult pvr_srv_sync_get_presignaled_sync(struct pvr_device *device,
                                            struct pvr_srv_sync **out_sync);
+
+static inline uint64_t pvr_srv_kick_retry_deadline_ns(void)
+{
+   const uint64_t default_deadline = (uint64_t)os_time_get_absolute_timeout(
+      5ULL * 1000ULL * 1000ULL * 1000ULL);
+   const uint64_t max_deadline = vk_queue_get_max_abs_timeout_ns();
+   return MIN2(default_deadline, max_deadline);
+}
 
 #endif /* PVR_SRV_H */

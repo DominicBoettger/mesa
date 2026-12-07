@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sched.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -633,6 +634,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       }
    }
 
+   const uint64_t retry_deadline = pvr_srv_kick_retry_deadline_ns();
    do {
       result = pvr_srv_rgx_kick_cdm(srv_ws->base.render_fd,
                                     srv_ws->abi,
@@ -644,6 +646,13 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
                                     cmd_ptr,
                                     submit_info->frame_num,
                                     &fence);
+      if (result == VK_NOT_READY) {
+         if ((uint64_t)os_time_get_nano() >= retry_deadline) {
+            result = vk_error(NULL, VK_ERROR_DEVICE_LOST);
+            break;
+         }
+         sched_yield();
+      }
    } while (result == VK_NOT_READY);
 
    if (in_fd >= 0)

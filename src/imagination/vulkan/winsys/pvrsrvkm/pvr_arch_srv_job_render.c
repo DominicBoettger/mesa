@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -857,6 +858,7 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
       frag_sync_update_value = ++current_sync_value;
    }
 
+   const uint64_t retry_deadline = pvr_srv_kick_retry_deadline_ns();
    do {
       /* The fw allows the ZS and MSAA scratch buffers to be lazily allocated in
        * which case we need to provide a status update (i.e. if they are
@@ -914,6 +916,13 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
                                         0,
                                         0,
                                         0);
+      if (result == VK_NOT_READY) {
+         if ((uint64_t)os_time_get_nano() >= retry_deadline) {
+            result = vk_error(NULL, VK_ERROR_DEVICE_LOST);
+            break;
+         }
+         sched_yield();
+      }
    } while (result == VK_NOT_READY);
 
    if (result != VK_SUCCESS)

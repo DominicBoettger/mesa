@@ -1891,6 +1891,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
    struct pvr_volcanic_cmd_buffer work = { 0 };
    memcpy(work.xfb.offsets, xfb_offsets, sizeof(work.xfb.offsets));
    VkResult result = pvr_volcanic_expand_indirect_draws(&work, recorded, source);
+   struct pvr_volcanic_deferred_bo_batch *work_batch = NULL;
    struct pvr_volcanic_sub_cmd *submitted_sub = NULL;
    struct pvr_volcanic_deferred_rt *deferred_rt = NULL;
    bool submitted = false;
@@ -1899,7 +1900,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
       struct pvr_volcanic_sub_cmd *sub =
          list_first_entry(&work.sub_cmds, struct pvr_volcanic_sub_cmd, link);
       if (sub->dce_handle_map) {
-         if (sub->rt_dataset) {
+         result = pvr_volcanic_alloc_cmd_bo_batch(device, &work, &work_batch);
+         if (result == VK_SUCCESS && sub->rt_dataset) {
             deferred_rt = vk_zalloc(&device->vk.alloc,
                                     sizeof(*deferred_rt),
                                     8,
@@ -1931,6 +1933,10 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
          pvr_volcanic_retain_cmd_bo_batch(device, recorded_batch);
          recorded_batch = NULL;
       }
+      if (work_batch) {
+         pvr_volcanic_retain_cmd_bo_batch(device, work_batch);
+         work_batch = NULL;
+      }
       simple_mtx_lock(&device->rs_mtx);
       list_splicetail(&work.bo_list, &device->volcanic_deferred_bos);
       list_splicetail(&work.suballoc_bo_list,
@@ -1949,6 +1955,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                   "indirect draw fence wait failed (%d)",
                                   result);
    }
+   pvr_volcanic_free_cmd_bo_batch(device, work_batch);
    pvr_volcanic_free_cmd_bo_batch(device, recorded_batch);
    if (deferred_rt)
       vk_free(&device->vk.alloc, deferred_rt);

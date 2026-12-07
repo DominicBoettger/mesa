@@ -294,19 +294,29 @@ vk_queue_submit_has_detached_wait_payload(const struct vk_queue_submit *submit)
 }
 
 static VkResult
-vk_queue_submit_fail_destroy(struct vk_queue *queue,
-                             struct vk_queue_submit *submit,
-                             VkResult result)
+vk_queue_submit_fail_destroy_ex(struct vk_queue *queue,
+                                struct vk_queue_submit *submit,
+                                bool any_submitted,
+                                VkResult result)
 {
-   if (submit != NULL && vk_queue_submit_has_detached_wait_payload(submit)) {
+   if (any_submitted ||
+       (submit != NULL && vk_queue_submit_has_detached_wait_payload(submit))) {
       result = vk_device_set_lost(
          queue->base.device,
-         "queue submission failed with detached wait payload (%d)",
+         "queue submission failed (%d)",
          result);
    }
    if (submit != NULL)
       vk_queue_submit_destroy(queue, submit);
    return result;
+}
+
+static VkResult
+vk_queue_submit_fail_destroy(struct vk_queue *queue,
+                             struct vk_queue_submit *submit,
+                             VkResult result)
+{
+   return vk_queue_submit_fail_destroy_ex(queue, submit, false, result);
 }
 
 static void
@@ -703,7 +713,7 @@ vk_queue_submit_final(struct vk_queue *queue,
       if (signal_point != NULL)
          submit->_signal_points[i] = signal_point;
       if (unlikely(result != VK_SUCCESS))
-         result = vk_queue_set_lost(queue, "Failed to unwrap sync signal");
+         return vk_queue_set_lost(queue, "Failed to unwrap sync signal");
    }
 
    /* For queues participating in emulation, redirect the submission to the
@@ -849,17 +859,36 @@ vk_queue_submit_thread_func(void *_data)
       }
 
       if (!can_slice_pending) {
-         result = vk_sync_wait_many(queue->base.device,
-                                    submit->wait_count, submit->waits,
-                                    VK_SYNC_WAIT_PENDING, overall_deadline);
-         if (result == VK_TIMEOUT && overall_deadline != UINT64_MAX &&
-             (uint64_t)os_time_get_nano() >= overall_deadline) {
-            vk_device_set_lost(queue->base.device, "Maximum timeout exceeded!");
+         do {
+            result = vk_sync_wait_many(queue->base.device,
+                                       submit->wait_count, submit->waits,
+                                       VK_SYNC_WAIT_PENDING, overall_deadline);
+            if (result != VK_TIMEOUT)
+               break;
+
+            if (overall_deadline != UINT64_MAX &&
+                (uint64_t)os_time_get_nano() >= overall_deadline) {
+               vk_device_set_lost(queue->base.device,
+                                  "Maximum timeout exceeded!");
+               mtx_lock(&queue->submit.mutex);
+               cnd_broadcast(&queue->submit.pop);
+               mtx_unlock(&queue->submit.mutex);
+               return 1;
+            }
+
             mtx_lock(&queue->submit.mutex);
-            cnd_broadcast(&queue->submit.pop);
+            const bool stop_requested = !queue->submit.thread_run;
+            const bool device_lost =
+               vk_device_is_lost_no_report(queue->base.device);
+            if (stop_requested || device_lost) {
+               cnd_broadcast(&queue->submit.pop);
+               mtx_unlock(&queue->submit.mutex);
+               return device_lost ? 1 : 0;
+            }
             mtx_unlock(&queue->submit.mutex);
-            return 1;
-         }
+
+            thrd_yield();
+         } while (true);
       } else {
          do {
             const uint64_t poll_deadline =
@@ -1310,7 +1339,8 @@ fail:
 static VkResult
 vk_queue_merge_submit(struct vk_queue *queue,
                       struct vk_queue_submit **last_submit,
-                      struct vk_queue_submit *submit)
+                      struct vk_queue_submit *submit,
+                      bool *any_submitted_out)
 {
    if (*last_submit == NULL) {
       *last_submit = submit;
@@ -1328,9 +1358,13 @@ vk_queue_merge_submit(struct vk_queue *queue,
    *last_submit = NULL;
 
    if (likely(result == VK_SUCCESS)) {
+      if (any_submitted_out != NULL)
+         *any_submitted_out = true;
       *last_submit = submit;
    } else {
-      result = vk_queue_submit_fail_destroy(queue, submit, result);
+      result = vk_queue_submit_fail_destroy_ex(
+         queue, submit,
+         any_submitted_out != NULL && *any_submitted_out, result);
    }
 
    return result;
@@ -1458,6 +1492,7 @@ vk_common_QueueSubmit2(VkQueue _queue,
    }
 
    struct vk_queue_submit *last_submit = NULL;
+   bool any_submitted = false;
    for (uint32_t i = 0; i < submitCount; i++) {
       struct vulkan_submit_info info = {
          .pNext = pSubmits[i].pNext,
@@ -1472,18 +1507,30 @@ vk_common_QueueSubmit2(VkQueue _queue,
       };
       struct vk_queue_submit *submit;
       result = vk_queue_submit_create(queue, &info, &submit);
-      if (unlikely(result != VK_SUCCESS))
-         return vk_queue_submit_fail_destroy(queue, last_submit, result);
+      if (unlikely(result != VK_SUCCESS)) {
+         return vk_queue_submit_fail_destroy_ex(queue, last_submit,
+                                                any_submitted, result);
+      }
 
-      result = vk_queue_merge_submit(queue, &last_submit, submit);
-      if (unlikely(result != VK_SUCCESS))
-         return vk_queue_submit_fail_destroy(queue, last_submit, result);
+      result = vk_queue_merge_submit(queue, &last_submit, submit,
+                                     &any_submitted);
+      if (unlikely(result != VK_SUCCESS)) {
+         return vk_queue_submit_fail_destroy_ex(queue, last_submit,
+                                                any_submitted, result);
+      }
    }
 
    if (last_submit != NULL) {
       result = vk_queue_submit(queue, last_submit);
-      if (unlikely(result != VK_SUCCESS))
+      if (unlikely(result != VK_SUCCESS)) {
+         if (any_submitted) {
+            result = vk_device_set_lost(
+               queue->base.device,
+               "queue submission failed after accepting prior batch (%d)",
+               result);
+         }
          return result;
+      }
    }
 
    return VK_SUCCESS;
@@ -1511,6 +1558,7 @@ vk_common_QueueBindSparse(VkQueue _queue,
    }
 
    struct vk_queue_submit *last_submit = NULL;
+   bool any_submitted = false;
    for (uint32_t i = 0; i < bindInfoCount; i++) {
       const VkTimelineSemaphoreSubmitInfo *timeline_info =
          vk_find_struct_const(pBindInfo[i].pNext, TIMELINE_SEMAPHORE_SUBMIT_INFO);
@@ -1523,8 +1571,9 @@ vk_common_QueueBindSparse(VkQueue _queue,
       if (!wait_semaphore_infos || !signal_semaphore_infos) {
          STACK_ARRAY_FINISH(wait_semaphore_infos);
          STACK_ARRAY_FINISH(signal_semaphore_infos);
-         return vk_queue_submit_fail_destroy(
-            queue, last_submit, vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY));
+         return vk_queue_submit_fail_destroy_ex(
+            queue, last_submit, any_submitted,
+            vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY));
       }
 
       for (uint32_t j = 0; j < pBindInfo[i].waitSemaphoreCount; j++) {
@@ -1592,20 +1641,31 @@ vk_common_QueueBindSparse(VkQueue _queue,
       };
       struct vk_queue_submit *submit;
       result = vk_queue_submit_create(queue, &info, &submit);
-      if (likely(result == VK_SUCCESS))
-         result = vk_queue_merge_submit(queue, &last_submit, submit);
+      if (likely(result == VK_SUCCESS)) {
+         result = vk_queue_merge_submit(queue, &last_submit, submit,
+                                        &any_submitted);
+      }
 
       STACK_ARRAY_FINISH(wait_semaphore_infos);
       STACK_ARRAY_FINISH(signal_semaphore_infos);
 
-      if (unlikely(result != VK_SUCCESS))
-         return vk_queue_submit_fail_destroy(queue, last_submit, result);
+      if (unlikely(result != VK_SUCCESS)) {
+         return vk_queue_submit_fail_destroy_ex(queue, last_submit,
+                                                any_submitted, result);
+      }
    }
 
    if (last_submit != NULL) {
       result = vk_queue_submit(queue, last_submit);
-      if (unlikely(result != VK_SUCCESS))
+      if (unlikely(result != VK_SUCCESS)) {
+         if (any_submitted) {
+            result = vk_device_set_lost(
+               queue->base.device,
+               "queue submission failed after accepting prior batch (%d)",
+               result);
+         }
          return result;
+      }
    }
 
    return VK_SUCCESS;
