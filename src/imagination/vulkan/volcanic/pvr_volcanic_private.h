@@ -45,6 +45,8 @@ struct pvr_volcanic_deferred_bo_batch {
    struct list_head link;
    int sync_fd;
    uint32_t count;
+   uint32_t rt_dataset_count;
+   struct pvr_rt_dataset **rt_datasets;
    struct pvr_bo *bos[];
 };
 

@@ -4182,6 +4182,30 @@ static void pvr_volcanic_emit_dce_draw_common(
       return;
 
    /* 4. Emit 64-bit QWORD DCE packets: SCISSOR + SAMPLE_MASK + PPP + SHADER + DRAW. */
+   if (pipe) {
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.vs_pds_primary.pvr_bo ? pipe->graphics.vs_pds_primary.pvr_bo->bo
+                                              : NULL);
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.fs_pds_primary.pvr_bo ? pipe->graphics.fs_pds_primary.pvr_bo->bo
+                                              : NULL);
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.fs_coeff_pds.pvr_bo ? pipe->graphics.fs_coeff_pds.pvr_bo->bo
+                                            : NULL);
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.fs_tex_pds.pvr_bo ? pipe->graphics.fs_tex_pds.pvr_bo->bo
+                                          : NULL);
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.vs_shader_bo ? pipe->graphics.vs_shader_bo->bo : NULL);
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.fs_shader_bo ? pipe->graphics.fs_shader_bo->bo : NULL);
+   }
    const bool has_vs_pds =
       pipe && pipe->graphics.vs_pds_primary.pvr_bo != NULL;
    const uint32_t vs_vtxins =

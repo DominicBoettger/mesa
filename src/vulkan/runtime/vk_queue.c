@@ -852,7 +852,8 @@ vk_queue_submit_thread_func(void *_data)
          result = vk_sync_wait_many(queue->base.device,
                                     submit->wait_count, submit->waits,
                                     VK_SYNC_WAIT_PENDING, overall_deadline);
-         if (result == VK_TIMEOUT && overall_deadline != UINT64_MAX) {
+         if (result == VK_TIMEOUT && overall_deadline != UINT64_MAX &&
+             (uint64_t)os_time_get_nano() >= overall_deadline) {
             vk_device_set_lost(queue->base.device, "Maximum timeout exceeded!");
             mtx_lock(&queue->submit.mutex);
             cnd_broadcast(&queue->submit.pop);
@@ -1482,7 +1483,7 @@ vk_common_QueueSubmit2(VkQueue _queue,
    if (last_submit != NULL) {
       result = vk_queue_submit(queue, last_submit);
       if (unlikely(result != VK_SUCCESS))
-         return vk_queue_submit_fail_destroy(queue, last_submit, result);
+         return result;
    }
 
    return VK_SUCCESS;
@@ -1604,7 +1605,7 @@ vk_common_QueueBindSparse(VkQueue _queue,
    if (last_submit != NULL) {
       result = vk_queue_submit(queue, last_submit);
       if (unlikely(result != VK_SUCCESS))
-         return vk_queue_submit_fail_destroy(queue, last_submit, result);
+         return result;
    }
 
    return VK_SUCCESS;

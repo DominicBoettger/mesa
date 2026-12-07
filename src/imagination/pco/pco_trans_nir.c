@@ -5324,6 +5324,12 @@ static pco_block *trans_cf_nodes(trans_ctx *tctx,
 pco_shader *
 pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
 {
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.workgroup_size_variable) {
+      mesa_loge("pco: variable workgroup size compute shaders are unsupported");
+      return NULL;
+   }
+
    pco_shader *shader = pco_shader_create(ctx, nir, mem_ctx);
 
    if (data)

@@ -562,6 +562,13 @@ static void pvr_volcanic_drain_deferred_bos(struct pvr_device *device,
          close(batch->sync_fd);
       for (uint32_t i = 0U; i < batch->count; i++)
          pvr_volcanic_release_bo(device, &batch->bos[i], unquiesced);
+      for (uint32_t i = 0U; i < batch->rt_dataset_count; i++) {
+         if (unquiesced)
+            pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
+               batch->rt_datasets[i]);
+         else
+            pvr_volcanic_render_target_dataset_destroy(batch->rt_datasets[i]);
+      }
       vk_free(&device->vk.alloc, batch);
    }
    list_for_each_entry_safe (struct pvr_bo,

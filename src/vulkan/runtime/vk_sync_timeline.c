@@ -340,7 +340,8 @@ vk_sync_timeline_gc_locked(struct vk_device *device,
        * happened. If this point has a greater serial, it means the point
        * hasn't been submitted yet.
        */
-      if (point->value > state->highest_pending)
+      if (point->value > state->highest_pending &&
+          !(drain && vk_device_is_lost_no_report(device)))
          return VK_SUCCESS;
 
       /* If someone is waiting on this time point, consider it busy and don't
@@ -360,11 +361,19 @@ vk_sync_timeline_gc_locked(struct vk_device *device,
                                      VK_SYNC_WAIT_COMPLETE,
                                      0 /* abs_timeout_ns */);
       if (result == VK_TIMEOUT) {
+         if (drain && vk_device_is_lost_no_report(device)) {
+            vk_sync_timeline_complete_point_locked(device, state, point);
+            continue;
+         }
          /* We walk the list in-order so if this time point is still busy so
           * is every following time point
           */
          return VK_SUCCESS;
       } else if (result != VK_SUCCESS) {
+         if (drain && vk_device_is_lost_no_report(device)) {
+            vk_sync_timeline_complete_point_locked(device, state, point);
+            continue;
+         }
          return result;
       }
 

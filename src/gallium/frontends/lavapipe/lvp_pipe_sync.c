@@ -303,7 +303,8 @@ const struct vk_sync_type lvp_pipe_sync_type = {
                VK_SYNC_FEATURE_CPU_WAIT |
                VK_SYNC_FEATURE_CPU_RESET |
                VK_SYNC_FEATURE_CPU_SIGNAL |
-               VK_SYNC_FEATURE_WAIT_PENDING,
+               VK_SYNC_FEATURE_WAIT_PENDING |
+               VK_SYNC_FEATURE_SLICED_WAIT,
    .init = lvp_pipe_sync_init,
    .finish = lvp_pipe_sync_finish,
    .signal = lvp_pipe_sync_signal,
