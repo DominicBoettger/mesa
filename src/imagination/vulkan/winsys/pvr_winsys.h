@@ -406,6 +406,10 @@ struct pvr_winsys_ops {
                                      int fd,
                                      struct pvr_winsys_bo **const bo_out);
    void (*buffer_destroy)(struct pvr_winsys_bo *bo);
+   void (*bo_free_unquiesced_host)(struct pvr_winsys *ws,
+                                   struct pvr_winsys_bo *bo,
+                                   struct pvr_winsys_vma *vma,
+                                   bool cpu_mapped);
 
    VkResult (*buffer_get_fd)(struct pvr_winsys_bo *bo, int *const fd_out);
 

@@ -27,12 +27,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "fw-api/pvr_rogue_fwif.h"
 #include "fw-api/pvr_rogue_fwif_rf.h"
 #include "pvr_device_info.h"
+#include "pvr_macros.h"
 #include "pvr_srv.h"
 #include "pvr_srv_bo.h"
 #include "pvr_srv_bridge.h"
@@ -40,7 +42,6 @@
 #include "pvr_srv_job_compute.h"
 #include "pvr_srv_sync.h"
 #include "pvr_winsys.h"
-#include "util/libsync.h"
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "vk_alloc.h"
@@ -288,19 +289,15 @@ pvr_srv_umq_slot_destroy(struct pvr_srv_umq_slot *slot,
 }
 
 void pvr_srv_umq_slot_destroy_unquiesced(struct pvr_srv_umq_slot *slot,
-                                         const VkAllocationCallbacks *alloc)
+                                         struct pvr_winsys *ws)
 {
    if (slot->sync_fd >= 0)
       close(slot->sync_fd);
-   if (slot->bo && slot->bo->map)
-      pvr_srv_winsys_buffer_unmap(slot->bo, false);
-   if (slot->vma)
-      vk_free(alloc, to_pvr_srv_winsys_vma(slot->vma));
-   if (slot->bo) {
-      simple_mtx_destroy(&slot->bo->map_mtx);
-      vk_free(alloc, to_pvr_srv_winsys_bo(slot->bo));
-   }
-   vk_free(alloc, slot);
+   pvr_srv_winsys_bo_free_unquiesced_host(ws,
+                                          slot->bo,
+                                          slot->vma,
+                                          slot->bo && slot->bo->map);
+   vk_free(ws->alloc, slot);
 }
 
 static void
@@ -331,8 +328,9 @@ pvr_srv_umq_slot_acquire(struct pvr_srv_winsys *srv_ws,
                              &srv_ctx->umq_inflight_slots,
                              link) {
       if (slot->sync_fd >= 0) {
-         if (sync_wait(slot->sync_fd, 0) != 0) {
-            if (errno == ETIME || errno == EAGAIN || errno == EINTR)
+         int poll_ret = pvr_sync_fd_poll_ready(slot->sync_fd);
+         if (poll_ret <= 0) {
+            if (poll_ret == 0)
                break;
             list_del(&slot->link);
             list_addtail(&slot->link, &srv_ctx->umq_pinned_slots);
@@ -433,7 +431,8 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
                              &srv_ctx->umq_inflight_slots,
                              link) {
       const bool quiesced = (destroy_res == VK_SUCCESS) ||
-                            (slot->sync_fd >= 0 && sync_wait(slot->sync_fd, 0) == 0);
+                            (slot->sync_fd >= 0 &&
+                             pvr_sync_fd_poll_ready(slot->sync_fd) > 0);
       list_del(&slot->link);
       if (quiesced) {
          pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
@@ -451,7 +450,8 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
                              &srv_ctx->umq_pinned_slots,
                              link) {
       const bool quiesced = (destroy_res == VK_SUCCESS) ||
-                            (slot->sync_fd >= 0 && sync_wait(slot->sync_fd, 0) == 0);
+                            (slot->sync_fd >= 0 &&
+                             pvr_sync_fd_poll_ready(slot->sync_fd) > 0);
       list_del(&slot->link);
       if (quiesced) {
          pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);

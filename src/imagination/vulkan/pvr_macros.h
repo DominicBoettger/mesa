@@ -14,6 +14,9 @@
 #ifndef PVR_MACROS_H
 #define PVR_MACROS_H
 
+#include <errno.h>
+#include <poll.h>
+
 #include "util/u_debug.h"
 
 #ifdef HAVE_VALGRIND
@@ -100,6 +103,25 @@ static inline void pvr_cpu_to_device_barrier(void)
 #else
    __sync_synchronize();
 #endif
+}
+
+static inline int pvr_sync_fd_poll_ready(int fd)
+{
+   struct pollfd pfd = {
+      .fd = fd,
+      .events = POLLIN,
+   };
+   int ret = poll(&pfd, 1, 0);
+   if (ret > 0) {
+      if (pfd.revents & (POLLERR | POLLNVAL)) {
+         errno = EINVAL;
+         return -1;
+      }
+      return 1;
+   }
+   if (ret == 0 || errno == EINTR || errno == EAGAIN)
+      return 0;
+   return -1;
 }
 
 #endif /* PVR_MACROS_H */

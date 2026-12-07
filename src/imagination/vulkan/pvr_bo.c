@@ -513,15 +513,22 @@ void pvr_bo_free_unquiesced_host(struct pvr_device *device, struct pvr_bo *pvr_b
 
    pvr_bo_store_remove(device->bo_store, pvr_bo);
 
-   if (pvr_bo->cpu_mapped && pvr_bo->bo && pvr_bo->bo->map)
-      munmap(pvr_bo->bo->map, pvr_bo->bo->size);
+   if (device->ws->ops->bo_free_unquiesced_host) {
+      device->ws->ops->bo_free_unquiesced_host(device->ws,
+                                               pvr_bo->bo,
+                                               pvr_bo->vma,
+                                               pvr_bo->cpu_mapped);
+   } else {
+      if (pvr_bo->cpu_mapped && pvr_bo->bo && pvr_bo->bo->map)
+         munmap(pvr_bo->bo->map, pvr_bo->bo->size);
 
-   if (pvr_bo->vma)
-      vk_free(&device->vk.alloc, pvr_bo->vma);
+      if (pvr_bo->vma)
+         vk_free(&device->vk.alloc, pvr_bo->vma);
 
-   if (pvr_bo->bo) {
-      simple_mtx_destroy(&pvr_bo->bo->map_mtx);
-      vk_free(&device->vk.alloc, pvr_bo->bo);
+      if (pvr_bo->bo) {
+         simple_mtx_destroy(&pvr_bo->bo->map_mtx);
+         vk_free(&device->vk.alloc, pvr_bo->bo);
+      }
    }
 
    pvr_bo_free_bo(device, pvr_bo);

@@ -288,6 +288,29 @@ void pvr_srv_winsys_buffer_destroy(struct pvr_winsys_bo *bo)
    buffer_release(srv_bo);
 }
 
+void pvr_srv_winsys_bo_free_unquiesced_host(struct pvr_winsys *ws,
+                                            struct pvr_winsys_bo *bo,
+                                            struct pvr_winsys_vma *vma,
+                                            bool cpu_mapped)
+{
+   if (vma) {
+      if (vma->heap)
+         p_atomic_dec(&vma->heap->ref_count);
+      vk_free(ws->alloc, to_pvr_srv_winsys_vma(vma));
+   }
+
+   if (bo) {
+      if (cpu_mapped && bo->map) {
+         VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
+         munmap(bo->map, bo->size);
+         bo->map = NULL;
+      }
+
+      simple_mtx_destroy(&bo->map_mtx);
+      vk_free(ws->alloc, to_pvr_srv_winsys_bo(bo));
+   }
+}
+
 VkResult pvr_srv_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
                                       int *const fd_out)
 {

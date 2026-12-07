@@ -611,7 +611,7 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
                                 &srv_ws->retained_umq_slots,
                                 link) {
          list_del(&slot->link);
-         pvr_srv_umq_slot_destroy_unquiesced(slot, ws->alloc);
+         pvr_srv_umq_slot_destroy_unquiesced(slot, ws);
       }
       if (srv_ws->abi->has_sync_prim_bridge)
          pvr_srv_sync_prim_block_finish_host(srv_ws);
@@ -854,6 +854,7 @@ PER_ARCH_FUNCS(volcanic);
       .buffer_create = pvr_srv_winsys_buffer_create,                          \
       .buffer_create_from_fd = pvr_srv_winsys_buffer_create_from_fd,          \
       .buffer_destroy = pvr_srv_winsys_buffer_destroy,                        \
+      .bo_free_unquiesced_host = pvr_srv_winsys_bo_free_unquiesced_host,      \
       .buffer_get_fd = pvr_srv_winsys_buffer_get_fd,                          \
       .buffer_map = pvr_srv_winsys_buffer_map,                                \
       .buffer_unmap = pvr_srv_winsys_buffer_unmap,                            \

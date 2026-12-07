@@ -109,6 +109,7 @@ struct pvr_device {
       uint32_t wgid_spill_stride;
       uint32_t wgid_spill_slots;
       bool split_barrier_subcmd;
+      bool split_compute_barrier_subcmd;
       bool keep_pds_fence;
       bool single_doutd;
       bool force_linear_morton;
@@ -133,6 +134,7 @@ struct pvr_device {
     * whose fence wait failed; released on device teardown once GPU work stops.
     */
    struct list_head volcanic_deferred_bos;
+   struct list_head volcanic_deferred_bo_batches;
    struct list_head volcanic_deferred_suballoc_bos;
    struct list_head volcanic_deferred_rt_datasets;
 

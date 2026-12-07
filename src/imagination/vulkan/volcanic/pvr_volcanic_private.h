@@ -41,6 +41,12 @@ struct pvr_volcanic_compute_ctx {
    struct pvr_bo *context_state_bo;
 };
 
+struct pvr_volcanic_deferred_bo_batch {
+   struct list_head link;
+   uint32_t count;
+   struct pvr_bo *bos[];
+};
+
 struct pvr_volcanic_render_ctx {
    struct pvr_device *device;
    struct pvr_winsys_render_ctx *ws_ctx;

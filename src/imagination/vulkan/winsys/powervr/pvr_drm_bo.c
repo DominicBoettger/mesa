@@ -346,6 +346,33 @@ void pvr_drm_winsys_buffer_destroy(struct pvr_winsys_bo *bo)
    pvr_drm_buffer_release(drm_bo);
 }
 
+void pvr_drm_winsys_bo_free_unquiesced_host(struct pvr_winsys *ws,
+                                            struct pvr_winsys_bo *bo,
+                                            struct pvr_winsys_vma *vma,
+                                            bool cpu_mapped)
+{
+   if (vma) {
+      if (vma->heap)
+         p_atomic_dec(&vma->heap->ref_count);
+      vk_free(ws->alloc, to_pvr_drm_winsys_vma(vma));
+   }
+
+   if (bo) {
+      struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
+
+      if (cpu_mapped && bo->map) {
+         VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
+         munmap(bo->map, bo->size);
+         bo->map = NULL;
+      }
+
+      simple_mtx_destroy(&drm_bo->base.map_mtx);
+      if (drm_bo->dmabuf_fd >= 0)
+         close(drm_bo->dmabuf_fd);
+      memset(drm_bo, 0, sizeof(*drm_bo));
+   }
+}
+
 VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
                                       int *const fd_out)
 {

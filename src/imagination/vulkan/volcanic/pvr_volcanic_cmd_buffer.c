@@ -1143,8 +1143,9 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    (void)pDependencyInfo;
    if (sub_cmd) {
       sub_cmd->uses_barrier = true;
-      if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
-          device->volcanic.split_barrier_subcmd) {
+      if (device->volcanic.split_barrier_subcmd ||
+          (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+           device->volcanic.split_compute_barrier_subcmd)) {
          pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
       } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
                  (mode >= PVR_VOLCANIC_CDM_FENCE_TIER2A ||
