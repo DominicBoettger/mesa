@@ -95,7 +95,7 @@ static inline void pvr_cpu_to_device_barrier(void)
 {
 #if defined(__aarch64__)
    __asm__ volatile("dsb sy" ::: "memory");
-#elif defined(__arm__)
+#elif defined(__arm__) && defined(__ARM_ARCH) && (__ARM_ARCH >= 7)
    __asm__ volatile("dsb" ::: "memory");
 #else
    __sync_synchronize();

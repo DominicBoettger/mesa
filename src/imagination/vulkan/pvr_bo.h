@@ -144,6 +144,7 @@ void pvr_bo_suballocator_init_flags(struct pvr_suballocator *allocator,
                                     uint32_t default_size,
                                     uint64_t bo_flags);
 void pvr_bo_suballocator_fini(struct pvr_suballocator *suballoc);
+void pvr_bo_suballocator_fini_unquiesced_host(struct pvr_suballocator *suballoc);
 VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
                          uint32_t size,
                          uint32_t alignment,

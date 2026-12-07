@@ -121,8 +121,16 @@ void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx)
    if (ctx->ws_ctx)
       ctx->device->ws->ops->compute_ctx_destroy(ctx->ws_ctx);
 
-   if (ctx->context_state_bo)
-      pvr_bo_free(ctx->device, ctx->context_state_bo);
+   if (ctx->context_state_bo) {
+      if (ctx->device->ws->compute_teardown_unquiesced) {
+         simple_mtx_lock(&ctx->device->rs_mtx);
+         list_addtail(&ctx->context_state_bo->link,
+                      &ctx->device->volcanic_deferred_bos);
+         simple_mtx_unlock(&ctx->device->rs_mtx);
+      } else {
+         pvr_bo_free(ctx->device, ctx->context_state_bo);
+      }
+   }
 
    vk_free(&ctx->device->vk.alloc, ctx);
 }
@@ -378,7 +386,7 @@ void pvr_volcanic_shmem_pool_fini(struct pvr_device *device)
                                 &device->compute_shmem_inflight_slots[q],
                                 link) {
          const bool quiesced = !device->ws->compute_teardown_unquiesced ||
-                               (slot->sync_fd >= 0 && sync_wait(slot->sync_fd, -1) == 0);
+                               (slot->sync_fd >= 0 && sync_wait(slot->sync_fd, 0) == 0);
          list_del(&slot->link);
          if (quiesced) {
             pvr_volcanic_shmem_slot_destroy(device, slot);
@@ -397,7 +405,7 @@ void pvr_volcanic_shmem_pool_fini(struct pvr_device *device)
                              &device->compute_shmem_pinned_slots,
                              link) {
       const bool quiesced = !device->ws->compute_teardown_unquiesced ||
-                            (slot->sync_fd >= 0 && sync_wait(slot->sync_fd, -1) == 0);
+                            (slot->sync_fd >= 0 && sync_wait(slot->sync_fd, 0) == 0);
       if (quiesced) {
          list_del(&slot->link);
          pvr_volcanic_shmem_slot_destroy(device, slot);

@@ -259,9 +259,9 @@ err_free_cbq_vma:
 err_destroy_cbq_bo:
    if (srv_ctx->cb_queue_bo)
       pvr_srv_winsys_buffer_destroy(srv_ctx->cb_queue_bo);
+err_close_timeline:
    if (srv_ctx->cb_queue_slot)
       vk_free(ws->alloc, srv_ctx->cb_queue_slot);
-err_close_timeline:
    close(srv_ctx->timeline);
 
 err_free_srv_ctx:
@@ -418,6 +418,8 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
 
    VkResult destroy_res =
       pvr_srv_rgx_destroy_compute_context(srv_ws->base.render_fd, srv_ctx->handle);
+   if (destroy_res != VK_SUCCESS)
+      srv_ws->base.compute_teardown_unquiesced = true;
 
    list_for_each_entry_safe (struct pvr_srv_umq_slot,
                              slot,
@@ -431,7 +433,7 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
                              &srv_ctx->umq_inflight_slots,
                              link) {
       const bool quiesced = (destroy_res == VK_SUCCESS) ||
-                            (slot->sync_fd >= 0 && sync_wait(slot->sync_fd, -1) == 0);
+                            (slot->sync_fd >= 0 && sync_wait(slot->sync_fd, 0) == 0);
       list_del(&slot->link);
       if (quiesced) {
          pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
@@ -449,7 +451,7 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
                              &srv_ctx->umq_pinned_slots,
                              link) {
       const bool quiesced = (destroy_res == VK_SUCCESS) ||
-                            (slot->sync_fd >= 0 && sync_wait(slot->sync_fd, -1) == 0);
+                            (slot->sync_fd >= 0 && sync_wait(slot->sync_fd, 0) == 0);
       list_del(&slot->link);
       if (quiesced) {
          pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
@@ -645,13 +647,15 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       return result;
    }
 
-   if (umq_slot) {
-      if (fence < 0) {
+   if ((umq_slot || signal_sync) && fence < 0) {
+      if (umq_slot) {
          list_addtail(&umq_slot->link, &srv_ctx->umq_pinned_slots);
          srv_ctx->umq_lost = true;
-         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
       }
+      return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+   }
 
+   if (umq_slot) {
       if (!signal_sync) {
          umq_slot->sync_fd = fence;
          fence = -1;

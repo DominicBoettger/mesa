@@ -544,6 +544,53 @@ static void pvr_srv_memctx_finish(struct pvr_srv_winsys *srv_ws)
                            srv_ws->server_memctx);
 }
 
+static void
+pvr_srv_free_static_vma_host(const VkAllocationCallbacks *alloc,
+                             struct pvr_winsys_vma *vma)
+{
+   if (!vma)
+      return;
+
+   if (vma->bo) {
+      simple_mtx_destroy(&vma->bo->map_mtx);
+      vk_free(alloc, to_pvr_srv_winsys_bo(vma->bo));
+   }
+   p_atomic_dec(&vma->heap->ref_count);
+   vk_free(alloc, to_pvr_srv_winsys_vma(vma));
+}
+
+static void
+pvr_srv_heap_finish_host(struct pvr_srv_winsys_heap *srv_heap)
+{
+   pthread_mutex_destroy(&srv_heap->base.lock);
+   util_vma_heap_finish(&srv_heap->base.vma_heap);
+}
+
+static void
+pvr_srv_memctx_finish_unquiesced_host(struct pvr_srv_winsys *srv_ws)
+{
+   const VkAllocationCallbacks *alloc = srv_ws->base.alloc;
+
+   pvr_srv_free_static_vma_host(alloc, srv_ws->usc_vma);
+   pvr_srv_free_static_vma_host(alloc, srv_ws->pds_vma);
+   pvr_srv_free_static_vma_host(alloc, srv_ws->general_vma);
+
+   if (srv_ws->texture_state_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->texture_state_heap);
+   if (srv_ws->vdm_dce_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->vdm_dce_heap);
+   if (srv_ws->pds_indirect_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->pds_indirect_heap);
+   if (srv_ws->rgn_hdr_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->rgn_hdr_heap);
+   pvr_srv_heap_finish_host(&srv_ws->vis_test_heap);
+   pvr_srv_heap_finish_host(&srv_ws->usc_heap);
+   if (srv_ws->transfer_3d_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->transfer_3d_heap);
+   pvr_srv_heap_finish_host(&srv_ws->pds_heap);
+   pvr_srv_heap_finish_host(&srv_ws->general_heap);
+}
+
 static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
 {
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ws);
@@ -555,7 +602,7 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
    }
 
    if (ws->compute_teardown_unquiesced) {
-      /* Close the kernel connection before freeing unquiesced UMQ host
+      /* Close the kernel connection before freeing unquiesced host
        * structures so kernel tears down any firmware/MMU references first.
        */
       pvr_srv_connection_destroy(fd);
@@ -566,6 +613,9 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
          list_del(&slot->link);
          pvr_srv_umq_slot_destroy_unquiesced(slot, ws->alloc);
       }
+      if (srv_ws->abi->has_sync_prim_bridge)
+         pvr_srv_sync_prim_block_finish_host(srv_ws);
+      pvr_srv_memctx_finish_unquiesced_host(srv_ws);
       vk_free(ws->alloc, srv_ws);
       return;
    }

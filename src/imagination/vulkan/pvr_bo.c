@@ -582,6 +582,19 @@ void pvr_bo_suballocator_fini(struct pvr_suballocator *allocator)
    simple_mtx_destroy(&allocator->mtx);
 }
 
+void pvr_bo_suballocator_fini_unquiesced_host(struct pvr_suballocator *allocator)
+{
+   pvr_bo_free_unquiesced_host(allocator->device, allocator->bo);
+   allocator->bo = NULL;
+   for (uint32_t i = 0U; i < allocator->bo_cached_count; i++) {
+      pvr_bo_free_unquiesced_host(allocator->device, allocator->bo_cached[i]);
+      allocator->bo_cached[i] = NULL;
+   }
+   allocator->bo_cached_count = 0U;
+
+   simple_mtx_destroy(&allocator->mtx);
+}
+
 static inline struct pvr_bo *pvr_bo_get_ref(struct pvr_bo *bo)
 {
    p_atomic_inc(&bo->ref_count);
