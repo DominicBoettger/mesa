@@ -97,7 +97,7 @@ struct pvr_device {
    struct pvr_bo *compute_local_mem_spill_bo;
    simple_mtx_t compute_shmem_pool_mtx;
    struct list_head compute_shmem_idle_slots;
-   struct list_head compute_shmem_inflight_slots;
+   struct list_head compute_shmem_inflight_slots[PVR_MAX_QUEUES];
    struct list_head compute_shmem_pinned_slots;
    unsigned compute_shmem_idle_count;
    bool compute_spill_debug_pending;

@@ -554,6 +554,22 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
                       &srv_ws->presignaled_sync->base);
    }
 
+   if (ws->compute_teardown_unquiesced) {
+      /* Close the kernel connection before freeing unquiesced UMQ host
+       * structures so kernel tears down any firmware/MMU references first.
+       */
+      pvr_srv_connection_destroy(fd);
+      list_for_each_entry_safe (struct pvr_srv_umq_slot,
+                                slot,
+                                &srv_ws->retained_umq_slots,
+                                link) {
+         list_del(&slot->link);
+         pvr_srv_umq_slot_destroy_unquiesced(slot, ws->alloc);
+      }
+      vk_free(ws->alloc, srv_ws);
+      return;
+   }
+
    if (srv_ws->abi->has_sync_prim_bridge)
       pvr_srv_sync_prim_block_finish(srv_ws);
 
@@ -991,6 +1007,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    srv_ws->base.render_fd = render_fd;
    srv_ws->base.display_fd = display_fd;
    srv_ws->base.alloc = alloc;
+   list_inithead(&srv_ws->retained_umq_slots);
 
    srv_ws->base.syncobj_type = pvr_srv_sync_type;
    srv_ws->base.sync_types[0] = &srv_ws->base.syncobj_type;

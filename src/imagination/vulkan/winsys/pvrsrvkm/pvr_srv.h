@@ -31,6 +31,7 @@
 #include "pvr_srv_sync.h"
 #include "pvr_srv_sync_prim.h"
 #include "pvr_winsys.h"
+#include "util/list.h"
 #include "util/macros.h"
 #include "util/vma.h"
 
@@ -102,6 +103,7 @@ struct pvr_srv_winsys {
 
    struct pvr_device *presignaled_sync_device;
    struct pvr_srv_sync *presignaled_sync;
+   struct list_head retained_umq_slots;
 
    struct pvr_device_info dev_info;
 

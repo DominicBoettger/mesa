@@ -508,6 +508,7 @@ struct pvr_winsys {
    } features;
 
    bool is_volcanic;
+   bool compute_teardown_unquiesced;
 
    const struct pvr_winsys_ops *ops;
 };

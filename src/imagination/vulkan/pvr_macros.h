@@ -91,4 +91,15 @@
 #   define PVR_PER_ARCH(name) PVR_ARCH_NAME(name, volcanic)
 #endif
 
+static inline void pvr_cpu_to_device_barrier(void)
+{
+#if defined(__aarch64__)
+   __asm__ volatile("dsb sy" ::: "memory");
+#elif defined(__arm__)
+   __asm__ volatile("dsb" ::: "memory");
+#else
+   __sync_synchronize();
+#endif
+}
+
 #endif /* PVR_MACROS_H */

@@ -52,6 +52,7 @@ struct pvr_srv_winsys_compute_ctx {
    struct pvr_winsys_bo *cb_queue_bo;
    struct pvr_winsys_vma *cb_queue_vma;
    uint64_t cb_queue_va;
+   struct pvr_srv_umq_slot *cb_queue_slot;
    struct list_head umq_idle_slots;
    struct list_head umq_inflight_slots;
    struct list_head umq_pinned_slots;
@@ -72,6 +73,8 @@ VkResult pvr_srv_winsys_compute_ctx_create(
    const struct pvr_device_info *dev_info,
    struct pvr_winsys_compute_ctx **const ctx_out);
 void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx);
+void pvr_srv_umq_slot_destroy_unquiesced(struct pvr_srv_umq_slot *slot,
+                                         const VkAllocationCallbacks *alloc);
 
 #ifdef PVR_PER_ARCH
 VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(

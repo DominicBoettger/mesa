@@ -670,6 +670,7 @@ VkResult pvr_volcanic_compute_ctx_create(
    struct pvr_volcanic_compute_ctx **ctx_out);
 void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx);
 void pvr_volcanic_shmem_pool_fini(struct pvr_device *device);
+void pvr_volcanic_shmem_pool_free_unquiesced_host(struct pvr_device *device);
 
 VkResult pvr_volcanic_render_ctx_create(
    struct pvr_device *device,

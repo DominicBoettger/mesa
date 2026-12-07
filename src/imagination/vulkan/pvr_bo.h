@@ -132,6 +132,7 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
 VkResult pvr_bo_cpu_map(struct pvr_device *device, struct pvr_bo *bo);
 void pvr_bo_cpu_unmap(struct pvr_device *device, struct pvr_bo *bo);
 void pvr_bo_free(struct pvr_device *device, struct pvr_bo *bo);
+void pvr_bo_free_unquiesced_host(struct pvr_device *device, struct pvr_bo *bo);
 
 void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
                               struct pvr_winsys_heap *heap,

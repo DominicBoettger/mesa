@@ -752,7 +752,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    simple_mtx_init(&device->compute_shmem_pool_mtx, mtx_plain);
    list_inithead(&device->compute_shmem_idle_slots);
-   list_inithead(&device->compute_shmem_inflight_slots);
+   for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++)
+      list_inithead(&device->compute_shmem_inflight_slots[q]);
    list_inithead(&device->compute_shmem_pinned_slots);
    device->compute_shmem_idle_count = 0U;
    simple_mtx_init(&device->volcanic_rt_cache.mtx, mtx_plain);
@@ -812,7 +813,6 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
    pvr_volcanic_shmem_pool_fini(device);
-   simple_mtx_destroy(&device->compute_shmem_pool_mtx);
    simple_mtx_destroy(&device->rs_mtx);
 
    pvr_free_list_destroy(device->global_free_list);
@@ -851,8 +851,16 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_suballocator_fini(&device->suballoc_general_uncached);
    pvr_bo_suballocator_fini(&device->suballoc_general);
 
-   pvr_bo_store_destroy(device);
-   pvr_winsys_destroy(device->ws);
+   if (device->ws->compute_teardown_unquiesced) {
+      pvr_winsys_destroy(device->ws);
+      pvr_volcanic_shmem_pool_free_unquiesced_host(device);
+      simple_mtx_destroy(&device->compute_shmem_pool_mtx);
+      pvr_bo_store_destroy(device);
+   } else {
+      simple_mtx_destroy(&device->compute_shmem_pool_mtx);
+      pvr_bo_store_destroy(device);
+      pvr_winsys_destroy(device->ws);
+   }
    p_atomic_dec(&device->instance->active_device_count);
 
    vk_device_finish(&device->vk);
