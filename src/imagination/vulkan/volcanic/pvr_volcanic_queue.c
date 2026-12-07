@@ -1524,18 +1524,21 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
 static size_t pvr_volcanic_count_cmd_bos(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
-   bool *has_compute_out)
+   bool *has_gpu_work_out)
 {
    size_t bo_count = 0U;
-   bool has_compute = false;
+   bool has_gpu_work = false;
 
    list_for_each_entry (struct pvr_volcanic_sub_cmd,
                         sub_cmd,
                         &cmd_buffer->sub_cmds,
                         link) {
-      if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
-          !pvr_csb_is_empty(&sub_cmd->control_stream)) {
-         has_compute = true;
+      if ((sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+           !pvr_csb_is_empty(&sub_cmd->control_stream)) ||
+          (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+           (sub_cmd->draw_count > 0U || sub_cmd->color_clear_mask != 0U ||
+            sub_cmd->depth_clear || sub_cmd->stencil_clear))) {
+         has_gpu_work = true;
       }
       if (sub_cmd->control_stream.stream_type != PVR_CMD_STREAM_TYPE_INVALID &&
           sub_cmd->control_stream.stream_type !=
@@ -1555,8 +1558,8 @@ static size_t pvr_volcanic_count_cmd_bos(
    bo_count += util_dynarray_num_elements(&cmd_buffer->compute_pipeline_bos,
                                           struct pvr_bo *);
 
-   if (has_compute_out)
-      *has_compute_out = has_compute;
+   if (has_gpu_work_out)
+      *has_gpu_work_out = has_gpu_work;
    return bo_count;
 }
 
@@ -1654,10 +1657,10 @@ static VkResult pvr_volcanic_alloc_submit_bo_batch(
          container_of(submit->command_buffers[i],
                       struct pvr_volcanic_cmd_buffer,
                       vk);
-      bool has_compute = false;
+      bool has_gpu_work = false;
       const size_t cb_bos =
-         pvr_volcanic_count_cmd_bos(cmd_buffer, &has_compute);
-      if (!has_compute || cb_bos == 0U)
+         pvr_volcanic_count_cmd_bos(cmd_buffer, &has_gpu_work);
+      if (!has_gpu_work || cb_bos == 0U)
          continue;
       if (cb_bos > UINT32_MAX - total_bos)
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -1686,10 +1689,10 @@ static VkResult pvr_volcanic_alloc_submit_bo_batch(
          container_of(submit->command_buffers[i],
                       struct pvr_volcanic_cmd_buffer,
                       vk);
-      bool has_compute = false;
+      bool has_gpu_work = false;
       const size_t cb_bos =
-         pvr_volcanic_count_cmd_bos(cmd_buffer, &has_compute);
-      if (!has_compute || cb_bos == 0U)
+         pvr_volcanic_count_cmd_bos(cmd_buffer, &has_gpu_work);
+      if (!has_gpu_work || cb_bos == 0U)
          continue;
       pvr_volcanic_append_cmd_bos(cmd_buffer, batch->bos, &idx);
    }
@@ -1915,7 +1918,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    struct pvr_device *device = queue->device;
    struct pvr_volcanic_deferred_bo_batch *submit_batch = NULL;
    bool any_work_accepted = false;
-   bool any_compute_submitted = false;
+   bool any_gpu_kick_submitted = false;
    const bool has_detached_wait_payload = submit->_has_detached_wait_payload;
    VkResult result = VK_SUCCESS;
 
@@ -1956,12 +1959,12 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             if (result == VK_SUCCESS) {
                if (non_empty) {
                   any_work_accepted = true;
-                  any_compute_submitted = true;
+                  any_gpu_kick_submitted = true;
                }
             } else {
                if (non_empty && result == VK_ERROR_DEVICE_LOST) {
                   any_work_accepted = true;
-                  any_compute_submitted = true;
+                  any_gpu_kick_submitted = true;
                }
                mesa_loge("pvr_volcanic_driver_queue_submit: submit_compute failed "
                          "(res=%d, dispatches=%u, uses_barrier=%d, shared_regs=%u)",
@@ -2001,14 +2004,20 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                      sub_cmd->depth_clear || sub_cmd->stencil_clear)) {
             result =
                pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub_cmd);
-            if (result != VK_SUCCESS)
+            if (result != VK_SUCCESS) {
+               if (result == VK_ERROR_DEVICE_LOST) {
+                  any_work_accepted = true;
+                  any_gpu_kick_submitted = true;
+               }
                goto out;
+            }
             any_work_accepted = true;
+            any_gpu_kick_submitted = true;
          }
       }
    }
 
-   if (any_compute_submitted && submit_batch) {
+   if (any_gpu_kick_submitted && submit_batch) {
       int batch_fd = -1;
       VkResult exp_res = VK_ERROR_DEVICE_LOST;
       if (queue->volcanic_wait_sync) {
@@ -2022,7 +2031,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
          pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
          submit_batch = NULL;
          result = vk_device_set_lost(&device->vk,
-                                     "compute batch sync export failed (%d)",
+                                     "GPU kick batch sync export failed (%d)",
                                      exp_res);
          goto out;
       }
@@ -2063,13 +2072,13 @@ out:
    }
 
    if (result == VK_SUCCESS) {
-      if (any_compute_submitted && submit_batch) {
+      if (any_gpu_kick_submitted && submit_batch) {
          list_addtail(&submit_batch->link,
                       &queue->volcanic_inflight_bo_batches);
          submit_batch = NULL;
       }
    } else {
-      if (any_compute_submitted && submit_batch &&
+      if (any_gpu_kick_submitted && submit_batch &&
           (any_work_accepted || result == VK_ERROR_DEVICE_LOST)) {
          pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
          submit_batch = NULL;

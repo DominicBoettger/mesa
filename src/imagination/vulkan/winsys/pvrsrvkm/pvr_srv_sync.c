@@ -121,6 +121,37 @@ static inline int pvr_get_relative_time_ms(uint64_t abs_timeout_ns)
    return MIN2(abs_timeout_ms - cur_time_ms, INT_MAX);
 }
 
+static int pvr_sync_fd_wait_until(int fd, uint64_t abs_timeout_ns)
+{
+   struct pollfd pfd = {
+      .fd = fd,
+      .events = POLLIN,
+   };
+
+   for (;;) {
+      const int timeout_ms = pvr_get_relative_time_ms(abs_timeout_ns);
+      const int ret = poll(&pfd, 1, timeout_ms);
+      if (ret > 0) {
+         if (pfd.revents & (POLLERR | POLLNVAL)) {
+            errno = EINVAL;
+            return -1;
+         }
+         return 0;
+      }
+      if (ret == 0) {
+         errno = ETIME;
+         return -1;
+      }
+      if (errno != EINTR && errno != EAGAIN)
+         return -1;
+      if (abs_timeout_ns < (uint64_t)INT64_MAX &&
+          (uint64_t)os_time_get_nano() >= abs_timeout_ns) {
+         errno = ETIME;
+         return -1;
+      }
+   }
+}
+
 /* pvr_srv_sync can have pending state, which means they would need spin waits
  */
 static VkResult pvr_srv_sync_get_status(struct vk_sync *wait,
@@ -144,7 +175,7 @@ static VkResult pvr_srv_sync_get_status(struct vk_sync *wait,
          return VK_TIMEOUT;
       if (poll_ret < 0)
          return vk_error(NULL, VK_ERROR_DEVICE_LOST);
-   } else if (sync_wait(srv_sync->fd, timeout_ms)) {
+   } else if (pvr_sync_fd_wait_until(srv_sync->fd, abs_timeout_ns)) {
       if (errno == ETIME)
          return VK_TIMEOUT;
       else if (errno == ENOMEM)

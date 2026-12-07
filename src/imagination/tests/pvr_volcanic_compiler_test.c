@@ -7184,6 +7184,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      pco_ctx_nir_options(cases[i].ctx),
                                                      "var_wg_global_shmem_zero_init");
+      b.shader->info.internal = false;
       b.shader->info.workgroup_size_variable = true;
       b.shader->info.workgroup_size[0] = 0U;
       b.shader->info.workgroup_size[1] = 0U;

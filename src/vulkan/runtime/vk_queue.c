@@ -225,10 +225,29 @@ vk_queue_submit_alloc(struct vk_queue *queue,
    return submit;
 }
 
+struct vk_queue_idle_sync {
+   int refcount;
+   struct vk_sync *sync;
+};
+
+static void
+vk_queue_idle_sync_unref(struct vk_device *device,
+                         struct vk_queue_idle_sync *idle_sync)
+{
+   if (p_atomic_dec_zero(&idle_sync->refcount)) {
+      vk_sync_destroy(device, idle_sync->sync);
+      vk_free(&device->alloc, idle_sync);
+   }
+}
+
 static void
 vk_queue_submit_cleanup(struct vk_queue *queue,
                         struct vk_queue_submit *submit)
 {
+   if (submit->_idle_sync != NULL) {
+      vk_queue_idle_sync_unref(queue->base.device, submit->_idle_sync);
+      submit->_idle_sync = NULL;
+   }
    for (uint32_t i = 0; i < submit->wait_count; i++) {
       if (submit->_wait_temps[i] != NULL)
          vk_sync_destroy(queue->base.device, submit->_wait_temps[i]);
@@ -569,9 +588,11 @@ vk_queue_submits_merge(struct vk_queue *queue,
           first->_image_bind_entry_count + second->_image_bind_entry_count);
 
    merged->_has_binary_permanent_semaphore_wait =
-      first->_has_binary_permanent_semaphore_wait;
+      first->_has_binary_permanent_semaphore_wait ||
+      second->_has_binary_permanent_semaphore_wait;
    merged->_has_detached_wait_payload =
       first->_has_detached_wait_payload || second->_has_detached_wait_payload;
+   assert(first->_idle_sync == NULL && second->_idle_sync == NULL);
 
    typed_memcpy(merged->_wait_temps, first->_wait_temps, first->wait_count);
    typed_memcpy(&merged->_wait_temps[first->wait_count], second->_wait_temps, second->wait_count);
@@ -818,37 +839,58 @@ vk_queue_submit_thread_func(void *_data)
       mtx_unlock(&queue->submit.mutex);
 
       const uint64_t overall_deadline = vk_queue_get_max_abs_timeout_ns();
-      do {
-         const uint64_t poll_deadline =
-            (uint64_t)os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL);
-         const uint64_t step_deadline = MIN2(poll_deadline, overall_deadline);
+      bool can_slice_pending = true;
+      for (uint32_t i = 0; i < submit->wait_count; i++) {
+         if (!(submit->waits[i].sync->type->features &
+               VK_SYNC_FEATURE_SLICED_WAIT)) {
+            can_slice_pending = false;
+            break;
+         }
+      }
+
+      if (!can_slice_pending) {
          result = vk_sync_wait_many(queue->base.device,
                                     submit->wait_count, submit->waits,
-                                    VK_SYNC_WAIT_PENDING, step_deadline);
-         if (result != VK_TIMEOUT)
-            break;
-
-         if (overall_deadline != UINT64_MAX &&
-             (step_deadline == overall_deadline ||
-              (uint64_t)os_time_get_nano() >= overall_deadline)) {
-            result = vk_device_set_lost(queue->base.device,
-                                        "Maximum timeout exceeded!");
+                                    VK_SYNC_WAIT_PENDING, overall_deadline);
+         if (result == VK_TIMEOUT && overall_deadline != UINT64_MAX) {
+            vk_device_set_lost(queue->base.device, "Maximum timeout exceeded!");
             mtx_lock(&queue->submit.mutex);
             cnd_broadcast(&queue->submit.pop);
             mtx_unlock(&queue->submit.mutex);
             return 1;
          }
+      } else {
+         do {
+            const uint64_t poll_deadline =
+               (uint64_t)os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL);
+            const uint64_t step_deadline = MIN2(poll_deadline, overall_deadline);
+            result = vk_sync_wait_many(queue->base.device,
+                                       submit->wait_count, submit->waits,
+                                       VK_SYNC_WAIT_PENDING, step_deadline);
+            if (result != VK_TIMEOUT)
+               break;
 
-         mtx_lock(&queue->submit.mutex);
-         const bool stop_requested = !queue->submit.thread_run;
-         const bool device_lost = vk_device_is_lost_no_report(queue->base.device);
-         if (stop_requested || device_lost) {
-            cnd_broadcast(&queue->submit.pop);
+            if (overall_deadline != UINT64_MAX &&
+                (uint64_t)os_time_get_nano() >= overall_deadline) {
+               result = vk_device_set_lost(queue->base.device,
+                                           "Maximum timeout exceeded!");
+               mtx_lock(&queue->submit.mutex);
+               cnd_broadcast(&queue->submit.pop);
+               mtx_unlock(&queue->submit.mutex);
+               return 1;
+            }
+
+            mtx_lock(&queue->submit.mutex);
+            const bool stop_requested = !queue->submit.thread_run;
+            const bool device_lost = vk_device_is_lost_no_report(queue->base.device);
+            if (stop_requested || device_lost) {
+               cnd_broadcast(&queue->submit.pop);
+               mtx_unlock(&queue->submit.mutex);
+               return device_lost ? 1 : 0;
+            }
             mtx_unlock(&queue->submit.mutex);
-            return device_lost ? 1 : 0;
-         }
-         mtx_unlock(&queue->submit.mutex);
-      } while (true);
+         } while (true);
+      }
       if (unlikely(result != VK_SUCCESS)) {
          vk_queue_set_lost(queue, "Wait for time points failed");
          mtx_lock(&queue->submit.mutex);
@@ -1294,14 +1336,20 @@ vk_queue_merge_submit(struct vk_queue *queue,
 }
 
 static VkResult
-vk_queue_signal_sync(struct vk_queue *queue,
-                     struct vk_sync *sync,
-                     uint32_t signal_value)
+vk_queue_signal_sync_internal(struct vk_queue *queue,
+                              struct vk_sync *sync,
+                              uint32_t signal_value,
+                              struct vk_queue_idle_sync *idle_sync)
 {
    struct vk_queue_submit *submit = vk_queue_submit_alloc(queue, 0, 0, 0, 0, 0,
                                                           0, 0, 1, false);
    if (unlikely(submit == NULL))
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (idle_sync != NULL) {
+      p_atomic_inc(&idle_sync->refcount);
+      submit->_idle_sync = idle_sync;
+   }
 
    vk_queue_submit_add_sync_signal(queue, submit, sync, signal_value);
 
@@ -1324,6 +1372,14 @@ vk_queue_signal_sync(struct vk_queue *queue,
       UNREACHABLE("Invalid vk_queue::submit.mode");
    }
    UNREACHABLE("Invalid timeline mode");
+}
+
+static VkResult
+vk_queue_signal_sync(struct vk_queue *queue,
+                     struct vk_sync *sync,
+                     uint32_t signal_value)
+{
+   return vk_queue_signal_sync_internal(queue, sync, signal_value, NULL);
 }
 
 void
@@ -1426,7 +1482,7 @@ vk_common_QueueSubmit2(VkQueue _queue,
    if (last_submit != NULL) {
       result = vk_queue_submit(queue, last_submit);
       if (unlikely(result != VK_SUCCESS))
-         return result;
+         return vk_queue_submit_fail_destroy(queue, last_submit, result);
    }
 
    return VK_SUCCESS;
@@ -1466,7 +1522,8 @@ vk_common_QueueBindSparse(VkQueue _queue,
       if (!wait_semaphore_infos || !signal_semaphore_infos) {
          STACK_ARRAY_FINISH(wait_semaphore_infos);
          STACK_ARRAY_FINISH(signal_semaphore_infos);
-         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return vk_queue_submit_fail_destroy(
+            queue, last_submit, vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY));
       }
 
       for (uint32_t j = 0; j < pBindInfo[i].waitSemaphoreCount; j++) {
@@ -1541,13 +1598,13 @@ vk_common_QueueBindSparse(VkQueue _queue,
       STACK_ARRAY_FINISH(signal_semaphore_infos);
 
       if (unlikely(result != VK_SUCCESS))
-         return result;
+         return vk_queue_submit_fail_destroy(queue, last_submit, result);
    }
 
    if (last_submit != NULL) {
       result = vk_queue_submit(queue, last_submit);
       if (unlikely(result != VK_SUCCESS))
-         return result;
+         return vk_queue_submit_fail_destroy(queue, last_submit, result);
    }
 
    return VK_SUCCESS;
@@ -1580,19 +1637,30 @@ vk_common_QueueWaitIdle(VkQueue _queue)
    const struct vk_sync_type *sync_type =
       get_cpu_wait_type(queue->base.device->physical);
 
-   struct vk_sync *sync;
-   result = vk_sync_create(queue->base.device, sync_type, 0, 0, &sync);
-   if (unlikely(result != VK_SUCCESS))
-      return result;
+   struct vk_queue_idle_sync *idle_sync =
+      vk_alloc(&queue->base.device->alloc, sizeof(*idle_sync), 8,
+               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (unlikely(idle_sync == NULL))
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   result = vk_queue_signal_sync(queue, sync, 0);
-   if (unlikely(result != VK_SUCCESS))
+   result = vk_sync_create(queue->base.device, sync_type, 0, 0, &idle_sync->sync);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_free(&queue->base.device->alloc, idle_sync);
       return result;
+   }
 
-   result = vk_sync_wait(queue->base.device, sync, 0,
+   idle_sync->refcount = 1;
+
+   result = vk_queue_signal_sync_internal(queue, idle_sync->sync, 0, idle_sync);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_queue_idle_sync_unref(queue->base.device, idle_sync);
+      return result;
+   }
+
+   result = vk_sync_wait(queue->base.device, idle_sync->sync, 0,
                          VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
 
-   vk_sync_destroy(queue->base.device, sync);
+   vk_queue_idle_sync_unref(queue->base.device, idle_sync);
 
    VkResult device_status = vk_device_check_status(queue->base.device);
    if (device_status != VK_SUCCESS)

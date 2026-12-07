@@ -272,6 +272,8 @@ vk_queue_is_lost(struct vk_queue *queue)
 #define vk_foreach_queue_safe(queue, device) \
    list_for_each_entry_safe(struct vk_queue, queue, &(device)->queues, link)
 
+struct vk_queue_idle_sync;
+
 struct vk_queue_submit {
    struct list_head link;
 
@@ -302,6 +304,7 @@ struct vk_queue_submit {
    bool _has_binary_permanent_semaphore_wait;
    bool _has_detached_wait_payload;
    struct vk_sync **_wait_temps;
+   struct vk_queue_idle_sync *_idle_sync;
    struct vk_sync_timeline_point **_wait_points;
    struct vk_sync_timeline_point **_signal_points;
    bool is_protected;
