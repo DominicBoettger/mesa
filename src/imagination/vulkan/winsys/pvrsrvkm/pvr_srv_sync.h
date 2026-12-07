@@ -27,9 +27,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "c11/threads.h"
 #include "pvr_winsys.h"
+#include "util/cnd_monotonic.h"
 #include "util/macros.h"
-#include "util/simple_mtx.h"
 #include "vk_sync.h"
 
 struct vk_device;
@@ -37,7 +38,8 @@ struct vk_device;
 struct pvr_srv_sync {
    struct vk_sync base;
 
-   simple_mtx_t mtx;
+   mtx_t mtx;
+   struct u_cnd_monotonic cond;
 
    /* Cached version of completion. */
    bool signaled;

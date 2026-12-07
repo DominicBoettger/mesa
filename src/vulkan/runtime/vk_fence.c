@@ -443,7 +443,15 @@ vk_common_GetFenceFdKHR(VkDevice _device,
        * semaphore export apply.  We can't export a sync file from a fence
        * if the fence event hasn't been submitted to the kernel yet.
        */
-      if (vk_device_supports_threaded_submit(device)) {
+      if (vk_device_supports_threaded_submit(device) ||
+          (device->submit_mode == VK_QUEUE_SUBMIT_MODE_DEFERRED &&
+           (sync->type->features & VK_SYNC_FEATURE_WAIT_PENDING))) {
+         if (device->submit_mode == VK_QUEUE_SUBMIT_MODE_DEFERRED) {
+            result = vk_device_flush(device);
+            if (unlikely(result != VK_SUCCESS))
+               return result;
+         }
+
          result = vk_sync_wait(device, sync, 0,
                                VK_SYNC_WAIT_PENDING,
                                UINT64_MAX);

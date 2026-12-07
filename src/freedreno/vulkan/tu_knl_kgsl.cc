@@ -34,6 +34,16 @@
 /* ION_HEAP(ION_SYSTEM_HEAP_ID) */
 #define KGSL_ION_SYSTEM_HEAP_MASK (1u << 25)
 
+struct kgsl_sync_file_info_uapi {
+   char name[32];
+   int32_t status;
+   uint32_t flags;
+   uint32_t num_fences;
+   uint32_t pad;
+   uint64_t sync_fence_info;
+};
+#define KGSL_SYNC_IOC_FILE_INFO \
+   _IOWR('>', 4, struct kgsl_sync_file_info_uapi)
 
 static int
 safe_ioctl(int fd, unsigned long request, void *arg)
@@ -45,6 +55,22 @@ safe_ioctl(int fd, unsigned long request, void *arg)
    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
 
    return ret;
+}
+
+static int
+kgsl_sync_fd_check_status(int fd)
+{
+   struct kgsl_sync_file_info_uapi info = { };
+
+   if (safe_ioctl(fd, KGSL_SYNC_IOC_FILE_INFO, &info) < 0)
+      return -1;
+
+   if (info.status < 0) {
+      errno = EIO;
+      return -1;
+   }
+
+   return 0;
 }
 
 static int
@@ -1031,6 +1057,8 @@ kgsl_syncobj_wait(struct tu_device *device,
             if (pfd.revents & (POLLERR | POLLNVAL)) {
                errno = EINVAL;
                ret = -1;
+            } else if (kgsl_sync_fd_check_status(fd) < 0) {
+               ret = -1;
             }
             break;
          } else if (ret == 0) {
@@ -1272,6 +1300,11 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs, 
                   for (i = 0; i < fds_count; i++) {
                      if (fds[i].revents & (POLLERR | POLLNVAL)) {
                         errno = EINVAL;
+                        ret = -1;
+                        break;
+                     }
+                     if ((fds[i].revents & POLLIN) &&
+                         kgsl_sync_fd_check_status(fds[i].fd) < 0) {
                         ret = -1;
                         break;
                      }

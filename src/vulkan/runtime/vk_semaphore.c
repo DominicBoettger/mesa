@@ -675,7 +675,15 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
        * However, thanks to the above bit of spec text, that wait should never
        * block for long.
        */
-      if (vk_device_supports_threaded_submit(device)) {
+      if (vk_device_supports_threaded_submit(device) ||
+          (device->submit_mode == VK_QUEUE_SUBMIT_MODE_DEFERRED &&
+           (sync->type->features & VK_SYNC_FEATURE_WAIT_PENDING))) {
+         if (device->submit_mode == VK_QUEUE_SUBMIT_MODE_DEFERRED) {
+            result = vk_device_flush(device);
+            if (unlikely(result != VK_SUCCESS))
+               return result;
+         }
+
          result = vk_sync_wait(device, sync, 0,
                                VK_SYNC_WAIT_PENDING,
                                UINT64_MAX);

@@ -1070,8 +1070,8 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    srv_ws->base.sync_types[1] = &srv_ws->base.timeline_syncobj_type.sync;
    srv_ws->base.sync_types[2] = NULL;
 
-   /* Threaded submit requires VK_SYNC_FEATURE_WAIT_PENDING which pvrsrv
-    * doesn't support.
+   /* Services uses emulated timelines (VK_QUEUE_SUBMIT_MODE_DEFERRED), so
+    * threaded submit is disabled.
     */
    srv_ws->base.features.supports_threaded_submit = false;
 
@@ -1142,10 +1142,13 @@ static VkResult pvr_srv_create_presignaled_sync(struct pvr_device *device,
    if (result != VK_SUCCESS)
       goto err_destroy_sync;
 
+   close(sync_fd);
+
    *out_sync = to_srv_sync(sync);
-   simple_mtx_lock(&(*out_sync)->mtx);
+   mtx_lock(&(*out_sync)->mtx);
    (*out_sync)->signaled = true;
-   simple_mtx_unlock(&(*out_sync)->mtx);
+   u_cnd_monotonic_broadcast(&(*out_sync)->cond);
+   mtx_unlock(&(*out_sync)->mtx);
 
    close(timeline_fd);
 
