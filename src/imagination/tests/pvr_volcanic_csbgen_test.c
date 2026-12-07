@@ -1705,8 +1705,17 @@ int main(void)
          { 16U, false, false, 0U, false, 0U, 0U },
          { 256U, true, true, 1024U, true, 1U, 1U },
          { 256U, true, true, 64U, true, 1U, 1U },
+         /* Multi-slot CSF4 shader using cs[3] slot broadcast without WorkGroupID:
+          * usc_coeffs == 4U must still request 1 Common Store unit.
+          */
+         { 256U, true, true, 64U, false, 1U, 1U },
       };
+      test_check(pvr_volcanic_compute_usc_common_size(0U, false) == 0U,
+                 "zero local mem and zero coeffs gives usc_common_size=0");
+      test_check(pvr_volcanic_compute_usc_common_size(0U, true) == 1U,
+                 "zero local mem with active coeffs gives usc_common_size=1");
       for (unsigned i = 0; i < ARRAY_SIZE(csf4_cases); ++i) {
+         const uint32_t usc_coeffs = csf4_cases[i].global_shmem && csf4_cases[i].wg_x > 128U ? 4U : 0U;
          struct pvr_volcanic_cdm_kernel_info cinfo = {
             .wg_mode = pvr_volcanic_compute_wg_mode(4U,
                                                     csf4_cases[i].wg_x,
@@ -1723,7 +1732,7 @@ int main(void)
             .max_instances = 128U,
             .event_type = 2U,
             .usc_common_size = pvr_volcanic_compute_usc_common_size(
-               0U, csf4_cases[i].has_wgid),
+               0U, csf4_cases[i].has_wgid || usc_coeffs > 0U),
             .workgroup_size_x = csf4_cases[i].wg_x,
             .workgroup_size_y = 1U,
             .workgroup_size_z = 1U,

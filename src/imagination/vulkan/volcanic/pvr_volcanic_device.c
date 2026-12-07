@@ -504,12 +504,6 @@ static VkResult pvr_volcanic_init_graphics_static_programs(struct pvr_device *de
 
 static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
 {
-   if (device->compute_global_shmem_bo) {
-      pvr_bo_free(device, device->compute_global_shmem_bo);
-      device->compute_global_shmem_bo = NULL;
-      device->compute_global_shmem_size = 0;
-   }
-
    if (device->usc_volcanic_nop_bo) {
       pvr_bo_suballoc_free(device->usc_volcanic_nop_bo);
       device->usc_volcanic_nop_bo = NULL;
@@ -756,9 +750,11 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    simple_mtx_init(&device->tile_buffer_state.mtx, mtx_plain);
    simple_mtx_init(&device->rs_mtx, mtx_plain);
-   simple_mtx_init(&device->compute_global_shmem_sync_mtx, mtx_plain);
-   device->compute_global_shmem_sync = NULL;
-   device->compute_global_shmem_last_queue = NULL;
+   simple_mtx_init(&device->compute_shmem_pool_mtx, mtx_plain);
+   list_inithead(&device->compute_shmem_idle_slots);
+   list_inithead(&device->compute_shmem_inflight_slots);
+   list_inithead(&device->compute_shmem_pinned_slots);
+   device->compute_shmem_idle_count = 0U;
    simple_mtx_init(&device->volcanic_rt_cache.mtx, mtx_plain);
    device->volcanic_rt_cache.count = 0U;
    list_inithead(&device->render_states);
@@ -776,7 +772,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 err_free_list_destroy:
    pvr_volcanic_rt_cache_fini(device);
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
-   simple_mtx_destroy(&device->compute_global_shmem_sync_mtx);
+   simple_mtx_destroy(&device->compute_shmem_pool_mtx);
    simple_mtx_destroy(&device->rs_mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
    pvr_free_list_destroy(device->global_free_list);
@@ -815,12 +811,8 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_device_free_tile_buffer_state(device);
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
-   if (device->compute_global_shmem_sync) {
-      vk_sync_destroy(&device->vk, device->compute_global_shmem_sync);
-      device->compute_global_shmem_sync = NULL;
-   }
-   device->compute_global_shmem_last_queue = NULL;
-   simple_mtx_destroy(&device->compute_global_shmem_sync_mtx);
+   pvr_volcanic_shmem_pool_fini(device);
+   simple_mtx_destroy(&device->compute_shmem_pool_mtx);
    simple_mtx_destroy(&device->rs_mtx);
 
    pvr_free_list_destroy(device->global_free_list);

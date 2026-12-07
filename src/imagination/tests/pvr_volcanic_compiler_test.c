@@ -7033,9 +7033,44 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
          test_check(shader_count_intrinsic(b.shader, nir_intrinsic_mutex_pco) >= 2U,
                     "early-return CSF4 multi-slot emits prologue and epilogue barriers");
 
-         pco_shader *shader = compile_compute_end_to_end(cases[i].ctx, b.shader, &data, mem_ctx);
+         pco_postprocess_nir(cases[i].ctx, b.shader, &data);
+         pco_data lowered = data;
+         init_compute_pco_data(&data, b.shader);
+         data.volcanic = lowered.volcanic;
+         data.cs.workgroup_size[0] = 256;
+         data.cs.workgroup_size[1] = 1;
+         data.cs.workgroup_size[2] = 1;
+         test_check(data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count == 0U,
+                    "early-return CSF4 multi-slot has no WorkGroupID sysval");
+         test_check(data.common.coeffs >= 4U,
+                    "early-return CSF4 multi-slot reserves coeffs >= 4");
+
+         nir_shader *bank_clone = nir_shader_clone(mem_ctx, b.shader);
+         pco_data bank_data = data;
+
+         pco_shader *shader = pco_trans_nir(cases[i].ctx, b.shader, &data, mem_ctx);
+         test_check(shader != NULL, "early-return CSF4 multi-slot trans_nir");
+         pco_process_ir(cases[i].ctx, shader);
+         pco_encode_ir(cases[i].ctx, shader);
          test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
                     "early-return CSF4 multi-slot encode OK");
+
+         const char *prev_bank = getenv("PVR_VOLCANIC_WGID_BANK");
+         char *saved_bank = prev_bank ? strdup(prev_bank) : NULL;
+         setenv("PVR_VOLCANIC_WGID_BANK", "dma_spill", 1);
+         pco_shader *bank_shader =
+            pco_trans_nir(cases[i].ctx, bank_clone, &bank_data, mem_ctx);
+         test_check(bank_shader != NULL, "cs[3] dma_spill trans_nir");
+         pco_process_ir(cases[i].ctx, bank_shader);
+         pco_encode_ir(cases[i].ctx, bank_shader);
+         if (saved_bank) {
+            setenv("PVR_VOLCANIC_WGID_BANK", saved_bank, 1);
+            free(saved_bank);
+         } else {
+            unsetenv("PVR_VOLCANIC_WGID_BANK");
+         }
+         test_check(pco_shader_encode_status(bank_shader) == PCO_ENCODE_STATUS_OK,
+                    "cs[3] slot broadcast encodes cleanly under PVR_VOLCANIC_WGID_BANK=dma_spill");
          ralloc_free(b.shader);
       }
    }

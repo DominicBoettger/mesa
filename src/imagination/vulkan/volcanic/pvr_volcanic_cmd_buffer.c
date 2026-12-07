@@ -504,6 +504,7 @@ void pvr_volcanic_cmd_buffer_reset_state(
             vk_free(&cmd_buffer->vk.pool->alloc, op->update_data);
       }
       util_dynarray_fini(&sub_cmd->transfer_ops);
+      util_dynarray_fini(&sub_cmd->shmem_patches);
       util_dynarray_fini(&sub_cmd->indirect_draws);
       if (sub_cmd->wait_events)
          vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->wait_events);
@@ -810,7 +811,10 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
    }
 
    sub_cmd->type = type;
+   sub_cmd->simultaneous_use =
+      (cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0U;
    sub_cmd->transfer_ops = UTIL_DYNARRAY_INIT;
+   sub_cmd->shmem_patches = UTIL_DYNARRAY_INIT;
    sub_cmd->indirect_draws = UTIL_DYNARRAY_INIT;
    if (type == PVR_SUB_CMD_TYPE_COMPUTE) {
       pvr_csb_init(cmd_buffer->device,
@@ -1480,6 +1484,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       sh_img[7] = 0x00000000U;
    }
 
+   const uint32_t sh_start = pipeline->compute.global_shmem_sh_start;
    if (need_global_shmem) {
       const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
       const uint32_t num_clusters =
@@ -1489,55 +1494,17 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       /* All Volcanic global_shmem shaders index resident workgroup slots
        * within SR[9] * 128 + slot (using SR[56] on CSF5+, SR[11] on CSF4
        * single-slot, and Wave 0's cs[3] slot broadcast on CSF4 multi-slot).
-       * Reuse a single device-wide BO across serialized dispatches so
-       * arbitrary Vulkan grid counts work without unbounded per-WG storage.
+       * Bind a pooled per-submission backing BO at vkQueueSubmit time so
+       * independent queues and concurrent submissions never alias or block.
        */
       const uint32_t concurrent_wgs = num_clusters * 128U;
       const size_t shmem_total = (size_t)concurrent_wgs * aligned_shared;
-      struct pvr_bo *shmem_bo = NULL;
 
-      simple_mtx_lock(&device->rs_mtx);
-      const uint32_t default_wgs = num_clusters * 128U;
-      const size_t max_cached_size = (size_t)default_wgs * (32U * 1024U);
-      if (!device->compute_global_shmem_bo && shmem_total <= max_cached_size) {
-         VkResult alloc_res = pvr_bo_alloc(device,
-                                           device->heaps.general_heap,
-                                           max_cached_size,
-                                           128U,
-                                           0,
-                                           &device->compute_global_shmem_bo);
-         if (alloc_res == VK_SUCCESS)
-            device->compute_global_shmem_size = max_cached_size;
-      }
-      if (device->compute_global_shmem_bo &&
-          shmem_total <= device->compute_global_shmem_size) {
-         shmem_bo = device->compute_global_shmem_bo;
-      }
-      simple_mtx_unlock(&device->rs_mtx);
-
-      if (!shmem_bo) {
-         VkResult sres = pvr_bo_alloc(device,
-                                      device->heaps.general_heap,
-                                      MAX2(shmem_total, 64U),
-                                      128U,
-                                      0U,
-                                      &shmem_bo);
-         if (sres != VK_SUCCESS || !shmem_bo) {
-            cmd_buffer->status =
-               sres != VK_SUCCESS ? sres : VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            return cmd_buffer->status;
-         }
-         list_addtail(&shmem_bo->link, &cmd_buffer->bo_list);
-      }
       sub_cmd->uses_global_shmem = true;
+      sub_cmd->global_shmem_size = MAX2(sub_cmd->global_shmem_size, shmem_total);
 
-      const uint64_t shmem_va = shmem_bo->vma->dev_addr.addr;
-      const uint32_t sh_start = pipeline->compute.global_shmem_sh_start;
-      if (sh_start + 2U <= sh_dwords) {
+      if (sh_start + 2U <= sh_dwords)
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, sh_start, 2U);
-         sh_img[sh_start + 0U] = (uint32_t)(shmem_va & 0xffffffffULL);
-         sh_img[sh_start + 1U] = (uint32_t)(shmem_va >> 32);
-      }
    }
 
    if (need_num_wgs) {
@@ -1785,6 +1752,29 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
          dwords += 8U;
       }
       pvr_volcanic_pack_cdm_kernel(&sh_info, dwords);
+      if (need_global_shmem && sh_start + 2U <= sh_dwords) {
+         struct pvr_volcanic_shmem_patch *patch =
+            util_dynarray_grow(&sub_cmd->shmem_patches,
+                               struct pvr_volcanic_shmem_patch,
+                               1U);
+         if (!patch) {
+            cmd_buffer->status =
+               vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         } else {
+            *patch = (struct pvr_volcanic_shmem_patch){
+               .sh_img = sh_img,
+               .sh_start = sh_start,
+               .sh_dwords = sh_dwords,
+               .doutd_chunk_limit = doutd_chunk_limit,
+               .csb_bo = sub_cmd->control_stream.pvr_bo,
+               .csb_kernel_dword_off =
+                  (uint32_t)(dwords -
+                             (uint32_t *)sub_cmd->control_stream.pvr_bo->bo->map),
+               .sd_type = sd_type,
+               .usc_common_shared = sh_info.usc_common_shared,
+            };
+         }
+      }
       *emitted_shared_load = true;
       sub_cmd->num_shared_regs = MAX2(sub_cmd->num_shared_regs, sh_dwords);
       sub_cmd->last_was_fence = false;

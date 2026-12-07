@@ -5,11 +5,13 @@
  */
 
 #include <assert.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "hwdef/pvr_hw_utils.h"
@@ -26,7 +28,10 @@
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
+#include "util/libsync.h"
 #include "util/macros.h"
+#include "util/u_dynarray.h"
+#include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_log.h"
@@ -320,6 +325,418 @@ static VkResult pvr_volcanic_process_queue_waits(
    struct vk_sync_wait *waits,
    uint32_t wait_count);
 
+struct pvr_volcanic_shmem_slot {
+   struct list_head link;
+   struct pvr_bo *bo;
+   size_t size;
+   int sync_fd;
+   struct list_head transient_bos;
+   struct list_head transient_suballoc_bos;
+};
+
+static void
+pvr_volcanic_shmem_slot_free_transients(struct pvr_device *device,
+                                        struct pvr_volcanic_shmem_slot *slot)
+{
+   list_for_each_entry_safe (struct pvr_bo, bo, &slot->transient_bos, link) {
+      list_del(&bo->link);
+      pvr_bo_free(device, bo);
+   }
+   list_for_each_entry_safe (struct pvr_suballoc_bo,
+                             sbo,
+                             &slot->transient_suballoc_bos,
+                             link) {
+      list_del(&sbo->link);
+      pvr_bo_suballoc_free(sbo);
+   }
+}
+
+static void
+pvr_volcanic_shmem_slot_destroy(struct pvr_device *device,
+                                struct pvr_volcanic_shmem_slot *slot)
+{
+   if (slot->sync_fd >= 0)
+      close(slot->sync_fd);
+   pvr_volcanic_shmem_slot_free_transients(device, slot);
+   if (slot->bo)
+      pvr_bo_free(device, slot->bo);
+   vk_free(&device->vk.alloc, slot);
+}
+
+void pvr_volcanic_shmem_pool_fini(struct pvr_device *device)
+{
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &device->compute_shmem_idle_slots,
+                             link) {
+      list_del(&slot->link);
+      pvr_volcanic_shmem_slot_destroy(device, slot);
+   }
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &device->compute_shmem_inflight_slots,
+                             link) {
+      list_del(&slot->link);
+      pvr_volcanic_shmem_slot_destroy(device, slot);
+   }
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &device->compute_shmem_pinned_slots,
+                             link) {
+      list_del(&slot->link);
+      pvr_volcanic_shmem_slot_destroy(device, slot);
+   }
+   device->compute_shmem_idle_count = 0U;
+}
+
+static void
+pvr_volcanic_shmem_slot_release_idle(struct pvr_device *device,
+                                     struct pvr_volcanic_shmem_slot *slot)
+{
+   if (slot->sync_fd >= 0) {
+      close(slot->sync_fd);
+      slot->sync_fd = -1;
+   }
+   pvr_volcanic_shmem_slot_free_transients(device, slot);
+
+   bool destroy_now = false;
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
+   if (device->compute_shmem_idle_count < 4U) {
+      list_addtail(&slot->link, &device->compute_shmem_idle_slots);
+      device->compute_shmem_idle_count++;
+   } else {
+      destroy_now = true;
+   }
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+   if (destroy_now)
+      pvr_volcanic_shmem_slot_destroy(device, slot);
+}
+
+static VkResult
+pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
+                                size_t required_size,
+                                struct pvr_volcanic_shmem_slot **slot_out)
+{
+   struct list_head to_retire;
+   struct list_head to_destroy;
+   struct pvr_volcanic_shmem_slot *chosen = NULL;
+
+   list_inithead(&to_retire);
+   list_inithead(&to_destroy);
+
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &device->compute_shmem_inflight_slots,
+                             link) {
+      if (slot->sync_fd >= 0) {
+         if (sync_wait(slot->sync_fd, 0) != 0) {
+            if (errno == ETIME || errno == EAGAIN || errno == EINTR)
+               continue;
+            list_del(&slot->link);
+            list_addtail(&slot->link, &device->compute_shmem_pinned_slots);
+            continue;
+         }
+         close(slot->sync_fd);
+         slot->sync_fd = -1;
+      }
+      list_del(&slot->link);
+      list_addtail(&slot->link, &to_retire);
+   }
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &to_retire,
+                             link) {
+      pvr_volcanic_shmem_slot_free_transients(device, slot);
+   }
+
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &to_retire,
+                             link) {
+      list_del(&slot->link);
+      list_addtail(&slot->link, &device->compute_shmem_idle_slots);
+      device->compute_shmem_idle_count++;
+   }
+
+   list_for_each_entry (struct pvr_volcanic_shmem_slot,
+                        slot,
+                        &device->compute_shmem_idle_slots,
+                        link) {
+      if (slot->size >= required_size &&
+          (!chosen || slot->size < chosen->size)) {
+         chosen = slot;
+      }
+   }
+   if (chosen) {
+      list_del(&chosen->link);
+      device->compute_shmem_idle_count--;
+   }
+
+   while (device->compute_shmem_idle_count > 4U) {
+      struct pvr_volcanic_shmem_slot *evict = list_first_entry(
+         &device->compute_shmem_idle_slots, struct pvr_volcanic_shmem_slot, link);
+      list_del(&evict->link);
+      device->compute_shmem_idle_count--;
+      list_addtail(&evict->link, &to_destroy);
+   }
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &to_destroy,
+                             link) {
+      list_del(&slot->link);
+      pvr_volcanic_shmem_slot_destroy(device, slot);
+   }
+
+   if (!chosen) {
+      const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+      const uint32_t num_clusters =
+         MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
+      const size_t max_cached = (size_t)(num_clusters * 128U) * (32U * 1024U);
+      size_t alloc_size = MAX2((size_t)util_next_power_of_two64(required_size),
+                               (size_t)(64U * 1024U));
+      if (required_size <= max_cached && alloc_size > max_cached)
+         alloc_size = max_cached;
+
+      chosen = vk_zalloc(&device->vk.alloc,
+                         sizeof(*chosen),
+                         8U,
+                         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!chosen)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      chosen->sync_fd = -1;
+      chosen->size = alloc_size;
+      list_inithead(&chosen->transient_bos);
+      list_inithead(&chosen->transient_suballoc_bos);
+
+      VkResult res = pvr_bo_alloc(device,
+                                  device->heaps.general_heap,
+                                  alloc_size,
+                                  128U,
+                                  0U,
+                                  &chosen->bo);
+      if (res != VK_SUCCESS || !chosen->bo) {
+         pvr_volcanic_shmem_slot_destroy(device, chosen);
+         return res != VK_SUCCESS ? res : vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+   }
+
+   *slot_out = chosen;
+   return VK_SUCCESS;
+}
+
+static VkResult
+pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
+                                 const struct pvr_volcanic_sub_cmd *sub_cmd,
+                                 struct pvr_volcanic_shmem_slot *slot,
+                                 uint64_t shmem_va,
+                                 pvr_dev_addr_t *ctrl_stream_base_out)
+{
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   const uint32_t csb_bo_count = list_length(&sub_cmd->control_stream.pvr_bo_list);
+   const uint32_t patch_count =
+      util_dynarray_num_elements(&sub_cmd->shmem_patches,
+                                 struct pvr_volcanic_shmem_patch);
+
+   if (csb_bo_count == 0U || patch_count == 0U) {
+      *ctrl_stream_base_out = pvr_csb_get_start_address(&sub_cmd->control_stream);
+      return VK_SUCCESS;
+   }
+
+   struct pvr_bo *orig_inline[16];
+   struct pvr_bo *cloned_inline[16];
+   struct pvr_bo **orig_bos = orig_inline;
+   struct pvr_bo **cloned_bos = cloned_inline;
+   if (csb_bo_count > ARRAY_SIZE(orig_inline)) {
+      orig_bos = vk_alloc(&device->vk.alloc,
+                          csb_bo_count * sizeof(*orig_bos),
+                          8U,
+                          VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      cloned_bos = vk_alloc(&device->vk.alloc,
+                            csb_bo_count * sizeof(*cloned_bos),
+                            8U,
+                            VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      if (!orig_bos || !cloned_bos) {
+         if (orig_bos && orig_bos != orig_inline)
+            vk_free(&device->vk.alloc, orig_bos);
+         if (cloned_bos && cloned_bos != cloned_inline)
+            vk_free(&device->vk.alloc, cloned_bos);
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   VkResult result = VK_SUCCESS;
+   uint32_t idx = 0U;
+   list_for_each_entry (struct pvr_bo, orig_bo, &sub_cmd->control_stream.pvr_bo_list, link) {
+      orig_bos[idx] = orig_bo;
+      struct pvr_bo *cloned_bo = NULL;
+      result = pvr_bo_alloc(device,
+                            device->heaps.general_heap,
+                            orig_bo->bo->size,
+                            cache_line_size,
+                            PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                            &cloned_bo);
+      if (result != VK_SUCCESS || !cloned_bo) {
+         if (result == VK_SUCCESS)
+            result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto out_free_arrays;
+      }
+      memcpy(cloned_bo->bo->map, orig_bo->bo->map, orig_bo->bo->size);
+      list_addtail(&cloned_bo->link, &slot->transient_bos);
+      cloned_bos[idx] = cloned_bo;
+      idx++;
+   }
+
+   for (uint32_t i = 0U; i + 1U < csb_bo_count; i++) {
+      uint32_t expected_link[2];
+      uint32_t new_link[2];
+      pvr_volcanic_pack_cdm_stream_link(orig_bos[i + 1U]->vma->dev_addr, expected_link);
+      pvr_volcanic_pack_cdm_stream_link(cloned_bos[i + 1U]->vma->dev_addr, new_link);
+
+      uint32_t *words = (uint32_t *)cloned_bos[i]->bo->map;
+      const uint32_t limit = cloned_bos[i]->bo->size / sizeof(uint32_t);
+      bool found = false;
+      for (uint32_t off = 0U; off + 2U <= limit; off += 8U) {
+         if (words[off] == expected_link[0] &&
+             words[off + 1U] == expected_link[1]) {
+            words[off] = new_link[0];
+            words[off + 1U] = new_link[1];
+            found = true;
+            break;
+         }
+      }
+      if (!found) {
+         result = vk_error(device, VK_ERROR_DEVICE_LOST);
+         goto out_free_arrays;
+      }
+   }
+
+   uint32_t total_sh_bytes = 0U;
+   uint32_t total_pds_bytes = 0U;
+   util_dynarray_foreach (&sub_cmd->shmem_patches,
+                          struct pvr_volcanic_shmem_patch,
+                          patch) {
+      total_sh_bytes += ALIGN_POT(patch->sh_dwords * sizeof(uint32_t), 16U);
+      const uint32_t chunks =
+         DIV_ROUND_UP(patch->sh_dwords, MAX2(patch->doutd_chunk_limit, 1U));
+      total_pds_bytes += chunks * 16U;
+   }
+
+   struct pvr_bo *sh_copy_bo = NULL;
+   result = pvr_bo_alloc(device,
+                         device->heaps.general_heap,
+                         MAX2(total_sh_bytes, 64U),
+                         128U,
+                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                         &sh_copy_bo);
+   if (result != VK_SUCCESS || !sh_copy_bo) {
+      if (result == VK_SUCCESS)
+         result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto out_free_arrays;
+   }
+   list_addtail(&sh_copy_bo->link, &slot->transient_bos);
+
+   struct pvr_suballoc_bo *pds_sbo = NULL;
+   result = pvr_bo_suballoc(&device->suballoc_pds,
+                            MAX2(total_pds_bytes, 16U),
+                            16U,
+                            false,
+                            &pds_sbo);
+   if (result != VK_SUCCESS || !pds_sbo) {
+      if (result == VK_SUCCESS)
+         result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto out_free_arrays;
+   }
+   list_addtail(&pds_sbo->link, &slot->transient_suballoc_bos);
+
+   uint8_t *sh_copy_base = (uint8_t *)sh_copy_bo->bo->map;
+   uint8_t *pds_base = (uint8_t *)pvr_bo_suballoc_get_map_addr(pds_sbo);
+   const uint64_t pds_base_offset =
+      pds_sbo->dev_addr.addr - device->heaps.pds_heap->base_addr.addr;
+
+   uint32_t sh_byte_off = 0U;
+   uint32_t pds_byte_off = 0U;
+   util_dynarray_foreach (&sub_cmd->shmem_patches,
+                          struct pvr_volcanic_shmem_patch,
+                          patch) {
+      struct pvr_bo *target_csb = NULL;
+      for (uint32_t c = 0U; c < csb_bo_count; c++) {
+         if (orig_bos[c] == patch->csb_bo) {
+            target_csb = cloned_bos[c];
+            break;
+         }
+      }
+      if (!target_csb ||
+          patch->csb_kernel_dword_off + 8U >
+             target_csb->bo->size / sizeof(uint32_t)) {
+         result = vk_error(device, VK_ERROR_DEVICE_LOST);
+         goto out_free_arrays;
+      }
+
+      uint32_t *sh_dst = (uint32_t *)(sh_copy_base + sh_byte_off);
+      const pvr_dev_addr_t sh_dst_va =
+         PVR_DEV_ADDR_OFFSET(sh_copy_bo->vma->dev_addr, sh_byte_off);
+      memcpy(sh_dst, patch->sh_img, patch->sh_dwords * sizeof(uint32_t));
+      if (patch->sh_start + 2U <= patch->sh_dwords) {
+         sh_dst[patch->sh_start + 0U] = (uint32_t)(shmem_va & 0xffffffffULL);
+         sh_dst[patch->sh_start + 1U] = (uint32_t)(shmem_va >> 32);
+      }
+
+      uint32_t *pds_dw = (uint32_t *)(pds_base + pds_byte_off);
+      const uint32_t limit = MAX2(patch->doutd_chunk_limit, 1U);
+      uint32_t chunk_idx = 0U;
+      for (uint32_t off = 0U; off < patch->sh_dwords; off += limit, chunk_idx++) {
+         const uint32_t chunk_dw = MIN2(limit, patch->sh_dwords - off);
+         const bool is_last = (off + chunk_dw >= patch->sh_dwords);
+         const pvr_dev_addr_t chunk_addr =
+            PVR_DEV_ADDR_OFFSET(sh_dst_va, off * sizeof(uint32_t));
+         uint64_t doutd_src0 = 0U;
+         uint32_t doutd_src1 = 0U;
+         pvr_volcanic_pack_pds_doutd_dma(off,
+                                         chunk_dw,
+                                         chunk_addr,
+                                         VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+                                         is_last,
+                                         &doutd_src0,
+                                         &doutd_src1);
+         pds_dw[chunk_idx * 4U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffULL);
+         pds_dw[chunk_idx * 4U + 1U] = (uint32_t)(doutd_src0 >> 32);
+         pds_dw[chunk_idx * 4U + 2U] = doutd_src1;
+         pds_dw[chunk_idx * 4U + 3U] = 0U;
+      }
+
+      uint32_t *kwords =
+         (uint32_t *)target_csb->bo->map + patch->csb_kernel_dword_off;
+      const pvr_dev_addr_t new_data_addr =
+         PVR_DEV_ADDR(pds_base_offset + pds_byte_off);
+      pvr_csb_pack (&kwords[1], CDMCTRL_KERNEL1, k1) {
+         k1.data_addr = new_data_addr;
+         k1.sd_type = patch->sd_type;
+         k1.usc_common_shared = patch->usc_common_shared;
+      }
+
+      sh_byte_off += ALIGN_POT(patch->sh_dwords * sizeof(uint32_t), 16U);
+      pds_byte_off += chunk_idx * 16U;
+   }
+
+   *ctrl_stream_base_out = cloned_bos[0]->vma->dev_addr;
+
+out_free_arrays:
+   if (orig_bos != orig_inline)
+      vk_free(&device->vk.alloc, orig_bos);
+   if (cloned_bos != cloned_inline)
+      vk_free(&device->vk.alloc, cloned_bos);
+   return result;
+}
+
 static VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -329,16 +746,63 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_volcanic_compute_ctx *compute_ctx =
       (struct pvr_volcanic_compute_ctx *)queue->compute_ctx;
    struct pvr_winsys_compute_submit_info submit_info = { 0 };
+   struct pvr_volcanic_shmem_slot *shmem_slot = NULL;
    struct vk_sync *signal_sync = NULL;
    VkResult result;
 
    if (pvr_csb_is_empty(&sub_cmd->control_stream))
       return VK_SUCCESS;
 
+   result = vk_sync_create(&device->vk,
+                           &device->pdevice->ws->syncobj_type,
+                           0U,
+                           0UL,
+                           &signal_sync);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pvr_dev_addr_t ctrl_stream_base =
+      pvr_csb_get_start_address(&sub_cmd->control_stream);
+
+   if (sub_cmd->uses_global_shmem) {
+      result = pvr_volcanic_shmem_slot_acquire(device,
+                                               sub_cmd->global_shmem_size,
+                                               &shmem_slot);
+      if (result != VK_SUCCESS) {
+         vk_sync_destroy(&device->vk, signal_sync);
+         return result;
+      }
+
+      const uint64_t shmem_va = shmem_slot->bo->vma->dev_addr.addr;
+      if (sub_cmd->simultaneous_use) {
+         result = pvr_volcanic_clone_shmem_sub_cmd(device,
+                                                   sub_cmd,
+                                                   shmem_slot,
+                                                   shmem_va,
+                                                   &ctrl_stream_base);
+         if (result != VK_SUCCESS) {
+            pvr_volcanic_shmem_slot_release_idle(device, shmem_slot);
+            vk_sync_destroy(&device->vk, signal_sync);
+            return result;
+         }
+      } else {
+         util_dynarray_foreach (&sub_cmd->shmem_patches,
+                                struct pvr_volcanic_shmem_patch,
+                                patch) {
+            if (patch->sh_start + 2U <= patch->sh_dwords) {
+               patch->sh_img[patch->sh_start + 0U] =
+                  (uint32_t)(shmem_va & 0xffffffffULL);
+               patch->sh_img[patch->sh_start + 1U] =
+                  (uint32_t)(shmem_va >> 32);
+            }
+         }
+      }
+      __asm__ volatile("dsb sy" ::: "memory");
+   }
+
    struct pvr_volcanic_kmd_compute_stream_info kmd_info = {
       .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
-      .cdm_ctrl_stream_base =
-         pvr_csb_get_start_address(&sub_cmd->control_stream),
+      .cdm_ctrl_stream_base = ctrl_stream_base,
       .cdm_context_state_base =
          compute_ctx->context_state_bo->vma->dev_addr,
       /* Volcanic CDM: encode shared-register count in 64-dw blocks at
@@ -396,14 +860,6 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
       pvr_volcanic_dump_compute_stream(&sub_cmd->control_stream);
    }
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &signal_sync);
-   if (result != VK_SUCCESS)
-      return result;
-
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM) &&
        device->compute_local_mem_spill_bo &&
        device->compute_local_mem_spill_bo->bo &&
@@ -416,102 +872,45 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
                        __ATOMIC_RELEASE);
    }
 
-   struct vk_sync *shmem_sync = NULL;
-   if (sub_cmd->uses_global_shmem) {
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->ws->syncobj_type,
-                              0U,
-                              0UL,
-                              &shmem_sync);
-      if (result != VK_SUCCESS) {
-         vk_sync_destroy(&device->vk, signal_sync);
-         return result;
-      }
-
-      simple_mtx_lock(&device->compute_global_shmem_sync_mtx);
-      if (device->compute_global_shmem_poisoned) {
-         simple_mtx_unlock(&device->compute_global_shmem_sync_mtx);
-         vk_sync_destroy(&device->vk, shmem_sync);
-         vk_sync_destroy(&device->vk, signal_sync);
-         return vk_error(device, VK_ERROR_DEVICE_LOST);
-      }
-
-      if (device->compute_global_shmem_sync &&
-          device->compute_global_shmem_last_queue != queue) {
-         struct vk_sync_wait shmem_wait = {
-            .sync = device->compute_global_shmem_sync,
-            .stage_mask = ~(VkPipelineStageFlags2)0,
-         };
-         result = pvr_volcanic_process_queue_waits(queue, &shmem_wait, 1U);
-         if (result != VK_SUCCESS) {
-            simple_mtx_unlock(&device->compute_global_shmem_sync_mtx);
-            vk_sync_destroy(&device->vk, shmem_sync);
-            vk_sync_destroy(&device->vk, signal_sync);
-            return result;
-         }
-         submit_info.wait = queue->volcanic_wait_sync;
-      }
-   }
-
    result = device->ws->ops->compute_submit(compute_ctx->ws_ctx,
                                             &submit_info,
                                             dev_info,
                                             signal_sync);
    if (result != VK_SUCCESS) {
-      if (sub_cmd->uses_global_shmem) {
+      if (shmem_slot) {
          if (result == VK_ERROR_DEVICE_LOST) {
-            if (device->compute_global_shmem_sync)
-               vk_sync_destroy(&device->vk, device->compute_global_shmem_sync);
-            device->compute_global_shmem_sync = signal_sync;
-            device->compute_global_shmem_last_queue = NULL;
-            device->compute_global_shmem_poisoned = true;
-            signal_sync = NULL;
+            simple_mtx_lock(&device->compute_shmem_pool_mtx);
+            list_addtail(&shmem_slot->link, &device->compute_shmem_pinned_slots);
+            simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+         } else {
+            pvr_volcanic_shmem_slot_release_idle(device, shmem_slot);
          }
-         simple_mtx_unlock(&device->compute_global_shmem_sync_mtx);
       }
-      if (shmem_sync)
-         vk_sync_destroy(&device->vk, shmem_sync);
-      if (signal_sync)
-         vk_sync_destroy(&device->vk, signal_sync);
+      vk_sync_destroy(&device->vk, signal_sync);
       return result;
    }
 
-   if (sub_cmd->uses_global_shmem) {
-      struct vk_sync_wait shmem_src = {
-         .sync = signal_sync,
-         .stage_mask = ~(VkPipelineStageFlags2)0,
-      };
-      struct vk_sync_signal shmem_dst = {
-         .sync = shmem_sync,
-         .stage_mask = ~(VkPipelineStageFlags2)0,
-      };
-      VkResult clone_res =
-         device->ws->ops->null_job_submit(device->ws, &shmem_src, 1U, &shmem_dst);
-      if (clone_res == VK_SUCCESS) {
-         if (device->compute_global_shmem_sync)
-            vk_sync_destroy(&device->vk, device->compute_global_shmem_sync);
-         device->compute_global_shmem_sync = shmem_sync;
-         device->compute_global_shmem_last_queue = queue;
+   if (shmem_slot) {
+      int slot_fd = -1;
+      VkResult exp_res =
+         vk_sync_export_sync_file(&device->vk, signal_sync, &slot_fd);
+      if (exp_res == VK_SUCCESS && slot_fd >= 0) {
+         shmem_slot->sync_fd = slot_fd;
+         simple_mtx_lock(&device->compute_shmem_pool_mtx);
+         list_addtail(&shmem_slot->link, &device->compute_shmem_inflight_slots);
+         simple_mtx_unlock(&device->compute_shmem_pool_mtx);
       } else {
-         vk_sync_destroy(&device->vk, shmem_sync);
-         VkResult wait_res = vk_sync_wait(&device->vk,
-                                          signal_sync,
-                                          0U,
-                                          VK_SYNC_WAIT_COMPLETE,
-                                          UINT64_MAX);
-         if (device->compute_global_shmem_sync) {
-            vk_sync_destroy(&device->vk, device->compute_global_shmem_sync);
-            device->compute_global_shmem_sync = NULL;
-         }
-         device->compute_global_shmem_last_queue = NULL;
-         if (wait_res != VK_SUCCESS) {
-            device->compute_global_shmem_sync = signal_sync;
-            device->compute_global_shmem_poisoned = true;
-            simple_mtx_unlock(&device->compute_global_shmem_sync_mtx);
-            return vk_error(device, VK_ERROR_DEVICE_LOST);
-         }
+         /* Never block the caller after kick acceptance: pin the slot and
+          * advance queue order cleanly, then report terminal failure.
+          */
+         simple_mtx_lock(&device->compute_shmem_pool_mtx);
+         list_addtail(&shmem_slot->link, &device->compute_shmem_pinned_slots);
+         simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+         if (queue->volcanic_wait_sync)
+            vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
+         queue->volcanic_wait_sync = signal_sync;
+         return vk_error(device, VK_ERROR_DEVICE_LOST);
       }
-      simple_mtx_unlock(&device->compute_global_shmem_sync_mtx);
    }
 
    if (queue->volcanic_wait_sync)

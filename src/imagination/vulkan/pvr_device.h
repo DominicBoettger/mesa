@@ -95,12 +95,11 @@ struct pvr_device {
    struct pvr_suballoc_bo *usc_compute_wgid_coeff_bo;
    struct pvr_suballoc_bo *usc_compute_wgid_x_coeff_bo;
    struct pvr_bo *compute_local_mem_spill_bo;
-   struct pvr_bo *compute_global_shmem_bo;
-   size_t compute_global_shmem_size;
-   simple_mtx_t compute_global_shmem_sync_mtx;
-   struct vk_sync *compute_global_shmem_sync;
-   struct pvr_queue *compute_global_shmem_last_queue;
-   bool compute_global_shmem_poisoned;
+   simple_mtx_t compute_shmem_pool_mtx;
+   struct list_head compute_shmem_idle_slots;
+   struct list_head compute_shmem_inflight_slots;
+   struct list_head compute_shmem_pinned_slots;
+   unsigned compute_shmem_idle_count;
    bool compute_spill_debug_pending;
    struct {
       struct vk_device_dispatch_table command_dispatch;

@@ -1347,7 +1347,7 @@ pvr_srv_rgx_create_compute_context(int fd,
    return VK_SUCCESS;
 }
 
-void pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context)
+VkResult pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context)
 {
    struct pvr_srv_rgx_destroy_compute_context_cmd cmd = {
       .compute_context = compute_context,
@@ -1359,18 +1359,24 @@ void pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context)
 
    int result;
 
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_RGXCMP,
-                                PVR_SRV_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
+   do {
+      ret.error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_RGXCMP,
+                                   PVR_SRV_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT,
+                                   &cmd,
+                                   sizeof(cmd),
+                                   &ret,
+                                   sizeof(ret));
+   } while (result == PVR_SRV_ERROR_RETRY || ret.error == PVR_SRV_ERROR_RETRY);
+
    if (result || ret.error != PVR_SRV_OK) {
-      vk_bridge_err(VK_ERROR_UNKNOWN,
-                    "PVR_SRV_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT",
-                    ret);
+      return vk_bridge_err(VK_ERROR_UNKNOWN,
+                           "PVR_SRV_BRIDGE_RGXCMP_RGXDESTROYCOMPUTECONTEXT",
+                           ret);
    }
+
+   return VK_SUCCESS;
 }
 
 VkResult pvr_srv_rgx_kick_compute2(int fd,

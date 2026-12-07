@@ -459,6 +459,17 @@ struct pvr_volcanic_transfer_op {
    VkFilter blit_filter;
 };
 
+struct pvr_volcanic_shmem_patch {
+   uint32_t *sh_img;
+   uint32_t sh_start;
+   uint32_t sh_dwords;
+   uint32_t doutd_chunk_limit;
+   struct pvr_bo *csb_bo;
+   uint32_t csb_kernel_dword_off;
+   uint32_t sd_type;
+   bool usc_common_shared;
+};
+
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
    enum pvr_sub_cmd_type type;
@@ -468,6 +479,9 @@ struct pvr_volcanic_sub_cmd {
    uint32_t num_shared_regs;
    bool uses_barrier;
    bool uses_global_shmem;
+   bool simultaneous_use;
+   size_t global_shmem_size;
+   struct util_dynarray shmem_patches;
    bool last_was_fence;
    bool barrier_pending;
    bool cdm_terminated;
@@ -655,6 +669,7 @@ VkResult pvr_volcanic_compute_ctx_create(
    enum pvr_winsys_ctx_priority priority,
    struct pvr_volcanic_compute_ctx **ctx_out);
 void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx);
+void pvr_volcanic_shmem_pool_fini(struct pvr_device *device);
 
 VkResult pvr_volcanic_render_ctx_create(
    struct pvr_device *device,

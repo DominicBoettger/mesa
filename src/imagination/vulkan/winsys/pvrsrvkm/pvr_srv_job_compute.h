@@ -52,7 +52,10 @@ struct pvr_srv_winsys_compute_ctx {
    struct pvr_winsys_bo *cb_queue_bo;
    struct pvr_winsys_vma *cb_queue_vma;
    uint64_t cb_queue_va;
-   struct list_head umq_slots;
+   struct list_head umq_idle_slots;
+   struct list_head umq_inflight_slots;
+   struct list_head umq_pinned_slots;
+   unsigned umq_idle_count;
    bool umq_lost;
 };
 

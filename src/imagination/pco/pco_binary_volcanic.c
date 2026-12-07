@@ -4044,6 +4044,10 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
 
    case PCO_REG_CLASS_COEFF:
       if (vc->shader->stage == MESA_SHADER_COMPUTE) {
+         if (vc->shader->data.cs.multislot_slot_cs && ref.val == 3U) {
+            *out = pco_vreg(PCO_VOLCANIC_BANK_CS, 3U);
+            return true;
+         }
          const enum pco_volcanic_wgid_mode wmode =
             vget_wgid_mode(vc->shader->ctx->dev_info);
          if (wmode == PCO_VOLCANIC_WGID_ZERO) {
@@ -4214,7 +4218,8 @@ static bool vemit_mov_convert(struct vemit_ctx *vc,
                              unsigned count)
 {
    if (src.bank == PCO_VOLCANIC_BANK_CS &&
-       vc->shader->stage == MESA_SHADER_COMPUTE) {
+       vc->shader->stage == MESA_SHADER_COMPUTE &&
+       !(vc->shader->data.cs.multislot_slot_cs && src.index == 3U)) {
       const enum pco_volcanic_wgid_mode wmode =
          vget_wgid_mode(vc->shader->ctx->dev_info);
       if (wmode == PCO_VOLCANIC_WGID_DMA_SPILL) {
