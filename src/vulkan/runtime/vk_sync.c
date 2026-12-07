@@ -510,6 +510,9 @@ vk_sync_wait_many_bounded(struct vk_device *device,
       if (result != VK_TIMEOUT)
          return result;
 
+      if (vk_device_check_status(device) == VK_ERROR_DEVICE_LOST)
+         return VK_ERROR_DEVICE_LOST;
+
       const uint64_t now = (uint64_t)os_time_get_nano();
       if (now >= deadline) {
          if (capped)

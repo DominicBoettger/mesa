@@ -391,6 +391,25 @@ void pvr_FreeMemory(VkDevice _device,
                                 VK_OBJECT_TYPE_DEVICE_MEMORY,
                                 (uintptr_t)mem, mem_type->heapIndex);
 
+   if (unlikely(p_atomic_read(&device->volcanic_unquiesced_loss))) {
+      struct pvr_volcanic_deferred_mem_bo *deferred =
+         vk_zalloc(&device->vk.alloc,
+                   sizeof(*deferred),
+                   8U,
+                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (deferred) {
+         deferred->bo = mem->bo;
+         deferred->host_mapped = mem->host_mapped;
+         simple_mtx_lock(&device->rs_mtx);
+         list_addtail(&deferred->link, &device->volcanic_deferred_mem_bos);
+         simple_mtx_unlock(&device->rs_mtx);
+      } else {
+         mesa_loge("deferring device memory free OOM during unquiesced loss");
+      }
+      vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+      return;
+   }
+
    /* From the Vulkan spec (§11.2.13. Freeing Device Memory):
     *   If a memory object is mapped at the time it is freed, it is implicitly
     *   unmapped.
@@ -566,6 +585,23 @@ err_out:
 
 void pvr_unbind_memory(struct pvr_device *device, struct pvr_winsys_vma *vma)
 {
+   if (unlikely(p_atomic_read(&device->volcanic_unquiesced_loss))) {
+      struct pvr_volcanic_deferred_vma *deferred =
+         vk_zalloc(&device->vk.alloc,
+                   sizeof(*deferred),
+                   8U,
+                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (deferred) {
+         deferred->vma = vma;
+         simple_mtx_lock(&device->rs_mtx);
+         list_addtail(&deferred->link, &device->volcanic_deferred_vmas);
+         simple_mtx_unlock(&device->rs_mtx);
+      } else {
+         mesa_loge("deferring VMA unbind OOM during unquiesced loss");
+      }
+      return;
+   }
+
    device->ws->ops->vma_unmap(vma);
    device->ws->ops->heap_free(vma);
 }

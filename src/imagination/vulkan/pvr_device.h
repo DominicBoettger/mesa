@@ -65,6 +65,17 @@ struct pvr_compute_query_shader {
    struct pvr_pds_upload pds_sec_code;
 };
 
+struct pvr_volcanic_deferred_vma {
+   struct list_head link;
+   struct pvr_winsys_vma *vma;
+};
+
+struct pvr_volcanic_deferred_mem_bo {
+   struct list_head link;
+   struct pvr_winsys_bo *bo;
+   bool host_mapped;
+};
+
 struct pvr_device {
    struct vk_device vk;
    struct pvr_instance *instance;
@@ -137,6 +148,9 @@ struct pvr_device {
    struct list_head volcanic_deferred_bo_batches;
    struct list_head volcanic_deferred_suballoc_bos;
    struct list_head volcanic_deferred_rt_datasets;
+   struct list_head volcanic_deferred_vmas;
+   struct list_head volcanic_deferred_mem_bos;
+   int volcanic_unquiesced_loss;
 
    struct {
       struct pvr_pds_upload pds;

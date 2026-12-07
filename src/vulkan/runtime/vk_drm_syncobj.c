@@ -300,16 +300,27 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
 
    STACK_ARRAY(uint32_t, handles, wait_count);
    STACK_ARRAY(uint64_t, wait_values, wait_count);
+   if (!handles || !wait_values) {
+      STACK_ARRAY_FINISH(handles);
+      STACK_ARRAY_FINISH(wait_values);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    uint32_t j = 0;
    bool has_timeline = false;
    for (uint32_t i = 0; i < wait_count; i++) {
       /* The syncobj API doesn't like wait values of 0 but it's safe to skip
-       * them because a wait for 0 is a no-op.
+       * them in wait-all mode and immediately satisfied in wait-any mode.
        */
       if (waits[i].sync->flags & VK_SYNC_IS_TIMELINE) {
-         if (waits[i].wait_value == 0)
+         if (waits[i].wait_value == 0) {
+            if (wait_flags & VK_SYNC_WAIT_ANY) {
+               STACK_ARRAY_FINISH(handles);
+               STACK_ARRAY_FINISH(wait_values);
+               return VK_SUCCESS;
+            }
             continue;
+         }
 
          has_timeline = true;
       }

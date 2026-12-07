@@ -513,6 +513,7 @@ struct pvr_winsys {
 
    bool is_volcanic;
    bool compute_teardown_unquiesced;
+   int device_lost;
 
    const struct pvr_winsys_ops *ops;
 };

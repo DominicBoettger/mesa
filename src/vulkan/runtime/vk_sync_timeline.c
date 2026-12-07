@@ -137,7 +137,8 @@ vk_sync_timeline_init(struct vk_device *device,
 static VkResult
 vk_sync_timeline_gc_locked(struct vk_device *device,
                            struct vk_sync_timeline_state *state,
-                           bool drain);
+                           bool drain,
+                           bool force_lost_retire);
 
 static void
 vk_sync_timeline_finish(struct vk_device *device,
@@ -153,7 +154,7 @@ vk_sync_timeline_finish(struct vk_device *device,
     * those held by waits or vk_queue_submit().
     */
    mtx_lock(&state->mutex);
-   vk_sync_timeline_gc_locked(device, state, true);
+   vk_sync_timeline_gc_locked(device, state, true, true);
    assert(list_is_empty(&state->pending_points));
    mtx_unlock(&state->mutex);
 
@@ -183,7 +184,7 @@ vk_sync_timeline_alloc_point_locked(struct vk_device *device,
    struct vk_sync_timeline_point *point;
    VkResult result;
 
-   result = vk_sync_timeline_gc_locked(device, state, false);
+   result = vk_sync_timeline_gc_locked(device, state, false, false);
    if (unlikely(result != VK_SUCCESS))
       return result;
 
@@ -332,7 +333,8 @@ vk_sync_timeline_complete_point_locked(struct vk_device *device,
 static VkResult
 vk_sync_timeline_gc_locked(struct vk_device *device,
                            struct vk_sync_timeline_state *state,
-                           bool drain)
+                           bool drain,
+                           bool force_lost_retire)
 {
    list_for_each_entry_safe(struct vk_sync_timeline_point, point,
                             &state->pending_points, link) {
@@ -341,7 +343,7 @@ vk_sync_timeline_gc_locked(struct vk_device *device,
        * hasn't been submitted yet.
        */
       if (point->value > state->highest_pending &&
-          !(drain && vk_device_is_lost_no_report(device)))
+          !(force_lost_retire && vk_device_is_lost_no_report(device)))
          return VK_SUCCESS;
 
       /* If someone is waiting on this time point, consider it busy and don't
@@ -361,7 +363,7 @@ vk_sync_timeline_gc_locked(struct vk_device *device,
                                      VK_SYNC_WAIT_COMPLETE,
                                      0 /* abs_timeout_ns */);
       if (result == VK_TIMEOUT) {
-         if (drain && vk_device_is_lost_no_report(device)) {
+         if (force_lost_retire && vk_device_is_lost_no_report(device)) {
             vk_sync_timeline_complete_point_locked(device, state, point);
             continue;
          }
@@ -370,7 +372,7 @@ vk_sync_timeline_gc_locked(struct vk_device *device,
           */
          return VK_SUCCESS;
       } else if (result != VK_SUCCESS) {
-         if (drain && vk_device_is_lost_no_report(device)) {
+         if (force_lost_retire && vk_device_is_lost_no_report(device)) {
             vk_sync_timeline_complete_point_locked(device, state, point);
             continue;
          }
@@ -456,7 +458,7 @@ vk_sync_timeline_signal_locked(struct vk_device *device,
                                struct vk_sync_timeline_state *state,
                                uint64_t value)
 {
-   VkResult result = vk_sync_timeline_gc_locked(device, state, true);
+   VkResult result = vk_sync_timeline_gc_locked(device, state, true, false);
    if (unlikely(result != VK_SUCCESS))
       return result;
 
@@ -498,7 +500,7 @@ vk_sync_timeline_get_value(struct vk_device *device,
    struct vk_sync_timeline_state *state = to_vk_sync_timeline_state(sync);
 
    mtx_lock(&state->mutex);
-   VkResult result = vk_sync_timeline_gc_locked(device, state, true);
+   VkResult result = vk_sync_timeline_gc_locked(device, state, true, false);
    mtx_unlock(&state->mutex);
 
    if (result != VK_SUCCESS)
@@ -535,7 +537,7 @@ vk_sync_timeline_wait_locked(struct vk_device *device,
    if (wait_flags & VK_SYNC_WAIT_PENDING)
       return VK_SUCCESS;
 
-   VkResult result = vk_sync_timeline_gc_locked(device, state, false);
+   VkResult result = vk_sync_timeline_gc_locked(device, state, false, false);
    if (result != VK_SUCCESS)
       return result;
 

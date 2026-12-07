@@ -397,6 +397,13 @@ pvr_volcanic_shmem_slot_destroy(struct pvr_device *device,
    vk_free(&device->vk.alloc, slot);
 }
 
+static inline void pvr_volcanic_mark_unquiesced_loss(struct pvr_device *device)
+{
+   p_atomic_set(&device->volcanic_unquiesced_loss, 1);
+   device->ws->compute_teardown_unquiesced = true;
+   p_atomic_set(&device->ws->device_lost, 1);
+}
+
 void pvr_volcanic_shmem_pool_fini(struct pvr_device *device)
 {
    for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
@@ -405,7 +412,7 @@ void pvr_volcanic_shmem_pool_fini(struct pvr_device *device)
                            &device->compute_shmem_inflight_slots[q],
                            link) {
          if (slot->sync_fd < 0 || pvr_sync_fd_poll_ready(slot->sync_fd) <= 0)
-            device->ws->compute_teardown_unquiesced = true;
+            pvr_volcanic_mark_unquiesced_loss(device);
       }
    }
    list_for_each_entry (struct pvr_volcanic_shmem_slot,
@@ -413,7 +420,7 @@ void pvr_volcanic_shmem_pool_fini(struct pvr_device *device)
                         &device->compute_shmem_pinned_slots,
                         link) {
       if (slot->sync_fd < 0 || pvr_sync_fd_poll_ready(slot->sync_fd) <= 0)
-         device->ws->compute_teardown_unquiesced = true;
+         pvr_volcanic_mark_unquiesced_loss(device);
    }
 
    if (device->ws->compute_teardown_unquiesced) {
@@ -592,6 +599,7 @@ pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
 
    if (fence_error) {
       simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+      pvr_volcanic_mark_unquiesced_loss(device);
       return vk_device_set_lost(&device->vk,
                                 "compute shared-memory slot fence error");
    }
@@ -1796,6 +1804,7 @@ static void pvr_volcanic_retain_cmd_bo_batch(
    struct pvr_device *device,
    struct pvr_volcanic_deferred_bo_batch *batch)
 {
+   pvr_volcanic_mark_unquiesced_loss(device);
    if (batch->sync_fd >= 0) {
       close(batch->sync_fd);
       batch->sync_fd = -1;
@@ -1814,6 +1823,7 @@ static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
                              link) {
       if (batch->sync_fd < 0) {
          list_del(&batch->link);
+         pvr_volcanic_mark_unquiesced_loss(device);
          simple_mtx_lock(&device->rs_mtx);
          list_addtail(&batch->link, &device->volcanic_deferred_bo_batches);
          simple_mtx_unlock(&device->rs_mtx);
@@ -1828,6 +1838,7 @@ static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
       close(batch->sync_fd);
       batch->sync_fd = -1;
       if (poll_ret < 0) {
+         pvr_volcanic_mark_unquiesced_loss(device);
          simple_mtx_lock(&device->rs_mtx);
          list_addtail(&batch->link, &device->volcanic_deferred_bo_batches);
          simple_mtx_unlock(&device->rs_mtx);
@@ -1942,6 +1953,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
        * referenced from recorded, or the render-target dataset; retain all
        * backing allocations (without mutating recorded) until teardown.
        */
+      pvr_volcanic_mark_unquiesced_loss(device);
       if (recorded_batch) {
          pvr_volcanic_retain_cmd_bo_batch(device, recorded_batch);
          recorded_batch = NULL;
@@ -2162,6 +2174,8 @@ out:
          submit_batch = NULL;
       }
    } else {
+      if (any_gpu_kick_submitted)
+         pvr_volcanic_mark_unquiesced_loss(device);
       if (any_gpu_kick_submitted && submit_batch &&
           (any_work_accepted || result == VK_ERROR_DEVICE_LOST)) {
          pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
@@ -2319,7 +2333,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
                        0,
                        VK_SYNC_WAIT_COMPLETE,
                        0) != VK_SUCCESS) {
-         device->ws->compute_teardown_unquiesced = true;
+         pvr_volcanic_mark_unquiesced_loss(device);
       }
       vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
       queue->volcanic_wait_sync = NULL;
@@ -2330,7 +2344,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
                         &queue->volcanic_inflight_bo_batches,
                         link) {
       if (batch->sync_fd < 0 || pvr_sync_fd_poll_ready(batch->sync_fd) <= 0) {
-         device->ws->compute_teardown_unquiesced = true;
+         pvr_volcanic_mark_unquiesced_loss(device);
          break;
       }
    }

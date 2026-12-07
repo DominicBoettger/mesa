@@ -585,6 +585,44 @@ static void pvr_volcanic_drain_deferred_bos(struct pvr_device *device,
       list_del(&deferred_sbo->link);
       pvr_volcanic_release_suballoc_bo(device, &deferred_sbo, unquiesced);
    }
+   list_for_each_entry_safe (struct pvr_volcanic_deferred_vma,
+                             deferred_vma,
+                             &device->volcanic_deferred_vmas,
+                             link) {
+      list_del(&deferred_vma->link);
+      if (deferred_vma->vma) {
+         if (unquiesced && device->ws->ops->bo_free_unquiesced_host) {
+            device->ws->ops->bo_free_unquiesced_host(device->ws,
+                                                     NULL,
+                                                     deferred_vma->vma,
+                                                     false);
+         } else {
+            device->ws->ops->vma_unmap(deferred_vma->vma);
+            device->ws->ops->heap_free(deferred_vma->vma);
+         }
+      }
+      vk_free(&device->vk.alloc, deferred_vma);
+   }
+   list_for_each_entry_safe (struct pvr_volcanic_deferred_mem_bo,
+                             deferred_mem,
+                             &device->volcanic_deferred_mem_bos,
+                             link) {
+      list_del(&deferred_mem->link);
+      if (deferred_mem->bo) {
+         if (unquiesced && device->ws->ops->bo_free_unquiesced_host) {
+            device->ws->ops->bo_free_unquiesced_host(
+               device->ws,
+               deferred_mem->bo,
+               NULL,
+               deferred_mem->host_mapped);
+         } else {
+            if (deferred_mem->host_mapped)
+               device->ws->ops->buffer_unmap(deferred_mem->bo, false);
+            device->ws->ops->buffer_destroy(deferred_mem->bo);
+         }
+      }
+      vk_free(&device->vk.alloc, deferred_mem);
+   }
 }
 
 static void pvr_volcanic_finish_suballocators(struct pvr_device *device,
@@ -766,6 +804,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    list_inithead(&device->volcanic_deferred_bo_batches);
    list_inithead(&device->volcanic_deferred_suballoc_bos);
    list_inithead(&device->volcanic_deferred_rt_datasets);
+   list_inithead(&device->volcanic_deferred_vmas);
+   list_inithead(&device->volcanic_deferred_mem_bos);
+   device->volcanic_unquiesced_loss = 0;
    pvr_bo_suballocator_init(&device->suballoc_transfer,
                             device->heaps.transfer_frag_heap,
                             device,
@@ -839,7 +880,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
 err_free_list_destroy:
    pvr_volcanic_shmem_pool_fini(device);
-   unquiesced = device->ws->compute_teardown_unquiesced;
+   unquiesced = device->ws->compute_teardown_unquiesced ||
+                p_atomic_read(&device->volcanic_unquiesced_loss);
+   device->ws->compute_teardown_unquiesced = unquiesced;
    if (unquiesced) {
       pvr_volcanic_shmem_pool_free_unquiesced_host(device);
       pvr_free_list_destroy_unquiesced_host(device->global_free_list);
@@ -876,7 +919,9 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_volcanic_queues_destroy(device);
    pvr_volcanic_shmem_pool_fini(device);
 
-   const bool unquiesced = device->ws->compute_teardown_unquiesced;
+   const bool unquiesced = device->ws->compute_teardown_unquiesced ||
+                           p_atomic_read(&device->volcanic_unquiesced_loss);
+   device->ws->compute_teardown_unquiesced = unquiesced;
    pvr_volcanic_rt_cache_fini(device, unquiesced);
    for (uint32_t i = 0U; i < device->tile_buffer_state.buffer_count; i++) {
       pvr_volcanic_release_bo(device,

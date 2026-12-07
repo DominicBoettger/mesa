@@ -168,33 +168,43 @@ static VkResult pvr_srv_sync_get_status(struct vk_device *device,
       return VK_SUCCESS;
    }
 
-   /* If fd is -1 and this is not signaled, the fence is in pending mode */
-   if (srv_sync->fd == -1)
+   /* Snapshot the fd without mutating srv_sync so concurrent fence waits or
+    * status queries cannot close an in-use descriptor out from under another
+    * caller.
+    */
+   const int fd = srv_sync->fd;
+   if (fd == -1)
       return VK_TIMEOUT;
 
    const int timeout_ms = pvr_get_relative_time_ms(abs_timeout_ns);
    if (timeout_ms == 0) {
-      const int poll_ret = pvr_sync_fd_poll_ready(srv_sync->fd);
+      const int poll_ret = pvr_sync_fd_poll_ready(fd);
       if (poll_ret == 0)
          return VK_TIMEOUT;
       if (poll_ret < 0) {
+         if (device) {
+            struct pvr_device *pvr_dev = container_of(device, struct pvr_device, vk);
+            p_atomic_set(&pvr_dev->ws->device_lost, 1);
+         }
          return vk_device_set_lost(device,
                                    "PVR Services sync poll failed (%d)",
                                    errno);
       }
-   } else if (pvr_sync_fd_wait_until(srv_sync->fd, abs_timeout_ns)) {
+   } else if (pvr_sync_fd_wait_until(fd, abs_timeout_ns)) {
       if (errno == ETIME) {
          return VK_TIMEOUT;
       } else if (errno == ENOMEM) {
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       } else {
+         if (device) {
+            struct pvr_device *pvr_dev = container_of(device, struct pvr_device, vk);
+            p_atomic_set(&pvr_dev->ws->device_lost, 1);
+         }
          return vk_device_set_lost(device,
                                    "PVR Services sync wait failed (%d)",
                                    errno);
       }
    }
-
-   pvr_set_sync_state(srv_sync, true);
 
    return VK_SUCCESS;
 }

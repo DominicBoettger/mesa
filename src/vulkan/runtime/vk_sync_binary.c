@@ -23,6 +23,7 @@
 
 #include "vk_sync_binary.h"
 
+#include "vk_log.h"
 #include "vk_util.h"
 #include "util/os_time.h"
 
@@ -95,6 +96,10 @@ vk_sync_binary_wait_many(struct vk_device *device,
       return VK_SUCCESS;
 
    STACK_ARRAY(struct vk_sync_wait, timeline_waits, wait_count);
+   if (!timeline_waits) {
+      STACK_ARRAY_FINISH(timeline_waits);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    for (uint32_t i = 0; i < wait_count; i++) {
       struct vk_sync_binary *binary = to_vk_sync_binary(waits[i].sync);
