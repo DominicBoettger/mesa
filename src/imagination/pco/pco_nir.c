@@ -125,7 +125,7 @@ void pco_setup_nir_options(
    if (dev_info && dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       /* Volcanic DXT-48-1536 supports up to 4x MSAA and 128-wide subgroups.
        * Lower complex/unverified ALU ops to verified Volcanic FOP/INT/BIT_LUT16
-       * sequences (keeping lower_bit_count=false so PCO_OP_CBS stays fail-closed).
+       * sequences.
        */
       out_nir_options->max_samples =
          PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4U);
@@ -140,6 +140,7 @@ void pco_setup_nir_options(
       out_nir_options->lower_bitfield_extract16 = true;
       out_nir_options->lower_bitfield_insert = true;
       out_nir_options->lower_bitfield_reverse = true;
+      out_nir_options->lower_bit_count = true;
       out_nir_options->lower_ufind_msb = true;
       out_nir_options->lower_mul_high = true;
       out_nir_options->lower_mul_high16 = true;
