@@ -184,6 +184,8 @@ static VkResult pvr_srv_sync_get_status(struct vk_device *device,
       if (poll_ret < 0) {
          if (device) {
             struct pvr_device *pvr_dev = container_of(device, struct pvr_device, vk);
+            if (pvr_dev->ws->is_volcanic)
+               p_atomic_set(&pvr_dev->volcanic_unquiesced_loss, 1);
             p_atomic_set(&pvr_dev->ws->device_lost, 1);
          }
          return vk_device_set_lost(device,
@@ -198,6 +200,8 @@ static VkResult pvr_srv_sync_get_status(struct vk_device *device,
       } else {
          if (device) {
             struct pvr_device *pvr_dev = container_of(device, struct pvr_device, vk);
+            if (pvr_dev->ws->is_volcanic)
+               p_atomic_set(&pvr_dev->volcanic_unquiesced_loss, 1);
             p_atomic_set(&pvr_dev->ws->device_lost, 1);
          }
          return vk_device_set_lost(device,

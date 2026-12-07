@@ -716,4 +716,6 @@ void pvr_volcanic_render_target_dataset_destroy(
 void pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
    struct pvr_rt_dataset *rt_dataset);
 
+VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device);
+
 #endif /* PVR_VOLCANIC_PRIVATE_H */

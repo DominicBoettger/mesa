@@ -208,8 +208,7 @@ dzn_sync_wait(struct vk_device *device,
 
       DWORD res = WaitForSingleObject(event, timeout_ms);
       if (res == WAIT_OBJECT_0) {
-         ret = vk_device_is_lost_no_report(device) ?
-            VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+         ret = vk_device_check_status(device);
          break;
       } else if (res != WAIT_TIMEOUT) {
          ret = vk_error(device, VK_ERROR_UNKNOWN);
@@ -249,8 +248,7 @@ dzn_sync_wait(struct vk_device *device,
                ret = vk_error(device, VK_ERROR_UNKNOWN);
                goto done_wait;
             }
-            ret = vk_device_is_lost_no_report(device) ?
-               VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+            ret = vk_device_check_status(device);
             goto done_wait;
          }
          if (poll_ret == 0) {

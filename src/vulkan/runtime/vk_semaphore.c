@@ -342,6 +342,8 @@ vk_common_WaitSemaphores(VkDevice _device,
 
    const uint32_t wait_count = pWaitInfo->semaphoreCount;
    STACK_ARRAY(struct vk_sync_wait, waits, pWaitInfo->semaphoreCount);
+   if (!waits)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    for (uint32_t i = 0; i < wait_count; i++) {
       VK_FROM_HANDLE(vk_semaphore, semaphore, pWaitInfo->pSemaphores[i]);

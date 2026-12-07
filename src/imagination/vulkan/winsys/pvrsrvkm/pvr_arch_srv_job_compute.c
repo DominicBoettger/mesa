@@ -198,7 +198,7 @@ VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
                                          "COMPUTE",
                                          &fence);
       if (result == VK_NOT_READY) {
-         if (p_atomic_read(&srv_ws->base.device_lost) ||
+         if (pvr_winsys_is_device_lost(&srv_ws->base) ||
              (retry_deadline != UINT64_MAX &&
               (uint64_t)os_time_get_nano() >= retry_deadline)) {
             result = vk_error(NULL, VK_ERROR_DEVICE_LOST);

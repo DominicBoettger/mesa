@@ -1817,16 +1817,22 @@ static void pvr_volcanic_retain_cmd_bo_batch(
 static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
                                                      struct pvr_queue *queue)
 {
+   struct list_head completed;
+   struct list_head lost_batches;
+   bool lost = false;
+
+   list_inithead(&completed);
+   list_inithead(&lost_batches);
+
+   simple_mtx_lock(&queue->volcanic_inflight_mtx);
    list_for_each_entry_safe (struct pvr_volcanic_deferred_bo_batch,
                              batch,
                              &queue->volcanic_inflight_bo_batches,
                              link) {
       if (batch->sync_fd < 0) {
          list_del(&batch->link);
-         pvr_volcanic_mark_unquiesced_loss(device);
-         simple_mtx_lock(&device->rs_mtx);
-         list_addtail(&batch->link, &device->volcanic_deferred_bo_batches);
-         simple_mtx_unlock(&device->rs_mtx);
+         list_addtail(&batch->link, &lost_batches);
+         lost = true;
          continue;
       }
 
@@ -1838,15 +1844,95 @@ static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
       close(batch->sync_fd);
       batch->sync_fd = -1;
       if (poll_ret < 0) {
-         pvr_volcanic_mark_unquiesced_loss(device);
-         simple_mtx_lock(&device->rs_mtx);
-         list_addtail(&batch->link, &device->volcanic_deferred_bo_batches);
-         simple_mtx_unlock(&device->rs_mtx);
-         return vk_device_set_lost(&device->vk,
-                                   "inflight command batch fence error");
+         list_addtail(&batch->link, &lost_batches);
+         lost = true;
+         break;
       }
 
+      list_addtail(&batch->link, &completed);
+   }
+   simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+
+   list_for_each_entry_safe (struct pvr_volcanic_deferred_bo_batch,
+                             batch,
+                             &completed,
+                             link) {
+      list_del(&batch->link);
       pvr_volcanic_free_cmd_bo_batch(device, batch);
+   }
+
+   if (!list_is_empty(&lost_batches)) {
+      pvr_volcanic_mark_unquiesced_loss(device);
+      simple_mtx_lock(&device->rs_mtx);
+      list_splicetail(&lost_batches, &device->volcanic_deferred_bo_batches);
+      simple_mtx_unlock(&device->rs_mtx);
+   }
+
+   if (lost) {
+      return vk_device_set_lost(&device->vk,
+                                "inflight command batch fence error");
+   }
+
+   return VK_SUCCESS;
+}
+
+VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device)
+{
+   struct pvr_device *device = container_of(vk_device, struct pvr_device, vk);
+
+   if (vk_device_is_lost_no_report(vk_device))
+      return VK_ERROR_DEVICE_LOST;
+
+   if (p_atomic_read(&device->volcanic_unquiesced_loss) ||
+       p_atomic_read(&device->ws->device_lost)) {
+      pvr_volcanic_mark_unquiesced_loss(device);
+      return vk_device_set_lost(vk_device, "Volcanic device lost");
+   }
+
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
+   for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
+      list_for_each_entry (struct pvr_volcanic_shmem_slot,
+                           slot,
+                           &device->compute_shmem_inflight_slots[q],
+                           link) {
+         if (slot->sync_fd >= 0) {
+            int poll_ret = pvr_sync_fd_poll_ready(slot->sync_fd);
+            if (poll_ret == 0)
+               break;
+            if (poll_ret < 0) {
+               simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+               pvr_volcanic_mark_unquiesced_loss(device);
+               return vk_device_set_lost(vk_device,
+                                         "compute shared-memory slot fence error");
+            }
+         }
+      }
+   }
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+   if (device->queues) {
+      for (uint32_t q = 0U; q < device->queue_count; q++) {
+         struct pvr_queue *queue = &device->queues[q];
+
+         simple_mtx_lock(&queue->volcanic_inflight_mtx);
+         list_for_each_entry (struct pvr_volcanic_deferred_bo_batch,
+                              batch,
+                              &queue->volcanic_inflight_bo_batches,
+                              link) {
+            if (batch->sync_fd >= 0) {
+               int poll_ret = pvr_sync_fd_poll_ready(batch->sync_fd);
+               if (poll_ret == 0)
+                  break;
+               if (poll_ret < 0) {
+                  simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+                  pvr_volcanic_mark_unquiesced_loss(device);
+                  return vk_device_set_lost(vk_device,
+                                            "inflight command batch fence error");
+               }
+            }
+         }
+         simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+      }
    }
 
    return VK_SUCCESS;
@@ -2169,8 +2255,10 @@ out:
 
    if (result == VK_SUCCESS) {
       if (any_gpu_kick_submitted && submit_batch) {
+         simple_mtx_lock(&queue->volcanic_inflight_mtx);
          list_addtail(&submit_batch->link,
                       &queue->volcanic_inflight_bo_batches);
+         simple_mtx_unlock(&queue->volcanic_inflight_mtx);
          submit_batch = NULL;
       }
    } else {
@@ -2278,11 +2366,13 @@ static VkResult pvr_volcanic_queue_init(
 
    *queue = (struct pvr_queue){ 0 };
    list_inithead(&queue->volcanic_inflight_bo_batches);
+   simple_mtx_init(&queue->volcanic_inflight_mtx, mtx_plain);
    simple_mtx_init(&queue->volcanic_submit_mtx, mtx_plain);
 
    result =
       vk_queue_init(&queue->vk, &device->vk, pCreateInfo, index_in_family);
    if (result != VK_SUCCESS) {
+      simple_mtx_destroy(&queue->volcanic_inflight_mtx);
       simple_mtx_destroy(&queue->volcanic_submit_mtx);
       return result;
    }
@@ -2319,6 +2409,7 @@ err_transfer_ctx_destroy:
    pvr_volcanic_transfer_ctx_destroy(transfer_ctx);
 err_vk_queue_finish:
    vk_queue_finish(&queue->vk);
+   simple_mtx_destroy(&queue->volcanic_inflight_mtx);
    simple_mtx_destroy(&queue->volcanic_submit_mtx);
    return result;
 }
@@ -2339,6 +2430,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
       queue->volcanic_wait_sync = NULL;
    }
 
+   simple_mtx_lock(&queue->volcanic_inflight_mtx);
    list_for_each_entry (struct pvr_volcanic_deferred_bo_batch,
                         batch,
                         &queue->volcanic_inflight_bo_batches,
@@ -2349,9 +2441,15 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
       }
    }
 
+   struct list_head remaining_batches;
+   list_inithead(&remaining_batches);
+   list_splicetail(&queue->volcanic_inflight_bo_batches, &remaining_batches);
+   list_inithead(&queue->volcanic_inflight_bo_batches);
+   simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+
    list_for_each_entry_safe (struct pvr_volcanic_deferred_bo_batch,
                              batch,
-                             &queue->volcanic_inflight_bo_batches,
+                             &remaining_batches,
                              link) {
       list_del(&batch->link);
       if (batch->sync_fd >= 0) {
@@ -2372,6 +2470,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
       (struct pvr_volcanic_compute_ctx *)queue->compute_ctx);
    pvr_volcanic_transfer_ctx_destroy(
       (struct pvr_volcanic_transfer_ctx *)queue->transfer_ctx);
+   simple_mtx_destroy(&queue->volcanic_inflight_mtx);
    simple_mtx_destroy(&queue->volcanic_submit_mtx);
 }
 

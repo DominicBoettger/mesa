@@ -65,11 +65,6 @@ struct pvr_compute_query_shader {
    struct pvr_pds_upload pds_sec_code;
 };
 
-struct pvr_volcanic_deferred_vma {
-   struct list_head link;
-   struct pvr_winsys_vma *vma;
-};
-
 struct pvr_volcanic_deferred_mem_bo {
    struct list_head link;
    struct pvr_winsys_bo *bo;
@@ -258,6 +253,7 @@ struct pvr_device_memory {
    struct vk_device_memory vk;
    bool host_mapped;
    struct pvr_winsys_bo *bo;
+   struct pvr_volcanic_deferred_mem_bo *deferred_node;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,

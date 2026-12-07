@@ -266,6 +266,8 @@ vk_common_WaitForFences(VkDevice _device,
    uint64_t abs_timeout_ns = os_time_get_absolute_timeout(timeout);
 
    STACK_ARRAY(struct vk_sync_wait, waits, fenceCount);
+   if (!waits)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    for (uint32_t i = 0; i < fenceCount; i++) {
       VK_FROM_HANDLE(vk_fence, fence, pFences[i]);

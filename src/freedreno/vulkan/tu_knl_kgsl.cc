@@ -1054,209 +1054,233 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs, 
    if (!snaps)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   uint32_t num_fds = 0;
-   struct tu_queue *queue = NULL;
-   bool convert_ts_to_fd = false;
+   VkResult result = VK_TIMEOUT;
+   bool did_final_recheck = false;
 
    for (;;) {
-      num_fds = 0;
-      queue = NULL;
-      convert_ts_to_fd = false;
+      uint32_t num_fds = 0;
+      struct tu_queue *queue = NULL;
+      bool convert_ts_to_fd = false;
+      bool has_unsignaled = false;
 
-      /* Snapshot all syncobjs under submit_mutex so state, queue, timestamp,
-       * and fd cannot mix across concurrent submissions or queue assignments.
-       */
-      pthread_mutex_lock(&device->submit_mutex);
-      for (uint32_t i = 0; i < count; i++) {
-         struct kgsl_syncobj *s = syncobjs[i];
-         if (!s) {
+      for (;;) {
+         num_fds = 0;
+         queue = NULL;
+         convert_ts_to_fd = false;
+         has_unsignaled = false;
+
+         /* Snapshot all syncobjs under submit_mutex so state, queue, timestamp,
+          * and fd cannot mix across concurrent submissions or queue assignments.
+          */
+         pthread_mutex_lock(&device->submit_mutex);
+         for (uint32_t i = 0; i < count; i++) {
+            struct kgsl_syncobj *s = syncobjs[i];
+            if (!s) {
+               snaps[i] = {
+                  .state = KGSL_SYNCOBJ_STATE_UNSIGNALED,
+                  .queue = NULL,
+                  .timestamp = 0,
+                  .fd = -1,
+               };
+               continue;
+            }
             snaps[i] = {
-               .state = KGSL_SYNCOBJ_STATE_UNSIGNALED,
-               .queue = NULL,
-               .timestamp = 0,
-               .fd = -1,
+               .state = s->state,
+               .queue = s->queue,
+               .timestamp = s->timestamp,
+               .fd = s->fd,
             };
-            continue;
          }
-         snaps[i] = {
-            .state = s->state,
-            .queue = s->queue,
-            .timestamp = s->timestamp,
-            .fd = s->fd,
-         };
-      }
 
-      bool signaled = false;
-      for (uint32_t i = 0; i < count; i++) {
-         if (snaps[i].state == KGSL_SYNCOBJ_STATE_SIGNALED) {
-            signaled = true;
+         bool signaled = false;
+         for (uint32_t i = 0; i < count; i++) {
+            if (snaps[i].state == KGSL_SYNCOBJ_STATE_SIGNALED) {
+               signaled = true;
+               break;
+            }
+            if (snaps[i].state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
+               has_unsignaled = true;
+            } else if (snaps[i].state == KGSL_SYNCOBJ_STATE_FD) {
+               num_fds++;
+            } else if (snaps[i].state == KGSL_SYNCOBJ_STATE_TS) {
+               if (queue != NULL && snaps[i].queue != queue)
+                  convert_ts_to_fd = true;
+               else
+                  queue = snaps[i].queue;
+            }
+         }
+
+         if (signaled) {
+            pthread_mutex_unlock(&device->submit_mutex);
+            STACK_ARRAY_FINISH(snaps);
+            return VK_SUCCESS;
+         }
+
+         if (num_fds > 0 || queue != NULL) {
+            pthread_mutex_unlock(&device->submit_mutex);
             break;
          }
-         if (snaps[i].state == KGSL_SYNCOBJ_STATE_FD) {
-            num_fds++;
-         } else if (snaps[i].state == KGSL_SYNCOBJ_STATE_TS) {
-            if (queue != NULL && snaps[i].queue != queue)
-               convert_ts_to_fd = true;
-            else
-               queue = snaps[i].queue;
-         }
-      }
 
-      if (signaled) {
-         pthread_mutex_unlock(&device->submit_mutex);
-         STACK_ARRAY_FINISH(snaps);
-         return VK_SUCCESS;
-      }
-
-      if (num_fds > 0 || queue != NULL) {
-         pthread_mutex_unlock(&device->submit_mutex);
-         break;
-      }
-
-      if (abs_timeout_ns == 0) {
-         pthread_mutex_unlock(&device->submit_mutex);
-         STACK_ARRAY_FINISH(snaps);
-         return VK_TIMEOUT;
-      }
-
-      struct timespec abstime;
-      timespec_from_nsec(&abstime, abs_timeout_ns);
-
-      int ret;
-      if (abs_timeout_ns == UINT64_MAX) {
-         ret = pthread_cond_wait(&device->timeline_cond,
-                                 &device->submit_mutex);
-      } else {
-         ret = pthread_cond_timedwait(&device->timeline_cond,
-                                      &device->submit_mutex, &abstime);
-      }
-      pthread_mutex_unlock(&device->submit_mutex);
-      if (ret != 0) {
-         STACK_ARRAY_FINISH(snaps);
-         if (ret == ETIMEDOUT)
+         if (abs_timeout_ns == 0) {
+            pthread_mutex_unlock(&device->submit_mutex);
+            STACK_ARRAY_FINISH(snaps);
             return VK_TIMEOUT;
+         }
 
-         return vk_errorf(device, VK_ERROR_UNKNOWN,
-                          "KGSL pending sync wait failed: %s", strerror(ret));
+         struct timespec abstime;
+         timespec_from_nsec(&abstime, abs_timeout_ns);
+
+         int ret;
+         if (abs_timeout_ns == UINT64_MAX) {
+            ret = pthread_cond_wait(&device->timeline_cond,
+                                    &device->submit_mutex);
+         } else {
+            ret = pthread_cond_timedwait(&device->timeline_cond,
+                                         &device->submit_mutex, &abstime);
+         }
+         pthread_mutex_unlock(&device->submit_mutex);
+         if (ret != 0) {
+            STACK_ARRAY_FINISH(snaps);
+            if (ret == ETIMEDOUT)
+               return VK_TIMEOUT;
+
+            return vk_errorf(device, VK_ERROR_UNKNOWN,
+                             "KGSL pending sync wait failed: %s", strerror(ret));
+         }
       }
-   }
 
-   VkResult result = VK_TIMEOUT;
+      struct u_vector poll_fds = { 0 };
+      bool poll_fds_init = false;
+      uint32_t owned_fds = 0;
+      uint32_t lowest_timestamp = 0;
 
-   struct u_vector poll_fds = { 0 };
-   bool poll_fds_init = false;
-   uint32_t owned_fds = 0;
-   uint32_t lowest_timestamp = 0;
-
-   const bool use_poll = convert_ts_to_fd || num_fds > 0;
-   if (use_poll) {
-      if (!u_vector_init(&poll_fds, 4, sizeof(struct pollfd))) {
-         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-         goto finish;
-      }
-      poll_fds_init = true;
-   }
-
-   if (convert_ts_to_fd) {
-      for (uint32_t i = 0; i < count; i++) {
-         if (snaps[i].state != KGSL_SYNCOBJ_STATE_TS)
-            continue;
-         struct pollfd *poll_fd = static_cast<struct pollfd *>(u_vector_add(&poll_fds));
-         if (!poll_fd) {
+      const bool use_poll = convert_ts_to_fd || num_fds > 0;
+      if (use_poll) {
+         if (!u_vector_init(&poll_fds, 4, sizeof(struct pollfd))) {
             result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-            goto finish;
+            break;
          }
-         poll_fd->fd = timestamp_to_fd(snaps[i].queue, snaps[i].timestamp);
-         if (poll_fd->fd < 0) {
-            result = kgsl_sync_error(device, "timestamp fence creation", errno);
-            goto finish;
-         }
-         owned_fds++;
-         poll_fd->events = POLLIN;
-      }
-   } else {
-      /* TSs could be merged by finding the one with the lowest timestamp */
-      bool first_ts = true;
-      for (uint32_t i = 0; i < count; i++) {
-         if (snaps[i].state != KGSL_SYNCOBJ_STATE_TS)
-            continue;
-         if (first_ts || timestamp_cmp(lowest_timestamp, snaps[i].timestamp)) {
-            first_ts = false;
-            lowest_timestamp = snaps[i].timestamp;
-         }
+         poll_fds_init = true;
       }
 
-      if (num_fds && queue) {
-         struct pollfd *poll_fd = static_cast<struct pollfd *>(u_vector_add(&poll_fds));
-         if (!poll_fd) {
-            result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-            goto finish;
+      bool build_ok = true;
+      if (convert_ts_to_fd) {
+         for (uint32_t i = 0; i < count; i++) {
+            if (snaps[i].state != KGSL_SYNCOBJ_STATE_TS)
+               continue;
+            struct pollfd *poll_fd = static_cast<struct pollfd *>(u_vector_add(&poll_fds));
+            if (!poll_fd) {
+               result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+               build_ok = false;
+               break;
+            }
+            poll_fd->fd = timestamp_to_fd(snaps[i].queue, snaps[i].timestamp);
+            if (poll_fd->fd < 0) {
+               result = kgsl_sync_error(device, "timestamp fence creation", errno);
+               build_ok = false;
+               break;
+            }
+            owned_fds++;
+            poll_fd->events = POLLIN;
          }
-         poll_fd->fd = timestamp_to_fd(queue, lowest_timestamp);
-         if (poll_fd->fd < 0) {
-            result = kgsl_sync_error(device, "timestamp fence creation", errno);
-            goto finish;
+      } else {
+         /* TSs could be merged by finding the one with the lowest timestamp */
+         bool first_ts = true;
+         for (uint32_t i = 0; i < count; i++) {
+            if (snaps[i].state != KGSL_SYNCOBJ_STATE_TS)
+               continue;
+            if (first_ts || timestamp_cmp(lowest_timestamp, snaps[i].timestamp)) {
+               first_ts = false;
+               lowest_timestamp = snaps[i].timestamp;
+            }
          }
-         owned_fds++;
-         poll_fd->events = POLLIN;
-      }
-   }
 
-   if (num_fds) {
-      for (uint32_t i = 0; i < count; i++) {
-         if (snaps[i].state != KGSL_SYNCOBJ_STATE_FD)
-            continue;
-         struct pollfd *poll_fd = static_cast<struct pollfd *>(u_vector_add(&poll_fds));
-         if (!poll_fd) {
-            result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-            goto finish;
-         }
-         poll_fd->fd = snaps[i].fd;
-         poll_fd->events = POLLIN;
-      }
-   }
-
-   if (!use_poll) {
-      result = wait_timestamp_safe(device, queue->msm_queue_id, lowest_timestamp, MIN2(abs_timeout_ns, INT64_MAX));
-   } else {
-      int ret, i;
-
-      struct pollfd *fds = static_cast<struct pollfd *>(poll_fds.data);
-      uint32_t fds_count = u_vector_length(&poll_fds);
-      do {
-         ret = poll(fds, fds_count, get_relative_ms(abs_timeout_ns));
-         if (ret > 0) {
-            for (i = 0; i < fds_count; i++) {
-               if (fds[i].revents & (POLLERR | POLLNVAL)) {
-                  errno = EINVAL;
-                  ret = -1;
-                  break;
+         if (num_fds && queue) {
+            struct pollfd *poll_fd = static_cast<struct pollfd *>(u_vector_add(&poll_fds));
+            if (!poll_fd) {
+               result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+               build_ok = false;
+            } else {
+               poll_fd->fd = timestamp_to_fd(queue, lowest_timestamp);
+               if (poll_fd->fd < 0) {
+                  result = kgsl_sync_error(device, "timestamp fence creation", errno);
+                  build_ok = false;
+               } else {
+                  owned_fds++;
+                  poll_fd->events = POLLIN;
                }
             }
-            break;
-         } else if (ret == 0) {
-            errno = ETIME;
-            break;
          }
-      } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
-
-      const int error = errno;
-      if (ret > 0) {
-         result = VK_SUCCESS;
-      } else if (ret == 0) {
-         result = VK_TIMEOUT;
-      } else {
-         result =
-            vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL sync FD poll failed: errno %d (%s)", error, strerror(error));
       }
+
+      if (build_ok && num_fds) {
+         for (uint32_t i = 0; i < count; i++) {
+            if (snaps[i].state != KGSL_SYNCOBJ_STATE_FD)
+               continue;
+            struct pollfd *poll_fd = static_cast<struct pollfd *>(u_vector_add(&poll_fds));
+            if (!poll_fd) {
+               result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+               build_ok = false;
+               break;
+            }
+            poll_fd->fd = snaps[i].fd;
+            poll_fd->events = POLLIN;
+         }
+      }
+
+      if (build_ok) {
+         if (!use_poll) {
+            result = wait_timestamp_safe(device, queue->msm_queue_id, lowest_timestamp, MIN2(abs_timeout_ns, INT64_MAX));
+         } else {
+            int ret, i;
+
+            struct pollfd *fds = static_cast<struct pollfd *>(poll_fds.data);
+            uint32_t fds_count = u_vector_length(&poll_fds);
+            do {
+               ret = poll(fds, fds_count, get_relative_ms(abs_timeout_ns));
+               if (ret > 0) {
+                  for (i = 0; i < fds_count; i++) {
+                     if (fds[i].revents & (POLLERR | POLLNVAL)) {
+                        errno = EINVAL;
+                        ret = -1;
+                        break;
+                     }
+                  }
+                  break;
+               } else if (ret == 0) {
+                  errno = ETIME;
+                  break;
+               }
+            } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+
+            const int error = errno;
+            if (ret > 0) {
+               result = VK_SUCCESS;
+            } else if (ret == 0) {
+               result = VK_TIMEOUT;
+            } else {
+               result =
+                  vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL sync FD poll failed: errno %d (%s)", error, strerror(error));
+            }
+         }
+      }
+
+      if (poll_fds_init) {
+         for (uint32_t i = 0; i < owned_fds; i++)
+            close(((struct pollfd *) poll_fds.data)[i].fd);
+         u_vector_finish(&poll_fds);
+      }
+
+      if (build_ok && result == VK_TIMEOUT && has_unsignaled &&
+          !did_final_recheck) {
+         did_final_recheck = true;
+         abs_timeout_ns = 0;
+         continue;
+      }
+
+      break;
    }
 
-finish:
-   if (poll_fds_init) {
-      for (uint32_t i = 0; i < owned_fds; i++)
-         close(((struct pollfd *) poll_fds.data)[i].fd);
-      u_vector_finish(&poll_fds);
-   }
    STACK_ARRAY_FINISH(snaps);
    return result;
 }
@@ -1459,14 +1483,19 @@ vk_kgsl_sync_wait_many(struct vk_device *_device,
       return VK_SUCCESS;
 
    if (wait_flags & VK_SYNC_WAIT_ANY) {
-      struct kgsl_syncobj *syncobjs[wait_count];
+      STACK_ARRAY(struct kgsl_syncobj *, syncobjs, wait_count);
+      if (!syncobjs)
+         return vk_error(_device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
       for (uint32_t i = 0; i < wait_count; i++) {
          syncobjs[i] =
             &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
       }
 
-      return kgsl_syncobj_wait_any(device, syncobjs, wait_count,
-                                   abs_timeout_ns);
+      VkResult result = kgsl_syncobj_wait_any(device, syncobjs, wait_count,
+                                              abs_timeout_ns);
+      STACK_ARRAY_FINISH(syncobjs);
+      return result;
    } else {
       for (uint32_t i = 0; i < wait_count; i++) {
          struct vk_kgsl_syncobj *s =

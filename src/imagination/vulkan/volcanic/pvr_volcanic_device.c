@@ -585,23 +585,20 @@ static void pvr_volcanic_drain_deferred_bos(struct pvr_device *device,
       list_del(&deferred_sbo->link);
       pvr_volcanic_release_suballoc_bo(device, &deferred_sbo, unquiesced);
    }
-   list_for_each_entry_safe (struct pvr_volcanic_deferred_vma,
+   list_for_each_entry_safe (struct pvr_winsys_vma,
                              deferred_vma,
                              &device->volcanic_deferred_vmas,
-                             link) {
-      list_del(&deferred_vma->link);
-      if (deferred_vma->vma) {
-         if (unquiesced && device->ws->ops->bo_free_unquiesced_host) {
-            device->ws->ops->bo_free_unquiesced_host(device->ws,
-                                                     NULL,
-                                                     deferred_vma->vma,
-                                                     false);
-         } else {
-            device->ws->ops->vma_unmap(deferred_vma->vma);
-            device->ws->ops->heap_free(deferred_vma->vma);
-         }
+                             deferred_link) {
+      list_del(&deferred_vma->deferred_link);
+      if (unquiesced && device->ws->ops->bo_free_unquiesced_host) {
+         device->ws->ops->bo_free_unquiesced_host(device->ws,
+                                                  NULL,
+                                                  deferred_vma,
+                                                  false);
+      } else {
+         device->ws->ops->vma_unmap(deferred_vma);
+         device->ws->ops->heap_free(deferred_vma);
       }
-      vk_free(&device->vk.alloc, deferred_vma);
    }
    list_for_each_entry_safe (struct pvr_volcanic_deferred_mem_bo,
                              deferred_mem,
@@ -740,6 +737,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->instance = instance;
    device->pdevice = pdevice;
    device->ws = ws;
+   ws->vk_device = &device->vk;
+   device->vk.check_status = pvr_volcanic_device_check_status;
    device->volcanic.cdm_bisect = pvr_volcanic_get_cdm_bisect_mode();
    device->volcanic.cdm_fence_mode = pvr_volcanic_get_cdm_fence_mode();
    device->volcanic.min_vtxins = pvr_volcanic_get_min_vtxins();
@@ -881,7 +880,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 err_free_list_destroy:
    pvr_volcanic_shmem_pool_fini(device);
    unquiesced = device->ws->compute_teardown_unquiesced ||
-                p_atomic_read(&device->volcanic_unquiesced_loss);
+                p_atomic_read(&device->volcanic_unquiesced_loss) ||
+                vk_device_is_lost_no_report(&device->vk);
    device->ws->compute_teardown_unquiesced = unquiesced;
    if (unquiesced) {
       pvr_volcanic_shmem_pool_free_unquiesced_host(device);
@@ -920,7 +920,8 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_volcanic_shmem_pool_fini(device);
 
    const bool unquiesced = device->ws->compute_teardown_unquiesced ||
-                           p_atomic_read(&device->volcanic_unquiesced_loss);
+                           p_atomic_read(&device->volcanic_unquiesced_loss) ||
+                           vk_device_is_lost_no_report(&device->vk);
    device->ws->compute_teardown_unquiesced = unquiesced;
    pvr_volcanic_rt_cache_fini(device, unquiesced);
    for (uint32_t i = 0U; i < device->tile_buffer_state.buffer_count; i++) {

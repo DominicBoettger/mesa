@@ -218,6 +218,17 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    if (!mem)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   if (device->ws->is_volcanic) {
+      mem->deferred_node = vk_zalloc(&device->vk.alloc,
+                                     sizeof(*mem->deferred_node),
+                                     8U,
+                                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!mem->deferred_node) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto err_vk_device_memory_destroy;
+      }
+   }
+
    vk_foreach_struct_const (sType, ext, pAllocateInfo->pNext) {
       switch ((unsigned)sType) {
       case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
@@ -326,6 +337,11 @@ err_vk_device_memory_destroy:
                                 VK_OBJECT_TYPE_DEVICE_MEMORY,
                                 (uintptr_t)mem, mem_type->heapIndex);
 
+   if (mem->deferred_node) {
+      vk_free(&device->vk.alloc, mem->deferred_node);
+      mem->deferred_node = NULL;
+   }
+
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
 
    return result;
@@ -391,23 +407,24 @@ void pvr_FreeMemory(VkDevice _device,
                                 VK_OBJECT_TYPE_DEVICE_MEMORY,
                                 (uintptr_t)mem, mem_type->heapIndex);
 
-   if (unlikely(p_atomic_read(&device->volcanic_unquiesced_loss))) {
-      struct pvr_volcanic_deferred_mem_bo *deferred =
-         vk_zalloc(&device->vk.alloc,
-                   sizeof(*deferred),
-                   8U,
-                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-      if (deferred) {
-         deferred->bo = mem->bo;
-         deferred->host_mapped = mem->host_mapped;
-         simple_mtx_lock(&device->rs_mtx);
-         list_addtail(&deferred->link, &device->volcanic_deferred_mem_bos);
-         simple_mtx_unlock(&device->rs_mtx);
-      } else {
-         mesa_loge("deferring device memory free OOM during unquiesced loss");
-      }
+   if (unlikely(device->ws->is_volcanic &&
+                (p_atomic_read(&device->volcanic_unquiesced_loss) ||
+                 vk_device_is_lost_no_report(&device->vk)))) {
+      struct pvr_volcanic_deferred_mem_bo *deferred = mem->deferred_node;
+      assert(deferred);
+      mem->deferred_node = NULL;
+      deferred->bo = mem->bo;
+      deferred->host_mapped = mem->host_mapped;
+      simple_mtx_lock(&device->rs_mtx);
+      list_addtail(&deferred->link, &device->volcanic_deferred_mem_bos);
+      simple_mtx_unlock(&device->rs_mtx);
       vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
       return;
+   }
+
+   if (mem->deferred_node) {
+      vk_free(&device->vk.alloc, mem->deferred_node);
+      mem->deferred_node = NULL;
    }
 
    /* From the Vulkan spec (§11.2.13. Freeing Device Memory):
@@ -585,20 +602,12 @@ err_out:
 
 void pvr_unbind_memory(struct pvr_device *device, struct pvr_winsys_vma *vma)
 {
-   if (unlikely(p_atomic_read(&device->volcanic_unquiesced_loss))) {
-      struct pvr_volcanic_deferred_vma *deferred =
-         vk_zalloc(&device->vk.alloc,
-                   sizeof(*deferred),
-                   8U,
-                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-      if (deferred) {
-         deferred->vma = vma;
-         simple_mtx_lock(&device->rs_mtx);
-         list_addtail(&deferred->link, &device->volcanic_deferred_vmas);
-         simple_mtx_unlock(&device->rs_mtx);
-      } else {
-         mesa_loge("deferring VMA unbind OOM during unquiesced loss");
-      }
+   if (unlikely(device->ws->is_volcanic &&
+                (p_atomic_read(&device->volcanic_unquiesced_loss) ||
+                 vk_device_is_lost_no_report(&device->vk)))) {
+      simple_mtx_lock(&device->rs_mtx);
+      list_addtail(&vma->deferred_link, &device->volcanic_deferred_vmas);
+      simple_mtx_unlock(&device->rs_mtx);
       return;
    }
 
