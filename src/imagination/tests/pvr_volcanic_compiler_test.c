@@ -4572,13 +4572,13 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
       }
    }
 
-   /* 3. Fail-closed check: [OPEN] BIT cnt_op (bit_count -> PCO_OP_CBS) must
-    *    cleanly return PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA with 0 bytes.
+   /* 3. nir_op_bit_count lowers in NIR to verified Volcanic integer ALU ops
+    *    via lower_bit_count = true rather than failing closed on PCO_OP_CBS.
     */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      pco_ctx_nir_options(volcanic_ctx),
-                                                     "volcanic_fail_closed_cbs");
+                                                     "volcanic_lower_bit_count");
       b.shader->info.internal = false;
       b.shader->info.workgroup_size[0] = 128;
       b.shader->info.workgroup_size[1] = 1;
@@ -4591,8 +4591,8 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
 
       pco_data data = { 0 };
       pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
-      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA);
-      assert(pco_shader_binary_size(shader) == 0U);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      assert(pco_shader_binary_size(shader) > 0U);
       ralloc_free(b.shader);
    }
 
