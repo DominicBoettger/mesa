@@ -1046,29 +1046,71 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs, 
    uint32_t num_fds = 0;
    struct tu_queue *queue = NULL;
    struct kgsl_syncobj *sync = NULL;
-
-   /* Simple case, we already have a signal one */
-   kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_SIGNALED)
-      return VK_SUCCESS;
-
-   kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_FD)
-      num_fds++;
-
-   /* If we have TS from different queues we cannot compare them and would
-    * have to convert them into FDs
-    */
    bool convert_ts_to_fd = false;
-   kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_TS) {
-      if (queue != NULL && sync->queue != queue) {
-         convert_ts_to_fd = true;
-         break;
-      }
-      queue = sync->queue;
-   }
 
-   /* If we have no FD nor TS syncobjs then we can return immediately */
-   if (num_fds == 0 && queue == NULL)
-      return VK_TIMEOUT;
+   for (;;) {
+      num_fds = 0;
+      queue = NULL;
+      sync = NULL;
+      convert_ts_to_fd = false;
+
+      /* Simple case, we already have a signal one */
+      kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_SIGNALED)
+         return VK_SUCCESS;
+
+      kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_FD)
+         num_fds++;
+
+      /* If we have TS from different queues we cannot compare them and would
+       * have to convert them into FDs
+       */
+      kgsl_syncobj_foreach_state(syncobjs, KGSL_SYNCOBJ_STATE_TS) {
+         if (queue != NULL && sync->queue != queue) {
+            convert_ts_to_fd = true;
+            break;
+         }
+         queue = sync->queue;
+      }
+
+      if (num_fds > 0 || queue != NULL)
+         break;
+
+      if (abs_timeout_ns == 0)
+         return VK_TIMEOUT;
+
+      pthread_mutex_lock(&device->submit_mutex);
+      struct timespec abstime;
+      timespec_from_nsec(&abstime, abs_timeout_ns);
+
+      bool resolved = false;
+      for (uint32_t i = 0; i < count && (sync = syncobjs[i]); i++) {
+         if (sync->state != KGSL_SYNCOBJ_STATE_UNSIGNALED) {
+            resolved = true;
+            break;
+         }
+      }
+      if (resolved) {
+         pthread_mutex_unlock(&device->submit_mutex);
+         continue;
+      }
+
+      int ret;
+      if (abs_timeout_ns == UINT64_MAX) {
+         ret = pthread_cond_wait(&device->timeline_cond,
+                                 &device->submit_mutex);
+      } else {
+         ret = pthread_cond_timedwait(&device->timeline_cond,
+                                      &device->submit_mutex, &abstime);
+      }
+      pthread_mutex_unlock(&device->submit_mutex);
+      if (ret != 0) {
+         if (ret == ETIMEDOUT)
+            return VK_TIMEOUT;
+
+         return vk_errorf(device, VK_ERROR_UNKNOWN,
+                          "KGSL pending sync wait failed: %s", strerror(ret));
+      }
+   }
 
    VkResult result = VK_TIMEOUT;
 
@@ -1419,7 +1461,8 @@ const struct vk_sync_type vk_kgsl_sync_type = {
                 VK_SYNC_FEATURE_CPU_WAIT |
                 VK_SYNC_FEATURE_CPU_RESET |
                 VK_SYNC_FEATURE_WAIT_ANY |
-                VK_SYNC_FEATURE_WAIT_PENDING),
+                VK_SYNC_FEATURE_WAIT_PENDING |
+                VK_SYNC_FEATURE_SLICED_WAIT),
    .init = vk_kgsl_sync_init,
    .finish = vk_kgsl_sync_finish,
    .reset = vk_kgsl_sync_reset,

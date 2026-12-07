@@ -125,7 +125,7 @@ static inline int pvr_sync_fd_check_status(int fd)
    do {
       ret = ioctl(fd, PVR_SYNC_IOC_FILE_INFO, &info);
    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
-   if (ret == 0 && info.status < 0) {
+   if (ret < 0 || info.status < 0) {
       errno = EIO;
       return -1;
    }

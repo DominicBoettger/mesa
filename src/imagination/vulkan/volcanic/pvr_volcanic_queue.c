@@ -541,6 +541,7 @@ pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
    struct list_head to_retire;
    struct list_head to_destroy;
    struct pvr_volcanic_shmem_slot *chosen = NULL;
+   bool fence_error = false;
 
    list_inithead(&to_retire);
    list_inithead(&to_destroy);
@@ -556,8 +557,11 @@ pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
             if (poll_ret <= 0) {
                if (poll_ret == 0)
                   break;
+               close(slot->sync_fd);
+               slot->sync_fd = -1;
                list_del(&slot->link);
                list_addtail(&slot->link, &device->compute_shmem_pinned_slots);
+               fence_error = true;
                break;
             }
             close(slot->sync_fd);
@@ -584,6 +588,12 @@ pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
       list_del(&slot->link);
       list_addtail(&slot->link, &device->compute_shmem_idle_slots);
       device->compute_shmem_idle_count++;
+   }
+
+   if (fence_error) {
+      simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+      return vk_device_set_lost(&device->vk,
+                                "compute shared-memory slot fence error");
    }
 
    list_for_each_entry (struct pvr_volcanic_shmem_slot,
@@ -1795,8 +1805,8 @@ static void pvr_volcanic_retain_cmd_bo_batch(
    simple_mtx_unlock(&device->rs_mtx);
 }
 
-static void pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
-                                                 struct pvr_queue *queue)
+static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
+                                                     struct pvr_queue *queue)
 {
    list_for_each_entry_safe (struct pvr_volcanic_deferred_bo_batch,
                              batch,
@@ -1821,11 +1831,14 @@ static void pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
          simple_mtx_lock(&device->rs_mtx);
          list_addtail(&batch->link, &device->volcanic_deferred_bo_batches);
          simple_mtx_unlock(&device->rs_mtx);
-         break;
+         return vk_device_set_lost(&device->vk,
+                                   "inflight command batch fence error");
       }
 
       pvr_volcanic_free_cmd_bo_batch(device, batch);
    }
+
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -1991,7 +2004,9 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    const bool has_detached_wait_payload = submit->_has_detached_wait_payload;
    VkResult result = VK_SUCCESS;
 
-   pvr_volcanic_retire_queue_bo_batches(device, queue);
+   result = pvr_volcanic_retire_queue_bo_batches(device, queue);
+   if (result != VK_SUCCESS)
+      goto out;
 
    result = pvr_volcanic_alloc_submit_bo_batch(device, submit, &submit_batch);
    if (result != VK_SUCCESS)

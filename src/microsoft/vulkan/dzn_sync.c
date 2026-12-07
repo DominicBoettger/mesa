@@ -25,6 +25,7 @@
 
 #include "vk_alloc.h"
 #include "vk_debug_report.h"
+#include "vk_device.h"
 #include "vk_util.h"
 
 #include "util/macros.h"
@@ -170,36 +171,68 @@ dzn_sync_wait(struct vk_device *device,
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   static const uint64_t poll_interval_ns = 10ULL * 1000ULL * 1000ULL;
+   VkResult ret = VK_SUCCESS;
+
+   for (;;) {
+      if (vk_device_is_lost_no_report(device)) {
+         ret = VK_ERROR_DEVICE_LOST;
+         break;
+      }
+
 #ifdef _WIN32
-   DWORD timeout_ms;
-   static const DWORD timeout_infinite = INFINITE;
+      DWORD timeout_ms;
+      static const DWORD timeout_slice_ms = 10;
 #else
-   int timeout_ms;
-   static const int timeout_infinite = -1;
+      int timeout_ms;
+      static const int timeout_slice_ms = 10;
 #endif
 
-   if (abs_timeout_ns == OS_TIMEOUT_INFINITE) {
-      timeout_ms = timeout_infinite;
-   } else {
-      uint64_t cur_time = os_time_get_nano();
-      uint64_t rel_timeout_ns =
-         abs_timeout_ns > cur_time ? abs_timeout_ns - cur_time : 0;
+      if (abs_timeout_ns == OS_TIMEOUT_INFINITE) {
+         timeout_ms = timeout_slice_ms;
+      } else {
+         uint64_t cur_time = os_time_get_nano();
+         uint64_t rel_timeout_ns =
+            abs_timeout_ns > cur_time ? abs_timeout_ns - cur_time : 0;
+         uint64_t slice_ns = MIN2(rel_timeout_ns, poll_interval_ns);
 
-      timeout_ms = (rel_timeout_ns / 1000000) + (rel_timeout_ns % 1000000 ? 1 : 0);
+         timeout_ms = (slice_ns / 1000000) + (slice_ns % 1000000 ? 1 : 0);
+      }
+
+#ifdef _WIN32
+      DWORD res = WaitForSingleObject(event, timeout_ms);
+      if (res == WAIT_OBJECT_0) {
+         ret = vk_device_is_lost_no_report(device) ?
+            VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+         break;
+      } else if (res != WAIT_TIMEOUT) {
+         ret = vk_error(device, VK_ERROR_UNKNOWN);
+         break;
+      }
+#else
+      if (sync_wait(event_fd, timeout_ms) == 0) {
+         ret = vk_device_is_lost_no_report(device) ?
+            VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+         break;
+      }
+#endif
+
+      if (vk_device_is_lost_no_report(device)) {
+         ret = VK_ERROR_DEVICE_LOST;
+         break;
+      }
+
+      if (abs_timeout_ns == 0 ||
+          (abs_timeout_ns != OS_TIMEOUT_INFINITE &&
+           os_time_get_nano() >= abs_timeout_ns)) {
+         ret = VK_TIMEOUT;
+         break;
+      }
    }
 
 #ifdef _WIN32
-   DWORD res =
-      WaitForSingleObject(event, timeout_ms);
-
    CloseHandle(event);
-   VkResult ret = VK_SUCCESS;
-   if (res == WAIT_TIMEOUT)
-      ret = VK_TIMEOUT;
-   else if (res != WAIT_OBJECT_0)
-      ret = vk_error(device, VK_ERROR_UNKNOWN);
 #else
-   VkResult ret = sync_wait(event_fd, timeout_ms) != 0 ? VK_TIMEOUT : VK_SUCCESS;
    close(event_fd);
 #endif
 

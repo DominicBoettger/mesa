@@ -37,6 +37,7 @@
 #include "util/os_file.h"
 #include "util/timespec.h"
 #include "vk_alloc.h"
+#include "vk_device.h"
 #include "vk_log.h"
 #include "vk_sync.h"
 #include "vk_util.h"
@@ -156,7 +157,8 @@ static int pvr_sync_fd_wait_until(int fd, uint64_t abs_timeout_ns)
 
 /* pvr_srv_sync can have pending state, which means they would need spin waits
  */
-static VkResult pvr_srv_sync_get_status(struct vk_sync *wait,
+static VkResult pvr_srv_sync_get_status(struct vk_device *device,
+                                        struct vk_sync *wait,
                                         uint64_t abs_timeout_ns)
 {
    struct pvr_srv_sync *srv_sync = to_srv_sync(wait);
@@ -175,15 +177,21 @@ static VkResult pvr_srv_sync_get_status(struct vk_sync *wait,
       const int poll_ret = pvr_sync_fd_poll_ready(srv_sync->fd);
       if (poll_ret == 0)
          return VK_TIMEOUT;
-      if (poll_ret < 0)
-         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+      if (poll_ret < 0) {
+         return vk_device_set_lost(device,
+                                   "PVR Services sync poll failed (%d)",
+                                   errno);
+      }
    } else if (pvr_sync_fd_wait_until(srv_sync->fd, abs_timeout_ns)) {
-      if (errno == ETIME)
+      if (errno == ETIME) {
          return VK_TIMEOUT;
-      else if (errno == ENOMEM)
-         return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-      else
-         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+      } else if (errno == ENOMEM) {
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else {
+         return vk_device_set_lost(device,
+                                   "PVR Services sync wait failed (%d)",
+                                   errno);
+      }
    }
 
    pvr_set_sync_state(srv_sync, true);
@@ -207,7 +215,8 @@ static VkResult pvr_srv_sync_wait_many(struct vk_device *device,
 
       for (uint32_t i = 0; i < wait_count; i++) {
          VkResult result =
-            pvr_srv_sync_get_status(waits[i].sync,
+            pvr_srv_sync_get_status(device,
+                                    waits[i].sync,
                                     wait_any ? 0 : abs_timeout_ns);
 
          if (result != VK_TIMEOUT && (wait_any || result != VK_SUCCESS))

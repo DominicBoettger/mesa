@@ -762,7 +762,17 @@ vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out)
    mtx_lock(&queue->submit.mutex);
 
    uint32_t submit_count = 0;
+   if (vk_device_is_lost_no_report(queue->base.device)) {
+      result = VK_ERROR_DEVICE_LOST;
+      goto done;
+   }
+
    while (!list_is_empty(&queue->submit.submits)) {
+      if (vk_device_is_lost_no_report(queue->base.device)) {
+         result = VK_ERROR_DEVICE_LOST;
+         goto done;
+      }
+
       struct vk_queue_submit *submit =
          list_first_entry(&queue->submit.submits,
                           struct vk_queue_submit, link);
