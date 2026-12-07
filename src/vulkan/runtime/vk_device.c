@@ -374,6 +374,7 @@ vk_device_flush(struct vk_device *device)
    if (device->submit_mode != VK_QUEUE_SUBMIT_MODE_DEFERRED)
       return VK_SUCCESS;
 
+   uint32_t seq = p_atomic_read(&device->deferred_flush_seq);
    bool progress;
    do {
       progress = false;
@@ -386,6 +387,12 @@ vk_device_flush(struct vk_device *device)
 
          if (queue_submit_count)
             progress = true;
+      }
+
+      uint32_t new_seq = p_atomic_read(&device->deferred_flush_seq);
+      if (new_seq != seq) {
+         seq = new_seq;
+         progress = true;
       }
    } while (progress);
 

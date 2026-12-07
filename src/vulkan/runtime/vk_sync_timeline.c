@@ -526,7 +526,7 @@ vk_sync_timeline_wait_locked(struct vk_device *device,
          return VK_ERROR_DEVICE_LOST;
 
       uint64_t step_deadline = abs_timeout_ns;
-      if ((wait_flags & VK_SYNC_WAIT_PENDING) && abs_timeout_ns > 0) {
+      if (abs_timeout_ns > 0) {
          const uint64_t slice_deadline =
             (uint64_t)os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL);
          if (slice_deadline < step_deadline)
