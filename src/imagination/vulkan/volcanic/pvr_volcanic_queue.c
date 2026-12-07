@@ -1768,7 +1768,7 @@ static uint64_t
 pvr_volcanic_get_max_abs_timeout_ns(void)
 {
    static int max_timeout_ms = -1;
-   int val = p_atomic_read_relaxed(&max_timeout_ms);
+   int val = p_atomic_read(&max_timeout_ms);
    if (val < 0) {
       val = (int)debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
       if (val < 0)
@@ -2129,8 +2129,7 @@ PVR_PER_ARCH(QueueSubmit2)(VkQueue _queue,
    struct pvr_volcanic_submit_scope *prev_scope = pvr_volcanic_submit_scope_tls;
    pvr_volcanic_submit_scope_tls = &scope;
 
-   if (queue->device->vk.submit_mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
-       submitCount > 1U) {
+   if (submitCount > 1U) {
       bool any_submitted = false;
       for (uint32_t i = 0U; i < submitCount; i++) {
          const bool is_last = (i == submitCount - 1U);

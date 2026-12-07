@@ -32,7 +32,7 @@ static uint64_t
 vk_queue_get_max_abs_timeout_ns(void)
 {
    static int max_timeout_ms = -1;
-   int val = p_atomic_read_relaxed(&max_timeout_ms);
+   int val = p_atomic_read(&max_timeout_ms);
    if (val < 0) {
       val = (int)debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
       if (val < 0)
