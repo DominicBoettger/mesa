@@ -43,6 +43,7 @@ struct pvr_volcanic_compute_ctx {
 
 struct pvr_volcanic_deferred_bo_batch {
    struct list_head link;
+   int sync_fd;
    uint32_t count;
    struct pvr_bo *bos[];
 };
@@ -613,6 +614,7 @@ struct pvr_volcanic_cmd_buffer {
    struct list_head sub_cmds;
    struct list_head bo_list;
    struct list_head suballoc_bo_list;
+   struct util_dynarray compute_pipeline_bos;
    struct pvr_volcanic_upload_chunk shared_regs_upload;
    struct pvr_volcanic_upload_chunk shared_pds_upload;
    struct pvr_volcanic_upload_chunk general_uncached_upload;

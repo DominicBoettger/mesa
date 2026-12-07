@@ -29,6 +29,7 @@
 #include <vulkan/vulkan.h>
 
 #include "pvr_device.h"
+#include "pvr_macros.h"
 #include "pvr_srv.h"
 #include "pvr_srv_sync.h"
 #include "util/libsync.h"
@@ -136,7 +137,14 @@ static VkResult pvr_srv_sync_get_status(struct vk_sync *wait,
    if (srv_sync->fd == -1)
       return VK_TIMEOUT;
 
-   if (sync_wait(srv_sync->fd, pvr_get_relative_time_ms(abs_timeout_ns))) {
+   const int timeout_ms = pvr_get_relative_time_ms(abs_timeout_ns);
+   if (timeout_ms == 0) {
+      const int poll_ret = pvr_sync_fd_poll_ready(srv_sync->fd);
+      if (poll_ret == 0)
+         return VK_TIMEOUT;
+      if (poll_ret < 0)
+         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+   } else if (sync_wait(srv_sync->fd, timeout_ms)) {
       if (errno == ETIME)
          return VK_TIMEOUT;
       else if (errno == ENOMEM)

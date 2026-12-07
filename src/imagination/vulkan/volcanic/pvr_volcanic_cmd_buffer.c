@@ -352,6 +352,32 @@ VkResult PVR_PER_ARCH(csb_emit_terminate)(struct pvr_csb *csb)
    return pvr_csb_get_status(csb);
 }
 
+static void
+pvr_volcanic_cmd_record_compute_bo(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                   struct pvr_bo *bo)
+{
+   if (!bo)
+      return;
+
+   util_dynarray_foreach (&cmd_buffer->compute_pipeline_bos,
+                          struct pvr_bo *,
+                          entry) {
+      if (*entry == bo)
+         return;
+   }
+
+   struct pvr_bo **slot =
+      util_dynarray_grow(&cmd_buffer->compute_pipeline_bos,
+                         struct pvr_bo *,
+                         1U);
+   if (!slot) {
+      cmd_buffer->status =
+         vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   *slot = bo;
+}
+
 static void *
 pvr_volcanic_alloc_upload_aligned(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                   struct pvr_volcanic_upload_chunk *chunk,
@@ -550,6 +576,7 @@ void pvr_volcanic_cmd_buffer_reset_state(
    memset(cmd_buffer->draw.gfx_desc_sets, 0, sizeof(cmd_buffer->draw.gfx_desc_sets));
    memset(&cmd_buffer->xfb, 0, sizeof(cmd_buffer->xfb));
    util_dynarray_fini(&cmd_buffer->xfb_counter_writes);
+   util_dynarray_fini(&cmd_buffer->compute_pipeline_bos);
    cmd_buffer->draw.index_buffer = NULL;
    cmd_buffer->draw.index_buffer_va = PVR_DEV_ADDR_INVALID;
    cmd_buffer->draw.index_buffer_size = 0U;
@@ -870,6 +897,7 @@ VkResult PVR_PER_ARCH(AllocateCommandBuffers)(
       list_inithead(&cmd_buffer->sub_cmds);
       list_inithead(&cmd_buffer->bo_list);
       list_inithead(&cmd_buffer->suballoc_bo_list);
+      cmd_buffer->compute_pipeline_bos = UTIL_DYNARRAY_INIT;
       pvr_volcanic_cmd_buffer_reset_state(cmd_buffer);
 
       pCommandBuffers[i] = pvr_volcanic_cmd_buffer_to_handle(cmd_buffer);
@@ -1875,6 +1903,17 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    const bool has_real_pds =
       pipeline && pipeline->binary_encoded &&
       pipeline->compute.pds_primary.pvr_bo != NULL;
+
+   if (has_real_pds) {
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer, pipeline->compute.pds_primary.pvr_bo->bo);
+      if (pipeline->compute.shader_bo) {
+         pvr_volcanic_cmd_record_compute_bo(cmd_buffer,
+                                            pipeline->compute.shader_bo->bo);
+      }
+      if (cmd_buffer->status != VK_SUCCESS)
+         return;
+   }
 
    bool emitted_shared_load = false;
    if (has_real_pds) {
