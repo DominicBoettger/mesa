@@ -97,6 +97,9 @@ struct pvr_device {
    struct pvr_bo *compute_local_mem_spill_bo;
    struct pvr_bo *compute_global_shmem_bo;
    size_t compute_global_shmem_size;
+   simple_mtx_t compute_global_shmem_sync_mtx;
+   struct vk_sync *compute_global_shmem_sync;
+   struct pvr_queue *compute_global_shmem_last_queue;
    bool compute_spill_debug_pending;
    struct {
       struct vk_device_dispatch_table command_dispatch;

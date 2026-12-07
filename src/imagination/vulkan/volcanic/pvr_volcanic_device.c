@@ -756,6 +756,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    simple_mtx_init(&device->tile_buffer_state.mtx, mtx_plain);
    simple_mtx_init(&device->rs_mtx, mtx_plain);
+   simple_mtx_init(&device->compute_global_shmem_sync_mtx, mtx_plain);
+   device->compute_global_shmem_sync = NULL;
+   device->compute_global_shmem_last_queue = NULL;
    simple_mtx_init(&device->volcanic_rt_cache.mtx, mtx_plain);
    device->volcanic_rt_cache.count = 0U;
    list_inithead(&device->render_states);
@@ -773,6 +776,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 err_free_list_destroy:
    pvr_volcanic_rt_cache_fini(device);
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
+   simple_mtx_destroy(&device->compute_global_shmem_sync_mtx);
    simple_mtx_destroy(&device->rs_mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
    pvr_free_list_destroy(device->global_free_list);
@@ -811,6 +815,12 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_device_free_tile_buffer_state(device);
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
+   if (device->compute_global_shmem_sync) {
+      vk_sync_destroy(&device->vk, device->compute_global_shmem_sync);
+      device->compute_global_shmem_sync = NULL;
+   }
+   device->compute_global_shmem_last_queue = NULL;
+   simple_mtx_destroy(&device->compute_global_shmem_sync_mtx);
    simple_mtx_destroy(&device->rs_mtx);
 
    pvr_free_list_destroy(device->global_free_list);

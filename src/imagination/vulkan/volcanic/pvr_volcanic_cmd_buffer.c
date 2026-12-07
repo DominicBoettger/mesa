@@ -1138,7 +1138,8 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    (void)pDependencyInfo;
    if (sub_cmd) {
       sub_cmd->uses_barrier = true;
-      if (device->volcanic.split_barrier_subcmd) {
+      if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+          device->volcanic.split_barrier_subcmd) {
          pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
       } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
                  (mode >= PVR_VOLCANIC_CDM_FENCE_TIER2A ||
@@ -1479,23 +1480,45 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    if (need_global_shmem) {
       const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+      const uint32_t cdm_csf =
+         PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
       const uint32_t num_clusters =
          MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
-      /* Volcanic global_shmem indexes workgroups by SR[9] * 128 + SR[56]
-       * (cluster_id * 128 + per-WG local_addr_inst), matching coeff_usc spill.
-       * Reuse a single device-wide BO across serialized CDM dispatches so
-       * multi-hundred-dispatch compute workloads do not allocate a fresh
-       * multi-MiB GEM BO on every vkCmdDispatch.
-       */
-      const uint32_t concurrent_wgs = num_clusters * 128U;
-      const size_t shmem_total =
-         (size_t)concurrent_wgs * ALIGN_POT(pipeline->compute.shared_size, 16U);
+      const uint32_t max_instances = pipeline->compute.max_instances;
+      const uint64_t wg_invocations =
+         (uint64_t)pipeline->compute.workgroup_size[0] *
+         (uint64_t)pipeline->compute.workgroup_size[1] *
+         (uint64_t)pipeline->compute.workgroup_size[2];
+      const uint32_t aligned_shared = ALIGN_POT(pipeline->compute.shared_size, 16U);
+      const bool csf4_multislot =
+         cdm_csf < 5U &&
+         (wg_invocations == 0U || wg_invocations > max_instances);
+      size_t shmem_total;
+      if (csf4_multislot) {
+         const uint64_t total_wgs = (uint64_t)groupCountX *
+                                    (uint64_t)groupCountY *
+                                    (uint64_t)groupCountZ;
+         if (total_wgs > UINT32_MAX / aligned_shared) {
+            cmd_buffer->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            return cmd_buffer->status;
+         }
+         shmem_total = (size_t)(total_wgs * aligned_shared);
+      } else {
+         /* Volcanic single-slot global_shmem indexes workgroups by
+          * SR[9] * 128 + SR[11/56]. Reuse a single device-wide BO across
+          * serialized dispatches so compute workloads do not allocate a
+          * multi-MiB GEM BO on every vkCmdDispatch.
+          */
+         const uint32_t concurrent_wgs = num_clusters * 128U;
+         shmem_total = (size_t)concurrent_wgs * aligned_shared;
+      }
       struct pvr_bo *shmem_bo = NULL;
 
       simple_mtx_lock(&device->rs_mtx);
       if (!device->compute_global_shmem_bo) {
+         const uint32_t default_wgs = num_clusters * 128U;
          const size_t alloc_size =
-            MAX2(shmem_total, (size_t)concurrent_wgs * (32U * 1024U));
+            MAX2(shmem_total, (size_t)default_wgs * (32U * 1024U));
          VkResult alloc_res = pvr_bo_alloc(device,
                                            device->heaps.general_heap,
                                            alloc_size,
@@ -1508,6 +1531,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       if (device->compute_global_shmem_bo &&
           shmem_total <= device->compute_global_shmem_size) {
          shmem_bo = device->compute_global_shmem_bo;
+         sub_cmd->uses_device_global_shmem = true;
       }
       simple_mtx_unlock(&device->rs_mtx);
 
@@ -1911,13 +1935,19 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    const uint32_t wg_y = pipeline ? pipeline->compute.workgroup_size[1] : 1U;
    const uint32_t wg_z = pipeline ? pipeline->compute.workgroup_size[2] : 1U;
    const uint32_t wg_invocations = wg_x * wg_y * wg_z;
+   const uint32_t cdm_csf =
+      PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
    /* Volcanic CDM requires KERNEL0.wg_mode=1 (BIT(20)) for 128-invocation
     * workgroups, multi-slot workgroups that are exact multiples of 128, and
-    * any workgroup using barriers (even when wg_invocations < 128).
+    * any workgroup using barriers (even when wg_invocations < 128). On CSF4
+    * global_shmem shaders, keep wg_mode=1 so short workgroups (< 128) occupy
+    * one slot each instead of sharing a USC slot ID (SR[11]).
     */
    const uint32_t wg_mode =
       ((wg_invocations >= 128U && (wg_invocations % 128U) == 0U) ||
-       (pipeline && pipeline->compute.uses_barriers))
+       (pipeline && pipeline->compute.uses_barriers) ||
+       (cdm_csf < 5U && pipeline && pipeline->compute.global_shmem &&
+        pipeline->compute.shared_size > 0U))
          ? 1U
          : 0U;
 
@@ -1931,28 +1961,16 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                                mode == PVR_VOLCANIC_CDM_FENCE_TIER3_PDS;
       sd_type = wait_on_pds ? VOLCANIC_CDMCTRL_SD_TYPE_PDS : VOLCANIC_CDMCTRL_SD_TYPE_USC;
    }
-   const uint32_t cdm_csf =
-      PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
    const uint32_t max_instances =
       pipeline ? pipeline->compute.max_instances
                : volcanic_get_max_instances_per_task(dev_info);
    /* KERNEL8.usc_common_size counts 16-dword (64-byte) Common Store units,
     * matching shared_load (DIV_ROUND_UP(sh_dwords, 16U)). A nonzero size
     * also enables the coefficient update task used for WorkGroupID.
-    *
-    * On CSF4, multi-slot global_shmem shaders index by cluster only (SR[9]),
-    * so starve Common Store to keep at most one workgroup resident per cluster.
     */
-   uint32_t usc_common_size = MAX2(
+   const uint32_t usc_common_size = MAX2(
       DIV_ROUND_UP(local_mem_bytes, 64U),
       (pipeline && pipeline->compute.has_workgroup_id) ? 1U : 0U);
-   if (cdm_csf < 5U && pipeline && pipeline->compute.global_shmem &&
-       pipeline->compute.shared_size > 0U && wg_invocations > max_instances) {
-      const uint32_t starve_dwords =
-         (uint32_t)MIN2(cmd_buffer->device->pdevice->dev_runtime_info.max_coeffs,
-                        (uint64_t)2047U * 16U);
-      usc_common_size = MAX2(usc_common_size, DIV_ROUND_UP(starve_dwords, 16U));
-   }
    struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
       .indirect_present = false,

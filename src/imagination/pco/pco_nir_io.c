@@ -889,6 +889,7 @@ bool pco_nir_forward_lane_loads(nir_shader *shader)
 struct shared_io_global_ctx {
    unsigned usc_slots;
    unsigned max_instances;
+   bool multislot_wg_id;
 };
 
 static bool lower_shared_io_to_global(nir_builder *b,
@@ -921,29 +922,44 @@ static bool lower_shared_io_to_global(nir_builder *b,
    }
 
    struct shader_info *info = &b->shader->info;
-   unsigned local_size = info->workgroup_size[0] *
-                         info->workgroup_size[1] *
-                         info->workgroup_size[2];
-
    const struct shared_io_global_ctx *ctx = cb_data;
    unsigned usc_slots = ctx->usc_slots;
    assert(usc_slots);
    assert(ctx->max_instances);
 
+   uint64_t local_size = (uint64_t)info->workgroup_size[0] *
+                         (uint64_t)info->workgroup_size[1] *
+                         (uint64_t)info->workgroup_size[2];
+   const bool single_slot =
+      !info->workgroup_size_variable && local_size > 0U &&
+      local_size <= ctx->max_instances;
+
    b->cursor = nir_before_instr(&intr->instr);
 
-   /* If each wg fits inside a slot, then we run one wg per _slot_, so:
+   /* Single-slot workgroups stay isolated per hardware slot:
     *
     * wg_idx = (cluster_num * slots_per_cluster) + slot_num
     *
-    * otherwise if > 1 slot is required, we run one wg per _cluster_:
-    *
-    * wg_idx = cluster_num
+    * Multi-slot workgroups either index by linear WorkGroupID (CSF4, where
+    * SR[56] reads 0 across waves of a workgroup) or per cluster on Rogue.
     */
-   nir_def *wg_idx = nir_load_cluster_num_pco(b);
-   if (local_size <= ctx->max_instances) {
+   nir_def *wg_idx;
+   if (single_slot) {
+      wg_idx = nir_load_cluster_num_pco(b);
       wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
       wg_idx = nir_iadd(b, wg_idx, nir_load_slot_num_pco(b));
+   } else if (ctx->multislot_wg_id) {
+      nir_def *wg_id = nir_load_workgroup_id(b);
+      nir_def *num_wgs = nir_load_num_workgroups(b);
+      nir_def *wg_x = nir_channel(b, wg_id, 0);
+      nir_def *wg_y = nir_channel(b, wg_id, 1);
+      nir_def *wg_z = nir_channel(b, wg_id, 2);
+      nir_def *nwg_x = nir_channel(b, num_wgs, 0);
+      nir_def *nwg_y = nir_channel(b, num_wgs, 1);
+      wg_idx = nir_iadd(b, nir_imul(b, wg_z, nwg_y), wg_y);
+      wg_idx = nir_iadd(b, nir_imul(b, wg_idx, nwg_x), wg_x);
+   } else {
+      wg_idx = nir_load_cluster_num_pco(b);
    }
 
    nir_src *offset_src = nir_get_io_offset_src(intr);
@@ -1028,17 +1044,24 @@ static bool lower_shared_io_to_global(nir_builder *b,
 
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
                                        unsigned usc_slots,
-                                       unsigned max_instances)
+                                       unsigned max_instances,
+                                       bool multislot_wg_id)
 {
    struct shared_io_global_ctx ctx = {
       .usc_slots = usc_slots,
       .max_instances = max_instances,
+      .multislot_wg_id = multislot_wg_id,
    };
 
-   return nir_shader_intrinsics_pass(shader,
-                                     lower_shared_io_to_global,
-                                     nir_metadata_control_flow,
-                                     &ctx);
+   bool progress = nir_shader_intrinsics_pass(shader,
+                                              lower_shared_io_to_global,
+                                              nir_metadata_control_flow,
+                                              &ctx);
+   if (progress && multislot_wg_id) {
+      nir_shader_gather_info(shader, nir_shader_get_entrypoint(shader));
+   }
+
+   return progress;
 }
 
 /**

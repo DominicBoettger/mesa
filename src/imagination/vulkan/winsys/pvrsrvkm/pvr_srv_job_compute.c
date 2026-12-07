@@ -122,6 +122,8 @@ VkResult pvr_srv_winsys_compute_ctx_create(
    if (!srv_ctx)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   srv_ctx->last_submit_sync_fd = -1;
+
    result = pvr_srv_create_timeline(ws->render_fd, &srv_ctx->timeline);
    if (result != VK_SUCCESS)
       goto err_free_srv_ctx;
@@ -259,6 +261,10 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
       to_pvr_srv_winsys_compute_ctx(ctx);
 
    pvr_srv_rgx_destroy_compute_context(srv_ws->base.render_fd, srv_ctx->handle);
+   if (srv_ctx->last_submit_sync_fd >= 0) {
+      close(srv_ctx->last_submit_sync_fd);
+      srv_ctx->last_submit_sync_fd = -1;
+   }
    if (srv_ctx->cb_queue_bo && srv_ctx->cb_queue_bo->map)
       pvr_srv_winsys_buffer_unmap(srv_ctx->cb_queue_bo, false);
    if (srv_ctx->cb_queue_vma && srv_ctx->cb_queue_vma->bo)
@@ -277,8 +283,8 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
    const struct pvr_device_info *dev_info,
    struct vk_sync *signal_sync)
 {
-   const struct pvr_srv_winsys_compute_ctx *srv_ctx =
-      to_pvr_srv_winsys_compute_ctx(ctx);
+   struct pvr_srv_winsys_compute_ctx *srv_ctx =
+      (struct pvr_srv_winsys_compute_ctx *)to_pvr_srv_winsys_compute_ctx(ctx);
    const struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ctx->ws);
    const uint8_t *stream = submit_info->fw_stream;
    struct pvr_volcanic_fwif_cmd_cdm cmd = { 0 };
@@ -294,7 +300,6 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
    uint32_t cmd_sz;
    int in_fd = -1;
    int fence = -1;
-   bool wait_drained = false;
    VkResult result;
 
    STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cdm_regs) == 56);
@@ -327,18 +332,16 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
 
    if (pvr_volcanic_uses_umq(dev_info)) {
       /* srv_ctx->cb_queue_bo is shared across submits on this UMQ compute
-       * context; drain any prior in-flight dependency before resetting slots.
+       * context; wait for the prior kick on this context before resetting slots.
        */
-      if (submit_info->wait) {
-         struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);
-         if (srv_wait_sync->fd >= 0) {
-            if (sync_wait(srv_wait_sync->fd, -1)) {
-               if (errno == ENOMEM)
-                  return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-               return vk_error(NULL, VK_ERROR_DEVICE_LOST);
-            }
-            wait_drained = true;
+      if (srv_ctx->last_submit_sync_fd >= 0) {
+         if (sync_wait(srv_ctx->last_submit_sync_fd, -1)) {
+            if (errno == ENOMEM)
+               return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return vk_error(NULL, VK_ERROR_DEVICE_LOST);
          }
+         close(srv_ctx->last_submit_sync_fd);
+         srv_ctx->last_submit_sync_fd = -1;
       }
 
       for (unsigned slot = 0U; slot < 4U; slot++) {
@@ -392,7 +395,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
 
    __asm__ volatile("dsb sy" ::: "memory");
 
-   if (submit_info->wait && !wait_drained) {
+   if (submit_info->wait) {
       struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);
 
       if (srv_wait_sync->fd >= 0) {
@@ -424,6 +427,18 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
 
    if (result != VK_SUCCESS)
       return result;
+
+   if (pvr_volcanic_uses_umq(dev_info) && fence >= 0) {
+      int tracked_fd = os_dupfd_cloexec(fence);
+      if (tracked_fd >= 0) {
+         srv_ctx->last_submit_sync_fd = tracked_fd;
+      } else {
+         /* Fall back to draining synchronously if fd duplication fails so the
+          * next submit cannot overwrite an active cb_queue_bo.
+          */
+         (void)sync_wait(fence, -1);
+      }
+   }
 
    if (signal_sync) {
       pvr_srv_set_sync_payload(to_srv_sync(signal_sync), fence);

@@ -43,6 +43,7 @@ struct pvr_srv_winsys_compute_ctx {
    struct pvr_winsys_bo *cb_queue_bo;
    struct pvr_winsys_vma *cb_queue_vma;
    uint64_t cb_queue_va;
+   int last_submit_sync_fd;
 };
 
 #define to_pvr_srv_winsys_compute_ctx(ctx) \

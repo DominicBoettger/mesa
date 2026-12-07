@@ -1719,27 +1719,30 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                &data->common);
    }
 
+   const uint32_t cdm_csf =
+      (is_volcanic && ctx->dev_info)
+         ? PVR_GET_FEATURE_VALUE(ctx->dev_info, cdm_control_stream_format, 5U)
+         : 5U;
+   const unsigned shmem_usc_slots =
+      is_volcanic ? 128U : PVR_GET_FEATURE_VALUE(ctx->dev_info, usc_slots, 0U);
+   const unsigned shmem_max_inst =
+      (is_volcanic && cdm_csf >= 5U) ? UINT32_MAX : max_instances;
+   const bool shmem_multislot_wg_id = is_volcanic && cdm_csf < 5U;
+
    if (nir->info.stage == MESA_SHADER_COMPUTE && data->cs.global_shmem) {
-      const uint32_t cdm_csf =
-         (is_volcanic && ctx->dev_info)
-            ? PVR_GET_FEATURE_VALUE(ctx->dev_info, cdm_control_stream_format, 5U)
-            : 5U;
       /* On Volcanic CSF5+, SR[9]*128 + SR[56] (cluster * 128 + local_addr_inst)
        * uniquely identifies each resident workgroup across all clusters and
        * multi-slot workgroups. On CSF4, SR[56] reads 0, so single-slot
        * workgroups use SR[9]*128 + SR[11] (cluster * 128 + hardware USC slot)
-       * and multi-slot workgroups (> max_instances) index per cluster (SR[9])
-       * with Common Store starvation enforcing one WG per cluster.
+       * and multi-slot workgroups (> max_instances) index linearly by
+       * WorkGroupID + NumWorkGroups.
        */
-      unsigned usc_slots =
-         is_volcanic ? 128U : PVR_GET_FEATURE_VALUE(ctx->dev_info, usc_slots, 0U);
-      unsigned shmem_max_inst =
-         (is_volcanic && cdm_csf >= 5U) ? UINT32_MAX : max_instances;
       NIR_PASS(_,
                nir,
                pco_nir_lower_shared_io_to_global,
-               usc_slots,
-               shmem_max_inst);
+               shmem_usc_slots,
+               shmem_max_inst,
+               shmem_multislot_wg_id);
    }
 
    if (data->common.null_descriptor) {
@@ -1880,8 +1883,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_,
                   nir,
                   pco_nir_lower_shared_io_to_global,
-                  128U,
-                  UINT32_MAX);
+                  shmem_usc_slots,
+                  shmem_max_inst,
+                  shmem_multislot_wg_id);
       }
       NIR_PASS(_, nir, nir_opt_deref);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
