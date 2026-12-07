@@ -1543,6 +1543,48 @@ static bool fold_invocation_bound(nir_builder *b, nir_alu_instr *alu, void *data
    return true;
 }
 
+static bool
+volcanic_zero_initialize_shared_memory_variable(nir_shader *shader,
+                                                const unsigned shared_size,
+                                                const unsigned chunk_size)
+{
+   assert(shared_size > 0);
+   assert(chunk_size > 0);
+   assert(chunk_size % 4 == 0);
+   assert(shared_size % chunk_size == 0);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   const unsigned chunk_comps = chunk_size / 4;
+
+   nir_def *local_index = nir_load_local_invocation_index(&b);
+   nir_push_if(&b, nir_ieq_imm(&b, local_index, 0));
+   {
+      nir_variable *it = nir_local_variable_create(b.impl, glsl_uint_type(),
+                                                   "zero_init_iterator");
+      nir_store_var(&b, it, nir_imm_int(&b, 0), 0x1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *offset = nir_load_var(&b, it);
+         nir_break_if(&b, nir_uge_imm(&b, offset, shared_size));
+
+         nir_store_shared(&b, nir_imm_zero(&b, chunk_comps, 32), offset,
+                          .align_mul = chunk_size,
+                          .write_mask = ((1 << chunk_comps) - 1));
+
+         nir_store_var(&b, it, nir_iadd_imm(&b, offset, chunk_size), 0x1);
+      }
+      nir_pop_loop(&b, loop);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+               nir_var_mem_shared);
+
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
 /**
  * \brief Lowers a NIR shader.
  *
@@ -1658,8 +1700,16 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                       nir->info.shared_size && !data->cs.global_shmem;
    if (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE &&
        nir->info.shared_size && nir->info.zero_initialize_shared_memory) {
-      NIR_PASS(_, nir, nir_zero_initialize_shared_memory,
-               pco_global_shmem_stride(nir->info.shared_size), 16);
+      const unsigned zero_size = pco_global_shmem_stride(nir->info.shared_size);
+      const unsigned wg_size = nir->info.workgroup_size[0] *
+                               nir->info.workgroup_size[1] *
+                               nir->info.workgroup_size[2];
+      if (!nir->info.workgroup_size_variable && wg_size > 0U) {
+         NIR_PASS(_, nir, nir_zero_initialize_shared_memory, zero_size, 16);
+      } else {
+         NIR_PASS(_, nir, volcanic_zero_initialize_shared_memory_variable,
+                  zero_size, 16);
+      }
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, nir, pco_nir_lower_barriers, data, max_instances, is_volcanic);
    }

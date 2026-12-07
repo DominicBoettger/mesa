@@ -152,7 +152,8 @@ vk_sync_binary_get_type(const struct vk_sync_type *timeline_type)
                      VK_SYNC_FEATURE_CPU_RESET |
                      VK_SYNC_FEATURE_CPU_SIGNAL |
                      VK_SYNC_FEATURE_WAIT_ANY |
-                     VK_SYNC_FEATURE_WAIT_PENDING,
+                     VK_SYNC_FEATURE_WAIT_PENDING |
+                     (timeline_type->features & VK_SYNC_FEATURE_SLICED_WAIT),
          .init = vk_sync_binary_init,
          .finish = vk_sync_binary_finish,
          .reset = vk_sync_binary_reset,

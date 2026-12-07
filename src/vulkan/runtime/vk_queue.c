@@ -570,6 +570,8 @@ vk_queue_submits_merge(struct vk_queue *queue,
 
    merged->_has_binary_permanent_semaphore_wait =
       first->_has_binary_permanent_semaphore_wait;
+   merged->_has_detached_wait_payload =
+      first->_has_detached_wait_payload || second->_has_detached_wait_payload;
 
    typed_memcpy(merged->_wait_temps, first->_wait_temps, first->wait_count);
    typed_memcpy(&merged->_wait_temps[first->wait_count], second->_wait_temps, second->wait_count);

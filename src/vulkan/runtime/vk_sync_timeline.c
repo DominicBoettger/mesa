@@ -586,7 +586,8 @@ vk_sync_timeline_get_type(const struct vk_sync_type *point_sync_type)
                      VK_SYNC_FEATURE_CPU_WAIT |
                      VK_SYNC_FEATURE_CPU_SIGNAL |
                      VK_SYNC_FEATURE_WAIT_ANY |
-                     VK_SYNC_FEATURE_WAIT_PENDING,
+                     VK_SYNC_FEATURE_WAIT_PENDING |
+                     (point_sync_type->features & VK_SYNC_FEATURE_SLICED_WAIT),
          .init = vk_sync_timeline_init,
          .finish = vk_sync_timeline_finish,
          .signal = vk_sync_timeline_signal,

@@ -449,6 +449,16 @@ __vk_sync_wait_many(struct vk_device *device,
    }
 }
 
+static bool
+can_slice_wait(uint32_t wait_count, const struct vk_sync_wait *waits)
+{
+   for (uint32_t i = 0; i < wait_count; i++) {
+      if (!(waits[i].sync->type->features & VK_SYNC_FEATURE_SLICED_WAIT))
+         return false;
+   }
+   return true;
+}
+
 static VkResult
 vk_sync_wait_many_bounded(struct vk_device *device,
                           uint32_t wait_count,
@@ -468,6 +478,20 @@ vk_sync_wait_many_bounded(struct vk_device *device,
    const uint64_t max_abs_timeout_ns = get_max_abs_timeout_ns();
    const bool capped = abs_timeout_ns > max_abs_timeout_ns;
    const uint64_t deadline = capped ? max_abs_timeout_ns : abs_timeout_ns;
+
+   if (vk_device_is_lost_no_report(device))
+      return VK_ERROR_DEVICE_LOST;
+
+   if (!can_slice_wait(wait_count, waits)) {
+      VkResult result = __vk_sync_wait_many(device, wait_count, waits,
+                                            wait_flags, deadline);
+      if (vk_device_is_lost_no_report(device))
+         return VK_ERROR_DEVICE_LOST;
+      if (capped && unlikely(result == VK_TIMEOUT))
+         return vk_device_set_lost(device, "Maximum timeout exceeded!");
+      return result;
+   }
+
    const uint64_t poll_step_ns = 10ull * 1000000ull;
 
    while (true) {
@@ -480,18 +504,21 @@ vk_sync_wait_many_bounded(struct vk_device *device,
 
       VkResult result = __vk_sync_wait_many(device, wait_count, waits,
                                             wait_flags, slice_deadline);
-      if (result != VK_TIMEOUT)
-         return result;
-
       if (vk_device_is_lost_no_report(device))
          return VK_ERROR_DEVICE_LOST;
 
-      if (slice_deadline >= deadline ||
-          (uint64_t)os_time_get_nano() >= deadline) {
+      if (result != VK_TIMEOUT)
+         return result;
+
+      const uint64_t now = (uint64_t)os_time_get_nano();
+      if (now >= deadline) {
          if (capped)
             return vk_device_set_lost(device, "Maximum timeout exceeded!");
          return VK_TIMEOUT;
       }
+
+      if (now < slice_deadline)
+         thrd_yield();
    }
 }
 

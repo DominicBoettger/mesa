@@ -7177,6 +7177,54 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
       }
    }
 
+   /* Variable workgroup size with zero_initialize_shared_memory on global_shmem
+    * must lower cleanly across both CSF4 and CSF5+ without asserting or stalling.
+    */
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(cases[i].ctx),
+                                                     "var_wg_global_shmem_zero_init");
+      b.shader->info.workgroup_size_variable = true;
+      b.shader->info.workgroup_size[0] = 0U;
+      b.shader->info.workgroup_size[1] = 0U;
+      b.shader->info.workgroup_size[2] = 0U;
+      b.shader->info.shared_size = 64U;
+      b.shader->info.zero_initialize_shared_memory = true;
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *val = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_def *gaddr = nir_vec2(&b, nir_ishl_imm(&b, lid, 2), nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, val, gaddr, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = {
+         .cs.global_shmem = true,
+      };
+      pco_preprocess_nir(cases[i].ctx, b.shader, &data);
+      pco_lower_nir(cases[i].ctx, b.shader, &data);
+      test_check(shader_has_zero_shmem_store_before_barrier(b.shader),
+                 "var-wg global_shmem zero_init emits zero stores before barrier");
+      test_check(shader_has_intrinsic(b.shader, nir_intrinsic_mutex_pco),
+                 "var-wg global_shmem zero_init emits mutex_pco barrier");
+
+      pco_postprocess_nir(cases[i].ctx, b.shader, &data);
+      pco_data lowered = data;
+      init_compute_pco_data(&data, b.shader);
+      data.volcanic = lowered.volcanic;
+      pco_shader *shader = pco_trans_nir(cases[i].ctx, b.shader, &data, mem_ctx);
+      test_check(shader != NULL, "var-wg zero_init trans_nir");
+      pco_process_ir(cases[i].ctx, shader);
+      pco_encode_ir(cases[i].ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "var-wg zero_init global_shmem encode OK");
+      if (!cases[i].is_csf4) {
+         const uint32_t *words = pco_shader_binary_data(shader);
+         unsigned ndw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+         test_check(volcanic_scan_sr_usage(words, ndw, PCO_VOLCANIC_SR_LOCAL_ADDR_INST_NUM),
+                    "CSF5+ var-wg global_shmem uses SR[56]");
+      }
+      ralloc_free(b.shader);
+   }
+
    /* Negative check: zero store and barrier in mutually exclusive if/else
     * branches must NOT satisfy shader_has_zero_shmem_store_before_barrier.
     */

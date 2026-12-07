@@ -690,7 +690,8 @@ vk_drm_syncobj_get_type_from_provider(struct util_sync_provider *sync)
    if (err == 0) {
       type.wait_many = vk_drm_syncobj_wait_many;
       type.features |= VK_SYNC_FEATURE_CPU_WAIT |
-                       VK_SYNC_FEATURE_WAIT_ANY;
+                       VK_SYNC_FEATURE_WAIT_ANY |
+                       VK_SYNC_FEATURE_SLICED_WAIT;
    }
 
    if (sync->timeline_wait) {

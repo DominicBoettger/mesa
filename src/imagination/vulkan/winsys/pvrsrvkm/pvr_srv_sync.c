@@ -271,7 +271,8 @@ const struct vk_sync_type pvr_srv_sync_type = {
                VK_SYNC_FEATURE_CPU_WAIT |
                VK_SYNC_FEATURE_CPU_RESET |
                VK_SYNC_FEATURE_CPU_SIGNAL |
-               VK_SYNC_FEATURE_WAIT_ANY,
+               VK_SYNC_FEATURE_WAIT_ANY |
+               VK_SYNC_FEATURE_SLICED_WAIT,
    /* clang-format on */
    .init = pvr_srv_sync_init,
    .finish = pvr_srv_sync_finish,
