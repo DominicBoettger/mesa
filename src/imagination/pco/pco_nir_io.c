@@ -889,7 +889,8 @@ bool pco_nir_forward_lane_loads(nir_shader *shader)
 struct shared_io_global_ctx {
    unsigned usc_slots;
    unsigned max_instances;
-   bool multislot_wg_id;
+   bool multislot_slot_broadcast;
+   bool lowered_multislot;
 };
 
 static bool lower_shared_io_to_global(nir_builder *b,
@@ -940,24 +941,22 @@ static bool lower_shared_io_to_global(nir_builder *b,
     *
     * wg_idx = (cluster_num * slots_per_cluster) + slot_num
     *
-    * Multi-slot workgroups either index by linear WorkGroupID (CSF4, where
-    * SR[56] reads 0 across waves of a workgroup) or per cluster on Rogue.
+    * On CSF4 where SR[56] reads 0, multi-slot workgroups broadcast Wave 0's
+    * SR[11] slot through Common Store cs[3] across a prologue WGBARRIER so
+    * all waves index by (cluster_num * slots_per_cluster) + cs[3] while Wave 0
+    * stays resident until an epilogue WGBARRIER. Rogue indexes per cluster.
     */
    nir_def *wg_idx;
    if (single_slot) {
       wg_idx = nir_load_cluster_num_pco(b);
       wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
       wg_idx = nir_iadd(b, wg_idx, nir_load_slot_num_pco(b));
-   } else if (ctx->multislot_wg_id) {
-      nir_def *wg_id = nir_load_workgroup_id(b);
-      nir_def *num_wgs = nir_load_num_workgroups(b);
-      nir_def *wg_x = nir_channel(b, wg_id, 0);
-      nir_def *wg_y = nir_channel(b, wg_id, 1);
-      nir_def *wg_z = nir_channel(b, wg_id, 2);
-      nir_def *nwg_x = nir_channel(b, num_wgs, 0);
-      nir_def *nwg_y = nir_channel(b, num_wgs, 1);
-      wg_idx = nir_iadd(b, nir_imul(b, wg_z, nwg_y), wg_y);
-      wg_idx = nir_iadd(b, nir_imul(b, wg_idx, nwg_x), wg_x);
+   } else if (ctx->multislot_slot_broadcast) {
+      nir_def *wg_slot = nir_load_coeff_pco(b, 1, nir_imm_int(b, 3));
+      wg_idx = nir_load_cluster_num_pco(b);
+      wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
+      wg_idx = nir_iadd(b, wg_idx, wg_slot);
+      ((struct shared_io_global_ctx *)cb_data)->lowered_multislot = true;
    } else {
       wg_idx = nir_load_cluster_num_pco(b);
    }
@@ -1044,22 +1043,50 @@ static bool lower_shared_io_to_global(nir_builder *b,
 }
 
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
+                                       pco_data *data,
                                        unsigned usc_slots,
                                        unsigned max_instances,
-                                       bool multislot_wg_id)
+                                       bool multislot_slot_broadcast)
 {
    struct shared_io_global_ctx ctx = {
       .usc_slots = usc_slots,
       .max_instances = max_instances,
-      .multislot_wg_id = multislot_wg_id,
+      .multislot_slot_broadcast = multislot_slot_broadcast,
+      .lowered_multislot = false,
    };
 
    bool progress = nir_shader_intrinsics_pass(shader,
                                               lower_shared_io_to_global,
                                               nir_metadata_control_flow,
                                               &ctx);
-   if (progress && multislot_wg_id) {
-      nir_shader_gather_info(shader, nir_shader_get_entrypoint(shader));
+   if (progress && ctx.lowered_multislot &&
+       !(data && data->cs.multislot_slot_cs)) {
+      nir_lower_returns(shader);
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
+      {
+         nir_def *slot = nir_load_slot_num_pco(&b);
+         nir_store_coeff_pco(&b, slot, nir_imm_int(&b, 3));
+      }
+      nir_pop_if(&b, NULL);
+      nir_mutex_pco(&b,
+                    .mutex_id_pco = PCO_MUTEX_ID_BARRIER,
+                    .mutex_op_pco = PCO_MUTEX_OP_RELEASE_WAKEUP);
+
+      b.cursor = nir_after_impl(impl);
+      nir_mutex_pco(&b,
+                    .mutex_id_pco = PCO_MUTEX_ID_BARRIER,
+                    .mutex_op_pco = PCO_MUTEX_OP_RELEASE_WAKEUP);
+      nir_progress(true, impl, nir_metadata_none);
+
+      if (data) {
+         data->cs.multislot_slot_cs = true;
+         data->common.uses.barriers = true;
+      }
+      nir_shader_gather_info(shader, impl);
    }
 
    return progress;

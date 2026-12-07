@@ -418,14 +418,6 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
 
    struct vk_sync *shmem_sync = NULL;
    if (sub_cmd->uses_global_shmem) {
-      if (device->ws->ops->compute_ctx_wait_idle) {
-         result = device->ws->ops->compute_ctx_wait_idle(compute_ctx->ws_ctx);
-         if (result != VK_SUCCESS) {
-            vk_sync_destroy(&device->vk, signal_sync);
-            return result;
-         }
-      }
-
       result = vk_sync_create(&device->vk,
                               &device->pdevice->ws->syncobj_type,
                               0U,

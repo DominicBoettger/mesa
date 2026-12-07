@@ -1482,39 +1482,18 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    if (need_global_shmem) {
       const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-      const uint32_t cdm_csf =
-         PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
       const uint32_t num_clusters =
          MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
-      const uint32_t max_instances = pipeline->compute.max_instances;
-      const uint64_t wg_invocations =
-         (uint64_t)pipeline->compute.workgroup_size[0] *
-         (uint64_t)pipeline->compute.workgroup_size[1] *
-         (uint64_t)pipeline->compute.workgroup_size[2];
       const uint32_t aligned_shared =
          pco_global_shmem_stride(pipeline->compute.shared_size);
-      const bool csf4_multislot =
-         cdm_csf < 5U &&
-         (wg_invocations == 0U || wg_invocations > max_instances);
-      size_t shmem_total;
-      if (csf4_multislot) {
-         const uint64_t total_wgs = (uint64_t)groupCountX *
-                                    (uint64_t)groupCountY *
-                                    (uint64_t)groupCountZ;
-         if (total_wgs > UINT32_MAX / aligned_shared) {
-            cmd_buffer->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            return cmd_buffer->status;
-         }
-         shmem_total = (size_t)(total_wgs * aligned_shared);
-      } else {
-         /* Volcanic single-slot global_shmem indexes workgroups by
-          * SR[9] * 128 + SR[11/56]. Reuse a single device-wide BO across
-          * serialized dispatches so compute workloads do not allocate a
-          * multi-MiB GEM BO on every vkCmdDispatch.
-          */
-         const uint32_t concurrent_wgs = num_clusters * 128U;
-         shmem_total = (size_t)concurrent_wgs * aligned_shared;
-      }
+      /* All Volcanic global_shmem shaders index resident workgroup slots
+       * within SR[9] * 128 + slot (using SR[56] on CSF5+, SR[11] on CSF4
+       * single-slot, and Wave 0's cs[3] slot broadcast on CSF4 multi-slot).
+       * Reuse a single device-wide BO across serialized dispatches so
+       * arbitrary Vulkan grid counts work without unbounded per-WG storage.
+       */
+      const uint32_t concurrent_wgs = num_clusters * 128U;
+      const size_t shmem_total = (size_t)concurrent_wgs * aligned_shared;
       struct pvr_bo *shmem_bo = NULL;
 
       simple_mtx_lock(&device->rs_mtx);
@@ -1962,7 +1941,8 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                : volcanic_get_max_instances_per_task(dev_info);
    const uint32_t usc_common_size = pvr_volcanic_compute_usc_common_size(
       local_mem_bytes,
-      pipeline && pipeline->compute.has_workgroup_id);
+      pipeline && (pipeline->compute.has_workgroup_id ||
+                   pipeline->compute.usc_coeffs > 0U));
    struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
       .indirect_present = false,

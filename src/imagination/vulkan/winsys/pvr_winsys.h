@@ -467,7 +467,6 @@ struct pvr_winsys_ops {
       const struct pvr_device_info *dev_info,
       struct pvr_winsys_compute_ctx **const ctx_out);
    void (*compute_ctx_destroy)(struct pvr_winsys_compute_ctx *ctx);
-   VkResult (*compute_ctx_wait_idle)(struct pvr_winsys_compute_ctx *ctx);
    VkResult (*compute_submit)(
       const struct pvr_winsys_compute_ctx *ctx,
       const struct pvr_winsys_compute_submit_info *submit_info,

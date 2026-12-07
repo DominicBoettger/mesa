@@ -122,7 +122,7 @@ VkResult pvr_srv_winsys_compute_ctx_create(
    if (!srv_ctx)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   srv_ctx->last_submit_sync_fd = -1;
+   list_inithead(&srv_ctx->umq_slots);
    srv_ctx->umq_lost = false;
 
    result = pvr_srv_create_timeline(ws->render_fd, &srv_ctx->timeline);
@@ -255,6 +255,113 @@ err_free_srv_ctx:
    return result;
 }
 
+static void
+pvr_srv_umq_slot_destroy(struct pvr_srv_umq_slot *slot,
+                         const VkAllocationCallbacks *alloc)
+{
+   if (slot->sync_fd >= 0)
+      close(slot->sync_fd);
+   if (slot->bo && slot->bo->map)
+      pvr_srv_winsys_buffer_unmap(slot->bo, false);
+   if (slot->vma && slot->vma->bo)
+      pvr_srv_winsys_vma_unmap(slot->vma);
+   if (slot->vma)
+      pvr_srv_winsys_heap_free(slot->vma);
+   if (slot->bo)
+      pvr_srv_winsys_buffer_destroy(slot->bo);
+   vk_free(alloc, slot);
+}
+
+static VkResult
+pvr_srv_umq_slot_acquire(struct pvr_srv_winsys *srv_ws,
+                         struct pvr_srv_winsys_compute_ctx *srv_ctx,
+                         struct pvr_srv_umq_slot **slot_out)
+{
+   struct pvr_srv_umq_slot *chosen = NULL;
+   unsigned cached_idle = 0U;
+
+   list_for_each_entry_safe (struct pvr_srv_umq_slot,
+                             slot,
+                             &srv_ctx->umq_slots,
+                             link) {
+      if (slot->sync_fd >= 0) {
+         if (sync_wait(slot->sync_fd, 0) != 0)
+            continue;
+         close(slot->sync_fd);
+         slot->sync_fd = -1;
+      }
+
+      if (!chosen) {
+         chosen = slot;
+      } else if (cached_idle < 3U) {
+         cached_idle++;
+      } else {
+         list_del(&slot->link);
+         pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
+      }
+   }
+
+   if (!chosen) {
+      chosen = vk_zalloc(srv_ws->base.alloc,
+                         sizeof(*chosen),
+                         8U,
+                         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!chosen)
+         return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      chosen->sync_fd = -1;
+
+      VkResult result = pvr_srv_winsys_buffer_create(
+         &srv_ws->base,
+         4096U,
+         4096U,
+         PVR_WINSYS_BO_TYPE_GPU,
+         PVR_WINSYS_BO_FLAG_CPU_ACCESS | PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
+         &chosen->bo);
+      if (result != VK_SUCCESS) {
+         pvr_srv_umq_slot_destroy(chosen, srv_ws->base.alloc);
+         return result;
+      }
+
+      result = pvr_srv_winsys_heap_alloc(&srv_ws->general_heap.base,
+                                         4096U,
+                                         4096U,
+                                         &chosen->vma);
+      if (result != VK_SUCCESS) {
+         pvr_srv_umq_slot_destroy(chosen, srv_ws->base.alloc);
+         return result;
+      }
+
+      pvr_dev_addr_t slot_addr = PVR_DEV_ADDR_INVALID;
+      result = pvr_srv_winsys_vma_map(chosen->vma,
+                                      chosen->bo,
+                                      0U,
+                                      4096U,
+                                      &slot_addr);
+      if (result != VK_SUCCESS) {
+         pvr_srv_umq_slot_destroy(chosen, srv_ws->base.alloc);
+         return result;
+      }
+
+      result = pvr_srv_winsys_buffer_map(chosen->bo, NULL);
+      if (result != VK_SUCCESS) {
+         pvr_srv_umq_slot_destroy(chosen, srv_ws->base.alloc);
+         return result;
+      }
+
+      memset(chosen->bo->map, 0, 4096U);
+      chosen->va = slot_addr.addr;
+      list_addtail(&chosen->link, &srv_ctx->umq_slots);
+   } else {
+      /* Move reused slot to tail so active slots rotate evenly. */
+      list_del(&chosen->link);
+      list_addtail(&chosen->link, &srv_ctx->umq_slots);
+   }
+
+   *slot_out = chosen;
+   return VK_SUCCESS;
+}
+
 void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
 {
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ctx->ws);
@@ -262,9 +369,12 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
       to_pvr_srv_winsys_compute_ctx(ctx);
 
    pvr_srv_rgx_destroy_compute_context(srv_ws->base.render_fd, srv_ctx->handle);
-   if (srv_ctx->last_submit_sync_fd >= 0) {
-      close(srv_ctx->last_submit_sync_fd);
-      srv_ctx->last_submit_sync_fd = -1;
+   list_for_each_entry_safe (struct pvr_srv_umq_slot,
+                             slot,
+                             &srv_ctx->umq_slots,
+                             link) {
+      list_del(&slot->link);
+      pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
    }
    if (srv_ctx->cb_queue_bo && srv_ctx->cb_queue_bo->map)
       pvr_srv_winsys_buffer_unmap(srv_ctx->cb_queue_bo, false);
@@ -276,27 +386,6 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
       pvr_srv_winsys_buffer_destroy(srv_ctx->cb_queue_bo);
    close(srv_ctx->timeline);
    vk_free(srv_ws->base.alloc, srv_ctx);
-}
-
-VkResult pvr_srv_winsys_compute_ctx_wait_idle(struct pvr_winsys_compute_ctx *ctx)
-{
-   struct pvr_srv_winsys_compute_ctx *srv_ctx =
-      to_pvr_srv_winsys_compute_ctx(ctx);
-
-   if (srv_ctx->umq_lost)
-      return vk_error(NULL, VK_ERROR_DEVICE_LOST);
-
-   if (srv_ctx->last_submit_sync_fd >= 0) {
-      if (sync_wait(srv_ctx->last_submit_sync_fd, -1)) {
-         if (errno == ENOMEM)
-            return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
-      }
-      close(srv_ctx->last_submit_sync_fd);
-      srv_ctx->last_submit_sync_fd = -1;
-   }
-
-   return VK_SUCCESS;
 }
 
 VkResult pvr_volcanic_srv_winsys_compute_submit(
@@ -352,24 +441,30 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       off += sizeof(uint32_t);
    }
 
+   struct pvr_srv_umq_slot *umq_slot = NULL;
    if (pvr_volcanic_uses_umq(dev_info)) {
-      /* srv_ctx->cb_queue_bo is shared across submits on this UMQ compute
-       * context; wait for the prior kick on this context before resetting slots.
+      if (srv_ctx->umq_lost)
+         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+
+      /* Give each in-flight UMQ kick its own control page so queued kicks do
+       * not block on prior kicks (including external pending sync-file waits).
        */
-      result = pvr_srv_winsys_compute_ctx_wait_idle(
-         (struct pvr_winsys_compute_ctx *)ctx);
+      result = pvr_srv_umq_slot_acquire((struct pvr_srv_winsys *)srv_ws,
+                                        srv_ctx,
+                                        &umq_slot);
       if (result != VK_SUCCESS)
          return result;
 
       for (unsigned slot = 0U; slot < 4U; slot++) {
          uint64_t *cbq_slot =
-            (uint64_t *)((uint8_t *)srv_ctx->cb_queue_bo->map + slot * 0x80U);
+            (uint64_t *)((uint8_t *)umq_slot->bo->map + slot * 0x80U);
          cbq_slot[0] = UINT64_MAX;
          cbq_slot[1] = 0ULL;
       }
-      uint32_t *rr_init = (uint32_t *)((uint8_t *)srv_ctx->cb_queue_bo->map + 0x400);
+      uint32_t *rr_init = (uint32_t *)((uint8_t *)umq_slot->bo->map + 0x400);
       rr_init[0] = 0U;
       rr_init[1] = 0U;
+      memset((uint8_t *)umq_slot->bo->map + 0x800, 0, 0x800U);
 
       const uint64_t yuv_csc_va =
          srv_ws->general_heap.base.static_data_carveout_addr.addr +
@@ -378,11 +473,11 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       csf4_cmd.frame_num = submit_info->frame_num;
       csf4_cmd.regs.tpu_border_colour_table = border_color_table >> 2;
       csf4_cmd.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
-      csf4_cmd.regs.cdm_cb_queue = srv_ctx->cb_queue_va;
+      csf4_cmd.regs.cdm_cb_queue = umq_slot->va;
       csf4_cmd.regs.cdm_cb_base = cdm_ctrl_stream_base;
       csf4_cmd.regs.cdm_cb = 0xffffffffU;
       csf4_cmd.regs.pad_2c = 0U;
-      csf4_cmd.regs.cdm_stack_state = srv_ctx->cb_queue_va + 0x800ULL;
+      csf4_cmd.regs.cdm_stack_state = umq_slot->va + 0x800ULL;
       csf4_cmd.regs.cdm_resume_pds1 = (uint64_t)cdm_resume_pds1;
       csf4_cmd.regs.cdm_context_state_base_addr =
          cdm_context_state_base & ~UINT64_C(0x7f);
@@ -445,13 +540,13 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
    if (result != VK_SUCCESS)
       return result;
 
-   if (pvr_volcanic_uses_umq(dev_info) && fence >= 0) {
+   if (umq_slot && fence >= 0) {
       int tracked_fd = os_dupfd_cloexec(fence);
       if (tracked_fd >= 0) {
-         srv_ctx->last_submit_sync_fd = tracked_fd;
+         umq_slot->sync_fd = tracked_fd;
       } else {
          /* Fall back to draining synchronously if fd duplication fails so the
-          * next submit cannot overwrite an active cb_queue_bo.
+          * slot page cannot be recycled while in flight.
           */
          if (sync_wait(fence, -1) != 0) {
             srv_ctx->umq_lost = true;

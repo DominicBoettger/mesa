@@ -1704,6 +1704,7 @@ int main(void)
          { 16U, true, true, 64U, false, 1U, 0U },
          { 16U, false, false, 0U, false, 0U, 0U },
          { 256U, true, true, 1024U, true, 1U, 1U },
+         { 256U, true, true, 64U, true, 1U, 1U },
       };
       for (unsigned i = 0; i < ARRAY_SIZE(csf4_cases); ++i) {
          struct pvr_volcanic_cdm_kernel_info cinfo = {

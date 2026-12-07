@@ -4850,13 +4850,8 @@ static bool vemit_reg_copy(struct vemit_ctx *vc,
 
    /* Common-store / coeff destination -> ISA_MOV. */
    if (dst.bank == PCO_VOLCANIC_BANK_CS || dst.bank == PCO_VOLCANIC_BANK_CF) {
-      uint32_t dummy;
-      if (!vslot_encode(mov_src_ranges, ARRAY_SIZE(mov_src_ranges), src, &dummy)) {
-         /* Copy SC/SR/SLOT/INT via INT into a temp? No, stage via ISA_INT -> SH/TEMP
-          * isn't possible without a temp; if src is SC/SLOT, ISA_MOV accepts SH/TEMP/VI/CS/CF.
-          */
+      if (!vemit_stage_src(vc, cc, mov_src_ranges, ARRAY_SIZE(mov_src_ranges), &src))
          return false;
-      }
       return vemit_mov_simple(vc, cc, dst, src);
    }
 
