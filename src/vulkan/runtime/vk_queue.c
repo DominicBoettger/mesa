@@ -24,6 +24,7 @@
 #include "vk_queue.h"
 
 #include "util/perf/cpu_trace.h"
+#include "util/os_time.h"
 #include "util/u_debug.h"
 #include "util/u_thread.h"
 #include <inttypes.h>
@@ -758,20 +759,56 @@ vk_queue_submit_thread_func(void *_data)
          list_first_entry(&queue->submit.submits,
                           struct vk_queue_submit, link);
 
+      if (vk_device_is_lost_no_report(queue->base.device)) {
+         cnd_broadcast(&queue->submit.pop);
+         mtx_unlock(&queue->submit.mutex);
+         return 1;
+      }
+
       /* Drop the lock while we wait */
       mtx_unlock(&queue->submit.mutex);
 
       result = vk_sync_wait_many(queue->base.device,
                                  submit->wait_count, submit->waits,
-                                 VK_SYNC_WAIT_PENDING, UINT64_MAX);
+                                 VK_SYNC_WAIT_PENDING,
+                                 os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL));
+      while (result == VK_TIMEOUT) {
+         mtx_lock(&queue->submit.mutex);
+         const bool stop_requested = !queue->submit.thread_run;
+         const bool device_lost = vk_device_is_lost_no_report(queue->base.device);
+         if (stop_requested || device_lost) {
+            cnd_broadcast(&queue->submit.pop);
+            mtx_unlock(&queue->submit.mutex);
+            return device_lost ? 1 : 0;
+         }
+         mtx_unlock(&queue->submit.mutex);
+
+         result = vk_sync_wait_many(queue->base.device,
+                                    submit->wait_count, submit->waits,
+                                    VK_SYNC_WAIT_PENDING,
+                                    os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL));
+      }
       if (unlikely(result != VK_SUCCESS)) {
          vk_queue_set_lost(queue, "Wait for time points failed");
+         mtx_lock(&queue->submit.mutex);
+         cnd_broadcast(&queue->submit.pop);
+         mtx_unlock(&queue->submit.mutex);
+         return 1;
+      }
+
+      if (vk_device_is_lost_no_report(queue->base.device)) {
+         mtx_lock(&queue->submit.mutex);
+         cnd_broadcast(&queue->submit.pop);
+         mtx_unlock(&queue->submit.mutex);
          return 1;
       }
 
       result = vk_queue_submit_final(queue, submit);
       if (unlikely(result != VK_SUCCESS)) {
          vk_queue_set_lost(queue, "queue::driver_submit failed");
+         mtx_lock(&queue->submit.mutex);
+         cnd_broadcast(&queue->submit.pop);
+         mtx_unlock(&queue->submit.mutex);
          return 1;
       }
 
@@ -828,7 +865,8 @@ vk_queue_stop_submit_thread(struct vk_queue *queue)
 
    thrd_join(queue->submit.thread, NULL);
 
-   assert(list_is_empty(&queue->submit.submits));
+   assert(list_is_empty(&queue->submit.submits) ||
+          vk_device_is_lost_no_report(queue->base.device));
    queue->submit.mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
 }
 

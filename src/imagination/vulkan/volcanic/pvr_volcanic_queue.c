@@ -39,6 +39,15 @@
 #include "vk_util.h"
 
 #include "util/u_atomic.h"
+#include "util/u_thread.h"
+
+struct pvr_volcanic_submit_scope {
+   struct pvr_queue *queue;
+   bool accepted;
+};
+
+static thread_local struct pvr_volcanic_submit_scope *
+   pvr_volcanic_submit_scope_tls = NULL;
 
 static bool
 pvr_volcanic_dump_rgn_enabled(void)
@@ -241,14 +250,31 @@ void pvr_volcanic_render_ctx_destroy(struct pvr_volcanic_render_ctx *ctx)
    if (ctx->ws_ctx)
       ctx->device->ws->ops->render_ctx_destroy(ctx->ws_ctx);
 
-   if (ctx->context_state_3d_bo)
-      pvr_bo_free(ctx->device, ctx->context_state_3d_bo);
-   if (ctx->geom_state_bo)
-      pvr_bo_free(ctx->device, ctx->geom_state_bo);
-   if (ctx->vdm_state_bo)
-      pvr_bo_free(ctx->device, ctx->vdm_state_bo);
-   if (ctx->vdm_callstack_bo)
-      pvr_bo_free(ctx->device, ctx->vdm_callstack_bo);
+   const bool unquiesced = ctx->device->ws->compute_teardown_unquiesced;
+   if (ctx->context_state_3d_bo) {
+      if (unquiesced)
+         pvr_bo_free_unquiesced_host(ctx->device, ctx->context_state_3d_bo);
+      else
+         pvr_bo_free(ctx->device, ctx->context_state_3d_bo);
+   }
+   if (ctx->geom_state_bo) {
+      if (unquiesced)
+         pvr_bo_free_unquiesced_host(ctx->device, ctx->geom_state_bo);
+      else
+         pvr_bo_free(ctx->device, ctx->geom_state_bo);
+   }
+   if (ctx->vdm_state_bo) {
+      if (unquiesced)
+         pvr_bo_free_unquiesced_host(ctx->device, ctx->vdm_state_bo);
+      else
+         pvr_bo_free(ctx->device, ctx->vdm_state_bo);
+   }
+   if (ctx->vdm_callstack_bo) {
+      if (unquiesced)
+         pvr_bo_free_unquiesced_host(ctx->device, ctx->vdm_callstack_bo);
+      else
+         pvr_bo_free(ctx->device, ctx->vdm_callstack_bo);
+   }
 
    vk_free(&ctx->device->vk.alloc, ctx);
 }
@@ -1869,6 +1895,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                    submit->wait_count);
          goto out;
       }
+      any_work_accepted = true;
    }
 
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
@@ -1989,8 +2016,10 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    }
 
 out:
-   if (any_work_accepted || (result == VK_SUCCESS && submit->wait_count > 0U))
-      p_atomic_inc(&queue->volcanic_submit_seq);
+   if (any_work_accepted && pvr_volcanic_submit_scope_tls &&
+       pvr_volcanic_submit_scope_tls->queue == queue) {
+      pvr_volcanic_submit_scope_tls->accepted = true;
+   }
 
    if (result == VK_SUCCESS) {
       if (any_compute_submitted && submit_batch) {
@@ -2023,8 +2052,14 @@ PVR_PER_ARCH(QueueSubmit2)(VkQueue _queue,
                            VkFence _fence)
 {
    VK_FROM_HANDLE(pvr_queue, queue, _queue);
+   struct pvr_volcanic_submit_scope scope = {
+      .queue = queue,
+      .accepted = false,
+   };
+   struct pvr_volcanic_submit_scope *prev_scope = pvr_volcanic_submit_scope_tls;
+   pvr_volcanic_submit_scope_tls = &scope;
 
-   if (queue->vk.submit.mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
+   if (queue->device->vk.submit_mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
        submitCount > 1U) {
       bool any_submitted = false;
       for (uint32_t i = 0U; i < submitCount; i++) {
@@ -2039,7 +2074,9 @@ PVR_PER_ARCH(QueueSubmit2)(VkQueue _queue,
          VkResult result = vk_common_QueueSubmit2(
             _queue, 1U, &pSubmits[i], is_last ? _fence : VK_NULL_HANDLE);
          if (result != VK_SUCCESS) {
-            if (any_submitted || result == VK_ERROR_DEVICE_LOST) {
+            pvr_volcanic_submit_scope_tls = prev_scope;
+            if (any_submitted || scope.accepted ||
+                result == VK_ERROR_DEVICE_LOST) {
                return vk_device_set_lost(&queue->device->vk,
                                          "queue submission failed (%d)",
                                          result);
@@ -2049,17 +2086,15 @@ PVR_PER_ARCH(QueueSubmit2)(VkQueue _queue,
          if (non_empty)
             any_submitted = true;
       }
+      pvr_volcanic_submit_scope_tls = prev_scope;
       return VK_SUCCESS;
    }
 
-   const uint32_t start_seq = p_atomic_read(&queue->volcanic_submit_seq);
-   const enum vk_queue_submit_mode start_mode = queue->vk.submit.mode;
    VkResult result =
       vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
+   pvr_volcanic_submit_scope_tls = prev_scope;
    if (result != VK_SUCCESS &&
-       (result == VK_ERROR_DEVICE_LOST ||
-        p_atomic_read(&queue->volcanic_submit_seq) != start_seq ||
-        queue->vk.submit.mode != start_mode)) {
+       (result == VK_ERROR_DEVICE_LOST || scope.accepted)) {
       return vk_device_set_lost(
          &queue->device->vk,
          "queue submission failed after work was accepted (%d)",
@@ -2134,9 +2169,6 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
 {
    struct pvr_device *device = queue->device;
 
-   if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
-      vk_queue_stop_submit_thread(&queue->vk);
-
    if (queue->volcanic_wait_sync) {
       if (vk_sync_wait(&device->vk,
                        queue->volcanic_wait_sync,
@@ -2184,8 +2216,6 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
       (struct pvr_volcanic_compute_ctx *)queue->compute_ctx);
    pvr_volcanic_transfer_ctx_destroy(
       (struct pvr_volcanic_transfer_ctx *)queue->transfer_ctx);
-
-   vk_queue_finish(&queue->vk);
 }
 
 VkResult pvr_volcanic_queues_create(struct pvr_device *device,
@@ -2229,6 +2259,9 @@ void pvr_volcanic_queues_destroy(struct pvr_device *device)
       if (device->queues[i].vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
          vk_queue_stop_submit_thread(&device->queues[i].vk);
    }
+
+   for (uint32_t i = 0U; i < device->queue_count; i++)
+      vk_queue_finish(&device->queues[i].vk);
 
    for (uint32_t i = 0U; i < device->queue_count; i++)
       pvr_volcanic_queue_finish(&device->queues[i]);

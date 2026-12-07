@@ -1796,7 +1796,7 @@ pvr_srv_rgx_create_render_context(int fd,
    return VK_SUCCESS;
 }
 
-void pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
+VkResult pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
 {
    struct pvr_srv_rgx_destroy_render_context_cmd cmd = {
       .render_context = render_context,
@@ -1816,10 +1816,12 @@ void pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
                                 &ret,
                                 sizeof(ret));
    if (result || ret.error != PVR_SRV_OK) {
-      vk_bridge_err(VK_ERROR_UNKNOWN,
-                    "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTORYRENDERCONTEXT",
-                    ret);
+      return vk_bridge_err(VK_ERROR_UNKNOWN,
+                           "PVR_SRV_BRIDGE_RGXTA3D_RGXDESTORYRENDERCONTEXT",
+                           ret);
    }
+
+   return VK_SUCCESS;
 }
 
 VkResult pvr_srv_rgx_kick_render2(int fd,
