@@ -400,7 +400,6 @@ pvr_volcanic_shmem_slot_destroy(struct pvr_device *device,
 static inline void pvr_volcanic_mark_unquiesced_loss(struct pvr_device *device)
 {
    p_atomic_set(&device->volcanic_unquiesced_loss, 1);
-   device->ws->compute_teardown_unquiesced = true;
    p_atomic_set(&device->ws->device_lost, 1);
 }
 
@@ -411,16 +410,20 @@ void pvr_volcanic_shmem_pool_fini(struct pvr_device *device)
                            slot,
                            &device->compute_shmem_inflight_slots[q],
                            link) {
-         if (slot->sync_fd < 0 || pvr_sync_fd_poll_ready(slot->sync_fd) <= 0)
+         if (slot->sync_fd < 0 || pvr_sync_fd_poll_ready(slot->sync_fd) <= 0) {
             pvr_volcanic_mark_unquiesced_loss(device);
+            device->ws->compute_teardown_unquiesced = true;
+         }
       }
    }
    list_for_each_entry (struct pvr_volcanic_shmem_slot,
                         slot,
                         &device->compute_shmem_pinned_slots,
                         link) {
-      if (slot->sync_fd < 0 || pvr_sync_fd_poll_ready(slot->sync_fd) <= 0)
+      if (slot->sync_fd < 0 || pvr_sync_fd_poll_ready(slot->sync_fd) <= 0) {
          pvr_volcanic_mark_unquiesced_loss(device);
+         device->ws->compute_teardown_unquiesced = true;
+      }
    }
 
    if (device->ws->compute_teardown_unquiesced) {
@@ -2425,6 +2428,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
                        VK_SYNC_WAIT_COMPLETE,
                        0) != VK_SUCCESS) {
          pvr_volcanic_mark_unquiesced_loss(device);
+         device->ws->compute_teardown_unquiesced = true;
       }
       vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
       queue->volcanic_wait_sync = NULL;
@@ -2437,6 +2441,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
                         link) {
       if (batch->sync_fd < 0 || pvr_sync_fd_poll_ready(batch->sync_fd) <= 0) {
          pvr_volcanic_mark_unquiesced_loss(device);
+         device->ws->compute_teardown_unquiesced = true;
          break;
       }
    }

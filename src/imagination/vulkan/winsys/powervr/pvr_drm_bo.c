@@ -373,6 +373,7 @@ void pvr_drm_winsys_bo_free_unquiesced_host(struct pvr_winsys *ws,
    if (bo && cpu_mapped) {
       simple_mtx_lock(&bo->map_mtx);
       if (bo->map_count > 0U && --bo->map_count == 0U && bo->map) {
+         dmabuf_cpu_sync(to_pvr_drm_winsys_bo(bo)->dmabuf_fd, false, true, true);
          VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
          munmap(bo->map, bo->size);
          bo->map = NULL;

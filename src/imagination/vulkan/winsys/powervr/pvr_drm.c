@@ -143,7 +143,7 @@ pvr_drm_free_static_vma_host(struct pvr_drm_winsys *const drm_ws,
    if (!vma)
       return;
 
-   pvr_drm_winsys_bo_free_unquiesced_host(&drm_ws->base, vma->bo, vma, false);
+   pvr_drm_winsys_bo_free_unquiesced_host(&drm_ws->base, NULL, vma, false);
 }
 
 static void pvr_drm_heap_finish_host(struct pvr_winsys_heap *const heap)

@@ -878,6 +878,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    return VK_SUCCESS;
 
 err_free_list_destroy:
+   device->ws->compute_teardown_unquiesced =
+      device->ws->compute_teardown_unquiesced ||
+      p_atomic_read(&device->volcanic_unquiesced_loss) ||
+      vk_device_is_lost_no_report(&device->vk);
    pvr_volcanic_shmem_pool_fini(device);
    unquiesced = device->ws->compute_teardown_unquiesced ||
                 p_atomic_read(&device->volcanic_unquiesced_loss) ||
@@ -915,6 +919,11 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
 {
    if (!device)
       return;
+
+   device->ws->compute_teardown_unquiesced =
+      device->ws->compute_teardown_unquiesced ||
+      p_atomic_read(&device->volcanic_unquiesced_loss) ||
+      vk_device_is_lost_no_report(&device->vk);
 
    pvr_volcanic_queues_destroy(device);
    pvr_volcanic_shmem_pool_fini(device);

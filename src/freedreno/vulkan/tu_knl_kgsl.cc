@@ -1140,10 +1140,17 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs, 
          }
          pthread_mutex_unlock(&device->submit_mutex);
          if (ret != 0) {
-            STACK_ARRAY_FINISH(snaps);
-            if (ret == ETIMEDOUT)
+            if (ret == ETIMEDOUT) {
+               if (!did_final_recheck) {
+                  did_final_recheck = true;
+                  abs_timeout_ns = 0;
+                  continue;
+               }
+               STACK_ARRAY_FINISH(snaps);
                return VK_TIMEOUT;
+            }
 
+            STACK_ARRAY_FINISH(snaps);
             return vk_errorf(device, VK_ERROR_UNKNOWN,
                              "KGSL pending sync wait failed: %s", strerror(ret));
          }

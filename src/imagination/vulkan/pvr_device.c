@@ -637,6 +637,8 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
          while (i--) {
             VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
             pvr_unbind_memory(device, buffer->vma);
+            buffer->vma = NULL;
+            buffer->dev_addr = PVR_DEV_ADDR_INVALID;
             buffer->vk.device_address = 0;
          }
 
