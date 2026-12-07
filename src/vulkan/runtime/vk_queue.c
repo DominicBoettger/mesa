@@ -27,6 +27,24 @@
 #include "util/os_time.h"
 #include "util/u_debug.h"
 #include "util/u_thread.h"
+
+static uint64_t
+vk_queue_get_max_abs_timeout_ns(void)
+{
+   static int max_timeout_ms = -1;
+   int val = p_atomic_read_relaxed(&max_timeout_ms);
+   if (val < 0) {
+      val = (int)debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
+      if (val < 0)
+         val = 0;
+      p_atomic_set(&max_timeout_ms, val);
+   }
+
+   if (val == 0)
+      return UINT64_MAX;
+
+   return (uint64_t)os_time_get_absolute_timeout((uint64_t)val * 1000000ULL);
+}
 #include <inttypes.h>
 
 #include "vk_alloc.h"
@@ -748,8 +766,9 @@ vk_queue_submit_thread_func(void *_data)
       if (list_is_empty(&queue->submit.submits)) {
          int ret = cnd_wait(&queue->submit.push, &queue->submit.mutex);
          if (ret == thrd_error) {
-            mtx_unlock(&queue->submit.mutex);
             vk_queue_set_lost(queue, "cnd_wait failed");
+            cnd_broadcast(&queue->submit.pop);
+            mtx_unlock(&queue->submit.mutex);
             return 1;
          }
          continue;
@@ -768,11 +787,28 @@ vk_queue_submit_thread_func(void *_data)
       /* Drop the lock while we wait */
       mtx_unlock(&queue->submit.mutex);
 
-      result = vk_sync_wait_many(queue->base.device,
-                                 submit->wait_count, submit->waits,
-                                 VK_SYNC_WAIT_PENDING,
-                                 os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL));
-      while (result == VK_TIMEOUT) {
+      const uint64_t overall_deadline = vk_queue_get_max_abs_timeout_ns();
+      do {
+         const uint64_t poll_deadline =
+            (uint64_t)os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL);
+         const uint64_t step_deadline = MIN2(poll_deadline, overall_deadline);
+         result = vk_sync_wait_many(queue->base.device,
+                                    submit->wait_count, submit->waits,
+                                    VK_SYNC_WAIT_PENDING, step_deadline);
+         if (result != VK_TIMEOUT)
+            break;
+
+         if (overall_deadline != UINT64_MAX &&
+             (step_deadline == overall_deadline ||
+              (uint64_t)os_time_get_nano() >= overall_deadline)) {
+            result = vk_device_set_lost(queue->base.device,
+                                        "Maximum timeout exceeded!");
+            mtx_lock(&queue->submit.mutex);
+            cnd_broadcast(&queue->submit.pop);
+            mtx_unlock(&queue->submit.mutex);
+            return 1;
+         }
+
          mtx_lock(&queue->submit.mutex);
          const bool stop_requested = !queue->submit.thread_run;
          const bool device_lost = vk_device_is_lost_no_report(queue->base.device);
@@ -782,12 +818,7 @@ vk_queue_submit_thread_func(void *_data)
             return device_lost ? 1 : 0;
          }
          mtx_unlock(&queue->submit.mutex);
-
-         result = vk_sync_wait_many(queue->base.device,
-                                    submit->wait_count, submit->waits,
-                                    VK_SYNC_WAIT_PENDING,
-                                    os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL));
-      }
+      } while (true);
       if (unlikely(result != VK_SUCCESS)) {
          vk_queue_set_lost(queue, "Wait for time points failed");
          mtx_lock(&queue->submit.mutex);

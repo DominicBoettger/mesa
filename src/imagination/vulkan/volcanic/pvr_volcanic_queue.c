@@ -29,6 +29,8 @@
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
+#include "util/os_time.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -1762,6 +1764,66 @@ static void pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
    }
 }
 
+static uint64_t
+pvr_volcanic_get_max_abs_timeout_ns(void)
+{
+   static int max_timeout_ms = -1;
+   int val = p_atomic_read_relaxed(&max_timeout_ms);
+   if (val < 0) {
+      val = (int)debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
+      if (val < 0)
+         val = 0;
+      p_atomic_set(&max_timeout_ms, val);
+   }
+
+   if (val == 0)
+      return UINT64_MAX;
+
+   return (uint64_t)os_time_get_absolute_timeout((uint64_t)val * 1000000ULL);
+}
+
+static VkResult
+pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
+{
+   struct pvr_device *device = queue->device;
+
+   if (!queue->volcanic_wait_sync)
+      return VK_SUCCESS;
+
+   const uint64_t overall_deadline = pvr_volcanic_get_max_abs_timeout_ns();
+   for (;;) {
+      if (vk_device_is_lost_no_report(&device->vk))
+         return VK_ERROR_DEVICE_LOST;
+
+      if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
+         mtx_lock(&queue->vk.submit.mutex);
+         const bool stop_requested = !queue->vk.submit.thread_run;
+         mtx_unlock(&queue->vk.submit.mutex);
+         if (stop_requested) {
+            return vk_device_set_lost(&device->vk,
+                                      "queue teardown interrupted sync wait");
+         }
+      }
+
+      const uint64_t poll_deadline =
+         (uint64_t)os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL);
+      const uint64_t step_deadline = MIN2(poll_deadline, overall_deadline);
+      VkResult result = vk_sync_wait(&device->vk,
+                                     queue->volcanic_wait_sync,
+                                     0,
+                                     VK_SYNC_WAIT_COMPLETE,
+                                     step_deadline);
+      if (result != VK_TIMEOUT)
+         return result;
+
+      if (overall_deadline != UINT64_MAX &&
+          (step_deadline == overall_deadline ||
+           (uint64_t)os_time_get_nano() >= overall_deadline)) {
+         return vk_device_set_lost(&device->vk, "Maximum timeout exceeded!");
+      }
+   }
+}
+
 static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                              struct pvr_volcanic_cmd_buffer *recorded,
                                              struct pvr_volcanic_sub_cmd *source,
@@ -1770,8 +1832,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
 {
    struct pvr_device *device = queue->device;
    if (queue->volcanic_wait_sync) {
-      VkResult result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
-                                     VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -1806,8 +1867,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
             submitted = true;
             *accepted_out = true;
             submitted_sub = sub;
-            result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
-                                  VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+            result = pvr_volcanic_wait_queue_sync_complete(queue);
             if (result == VK_SUCCESS)
                waited = true;
          }
@@ -1860,8 +1920,7 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
     * vk_sync_wait handles DRM syncobjs that implement only wait_many.
     */
    if (queue->volcanic_wait_sync) {
-      VkResult result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
-                                     VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -1876,13 +1935,23 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    struct pvr_volcanic_deferred_bo_batch *submit_batch = NULL;
    bool any_work_accepted = false;
    bool any_compute_submitted = false;
+   bool has_detached_wait_payload = false;
    VkResult result = VK_SUCCESS;
+
+   if (submit->_wait_temps) {
+      for (uint32_t i = 0U; i < submit->wait_count; i++) {
+         if (submit->_wait_temps[i] != NULL) {
+            has_detached_wait_payload = true;
+            break;
+         }
+      }
+   }
 
    pvr_volcanic_retire_queue_bo_batches(device, queue);
 
    result = pvr_volcanic_alloc_submit_bo_batch(device, submit, &submit_batch);
    if (result != VK_SUCCESS)
-      return result;
+      goto out;
 
    if (submit->wait_count > 0U) {
       result = pvr_volcanic_process_queue_waits(queue,
@@ -2033,7 +2102,8 @@ out:
          pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
          submit_batch = NULL;
       }
-      if (result == VK_ERROR_DEVICE_LOST || any_work_accepted) {
+      if (result == VK_ERROR_DEVICE_LOST || any_work_accepted ||
+          has_detached_wait_payload) {
          result = vk_device_set_lost(&device->vk,
                                      "queue submission failed (%d)",
                                      result);
