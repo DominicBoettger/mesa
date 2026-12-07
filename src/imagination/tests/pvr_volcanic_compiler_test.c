@@ -6717,18 +6717,64 @@ static bool shader_has_alu_imm(const nir_shader *nir, nir_op op, uint64_t imm_va
    return false;
 }
 
-static bool shader_has_global_barrier(const nir_shader *nir)
+static bool nir_def_uses_shared_base_ptr(const nir_def *def, unsigned depth)
+{
+   if (!def || depth == 0U)
+      return false;
+
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      return nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_load_shared_base_ptr;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s) {
+         if (nir_def_uses_shared_base_ptr(alu->src[s].src.ssa, depth - 1U))
+            return true;
+      }
+   } else if (instr->type == nir_instr_type_phi) {
+      const nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src (psrc, phi) {
+         if (nir_def_uses_shared_base_ptr(psrc->src.ssa, depth - 1U))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool nir_src_is_all_zero(nir_src src)
+{
+   if (!nir_src_is_const(src))
+      return false;
+
+   const nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(src.ssa));
+   for (unsigned c = 0; c < lc->def.num_components; ++c) {
+      if (lc->value[c].u64 != 0ULL)
+         return false;
+   }
+   return true;
+}
+
+static bool shader_has_zero_shmem_store_before_barrier(const nir_shader *nir)
 {
    nir_foreach_function_impl (impl, nir) {
+      bool saw_zero_store = false;
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
 
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_barrier &&
-                (nir_intrinsic_memory_modes(intr) & nir_var_mem_global))
+            if (intr->intrinsic == nir_intrinsic_store_global_2x32 &&
+                nir_src_is_all_zero(intr->src[0]) &&
+                nir_def_uses_shared_base_ptr(intr->src[1].ssa, 8U)) {
+               saw_zero_store = true;
+            } else if (intr->intrinsic == nir_intrinsic_barrier &&
+                       (nir_intrinsic_memory_modes(intr) & nir_var_mem_global) &&
+                       saw_zero_store) {
                return true;
+            }
          }
       }
    }
@@ -6972,10 +7018,8 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
          };
          pco_preprocess_nir(csf4_ctx, b.shader, &data);
          pco_lower_nir(csf4_ctx, b.shader, &data);
-         test_check(shader_has_intrinsic(b.shader, nir_intrinsic_store_global_2x32),
-                    "global_shmem zero_init lowers zero stores to global");
-         test_check(shader_has_global_barrier(b.shader),
-                    "global_shmem zero_init preserves global memory barrier");
+         test_check(shader_has_zero_shmem_store_before_barrier(b.shader),
+                    "global_shmem zero_init emits zero stores before barrier");
          if (wg_size > 128U) {
             test_check(shader_has_intrinsic(b.shader, nir_intrinsic_mutex_pco),
                        "multi-slot global_shmem zero_init emits mutex_pco barrier");

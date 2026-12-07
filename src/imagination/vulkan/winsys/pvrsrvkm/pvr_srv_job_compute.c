@@ -115,14 +115,15 @@ VkResult pvr_srv_winsys_compute_ctx_create(
    struct pvr_srv_winsys_compute_ctx *srv_ctx;
    VkResult result;
 
-   srv_ctx = vk_alloc(ws->alloc,
-                      sizeof(*srv_ctx),
-                      8U,
-                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   srv_ctx = vk_zalloc(ws->alloc,
+                       sizeof(*srv_ctx),
+                       8U,
+                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!srv_ctx)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    srv_ctx->last_submit_sync_fd = -1;
+   srv_ctx->umq_lost = false;
 
    result = pvr_srv_create_timeline(ws->render_fd, &srv_ctx->timeline);
    if (result != VK_SUCCESS)

@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: MIT
  */
 
-#undef NDEBUG
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -19,6 +18,9 @@
 #include "pvr_device_info.h"
 #include "pvr_formats.h"
 #include "volcanic/pvr_volcanic_csb.h"
+
+#undef NDEBUG
+#include <assert.h>
 
 static void test_check(bool cond, const char *expr)
 {

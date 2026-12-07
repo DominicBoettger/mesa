@@ -466,11 +466,21 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
                                             dev_info,
                                             signal_sync);
    if (result != VK_SUCCESS) {
-      if (sub_cmd->uses_global_shmem)
+      if (sub_cmd->uses_global_shmem) {
+         if (result == VK_ERROR_DEVICE_LOST) {
+            if (device->compute_global_shmem_sync)
+               vk_sync_destroy(&device->vk, device->compute_global_shmem_sync);
+            device->compute_global_shmem_sync = signal_sync;
+            device->compute_global_shmem_last_queue = NULL;
+            device->compute_global_shmem_poisoned = true;
+            signal_sync = NULL;
+         }
          simple_mtx_unlock(&device->compute_global_shmem_sync_mtx);
+      }
       if (shmem_sync)
          vk_sync_destroy(&device->vk, shmem_sync);
-      vk_sync_destroy(&device->vk, signal_sync);
+      if (signal_sync)
+         vk_sync_destroy(&device->vk, signal_sync);
       return result;
    }
 
