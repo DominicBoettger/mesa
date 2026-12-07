@@ -50,7 +50,8 @@
 static void pvr_srv_sync_complete_deferred(struct pvr_srv_winsys *srv_ws,
                                            int sw_tl_fd,
                                            int watch_fd,
-                                           bool immediate_signal)
+                                           bool immediate_signal,
+                                           bool fatal_handoff_failure)
 {
    if (sw_tl_fd < 0) {
       if (watch_fd >= 0)
@@ -59,10 +60,15 @@ static void pvr_srv_sync_complete_deferred(struct pvr_srv_winsys *srv_ws,
    }
 
    if (immediate_signal) {
-      pvr_srv_sw_sync_timeline_increment(sw_tl_fd, NULL);
+      VkResult inc_res = pvr_srv_sw_sync_timeline_increment(sw_tl_fd, NULL);
       close(sw_tl_fd);
       if (watch_fd >= 0)
          close(watch_fd);
+      if (inc_res != VK_SUCCESS) {
+         pvr_srv_winsys_mark_deferred_loss(
+            srv_ws,
+            "PVR Services deferred SW fence increment failed");
+      }
       return;
    }
 
@@ -74,6 +80,11 @@ static void pvr_srv_sync_complete_deferred(struct pvr_srv_winsys *srv_ws,
    if (watch_fd >= 0)
       close(watch_fd);
    close(sw_tl_fd);
+   if (fatal_handoff_failure) {
+      pvr_srv_winsys_mark_deferred_loss(
+         srv_ws,
+         "PVR Services deferred fence handoff failed");
+   }
 }
 
 static VkResult pvr_srv_sync_init(struct vk_device *device,
@@ -135,7 +146,7 @@ static void pvr_set_sync_state(struct pvr_srv_sync *srv_sync, bool signaled)
       u_cnd_monotonic_broadcast(&srv_sync->cond);
    mtx_unlock(&srv_sync->mtx);
 
-   pvr_srv_sync_complete_deferred(srv_ws, sw_tl_fd, -1, signaled);
+   pvr_srv_sync_complete_deferred(srv_ws, sw_tl_fd, -1, signaled, signaled);
 }
 
 void pvr_srv_set_sync_payload(struct pvr_srv_sync *srv_sync, int payload)
@@ -144,6 +155,7 @@ void pvr_srv_set_sync_payload(struct pvr_srv_sync *srv_sync, int payload)
    int watch_fd = -1;
    struct pvr_srv_winsys *srv_ws;
    bool immediate_signal = (payload == -1);
+   bool fatal_handoff_failure = false;
 
    mtx_lock(&srv_sync->mtx);
    if (srv_sync->fd != -1)
@@ -157,13 +169,18 @@ void pvr_srv_set_sync_payload(struct pvr_srv_sync *srv_sync, int payload)
    srv_sync->signaled = (payload == -1);
    if (sw_tl_fd >= 0 && payload >= 0) {
       watch_fd = os_dupfd_cloexec(payload);
-      if (watch_fd < 0)
-         immediate_signal = false;
+      if (watch_fd < 0) {
+         if (pvr_sync_fd_poll_ready(payload) > 0)
+            immediate_signal = true;
+         else
+            fatal_handoff_failure = true;
+      }
    }
    u_cnd_monotonic_broadcast(&srv_sync->cond);
    mtx_unlock(&srv_sync->mtx);
 
-   pvr_srv_sync_complete_deferred(srv_ws, sw_tl_fd, watch_fd, immediate_signal);
+   pvr_srv_sync_complete_deferred(srv_ws, sw_tl_fd, watch_fd, immediate_signal,
+                                  fatal_handoff_failure);
 }
 
 VkResult pvr_srv_sync_dup_fd(struct pvr_srv_sync *srv_sync, int *fd_out)
@@ -459,6 +476,8 @@ static VkResult pvr_srv_sync_move(struct vk_device *device,
       int dst_old_sw_tl_fd;
       int watch_fd = -1;
       struct pvr_srv_winsys *dst_ws;
+      bool dst_immediate = moved_signaled;
+      bool fatal_handoff_failure = false;
       mtx_lock(&srv_dst_sync->mtx);
       if (srv_dst_sync->fd != -1)
          close(srv_dst_sync->fd);
@@ -467,15 +486,22 @@ static VkResult pvr_srv_sync_move(struct vk_device *device,
       srv_dst_sync->fd = moved_fd;
       srv_dst_sync->signaled = moved_signaled;
       srv_dst_sync->deferred_sw_timeline_fd = moved_sw_tl_fd;
-      if (dst_old_sw_tl_fd >= 0 && !moved_signaled && moved_fd >= 0)
+      if (dst_old_sw_tl_fd >= 0 && !moved_signaled && moved_fd >= 0) {
          watch_fd = os_dupfd_cloexec(moved_fd);
+         if (watch_fd < 0) {
+            if (pvr_sync_fd_poll_ready(moved_fd) > 0)
+               dst_immediate = true;
+            else
+               fatal_handoff_failure = true;
+         }
+      }
       if (moved_signaled || moved_fd >= 0)
          u_cnd_monotonic_broadcast(&srv_dst_sync->cond);
       mtx_unlock(&srv_dst_sync->mtx);
 
       if (dst_old_sw_tl_fd >= 0) {
          pvr_srv_sync_complete_deferred(dst_ws, dst_old_sw_tl_fd, watch_fd,
-                                        moved_signaled);
+                                        dst_immediate, fatal_handoff_failure);
       }
       return VK_SUCCESS;
    }

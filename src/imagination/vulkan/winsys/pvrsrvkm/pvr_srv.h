@@ -112,14 +112,13 @@ struct pvr_srv_deferred_bridge {
    bool mtx_initialized;
    bool started;
    bool stop;
+   bool failed;
    thrd_t thread;
    int wake_pipe[2];
    uint64_t next_id;
    uint32_t count;
    uint32_t capacity;
    struct pvr_srv_deferred_watch *watches;
-   struct pvr_srv_deferred_watch *thread_watches;
-   struct pollfd *pollfds;
 };
 
 struct pvr_srv_winsys {
@@ -182,6 +181,9 @@ VkResult pvr_srv_sync_get_presignaled_sync(struct pvr_device *device,
 void pvr_srv_winsys_watch_deferred_fence(struct pvr_srv_winsys *srv_ws,
                                          int gpu_fd,
                                          int sw_timeline_fd);
+
+void pvr_srv_winsys_mark_deferred_loss(struct pvr_srv_winsys *srv_ws,
+                                       const char *msg);
 
 static inline uint64_t pvr_srv_kick_retry_deadline_ns(void)
 {

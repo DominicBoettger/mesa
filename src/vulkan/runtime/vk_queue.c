@@ -748,6 +748,37 @@ vk_queue_submit_final(struct vk_queue *queue,
    if (unlikely(result != VK_SUCCESS))
       return result;
 
+   if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_DEFERRED &&
+       submit->_has_binary_permanent_semaphore_wait) {
+      for (uint32_t i = 0; i < submit->wait_count; i++) {
+         if ((submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE) ||
+             submit->_wait_temps[i] != NULL)
+            continue;
+
+         if (!(submit->waits[i].sync->type->features &
+               VK_SYNC_FEATURE_CPU_RESET))
+            continue;
+
+         bool was_signaled = false;
+         for (uint32_t j = 0; j < submit->signal_count; j++) {
+            if (submit->signals[j].sync == submit->waits[i].sync) {
+               was_signaled = true;
+               break;
+            }
+         }
+
+         if (!was_signaled) {
+            result = vk_sync_reset(queue->base.device,
+                                   submit->waits[i].sync);
+            if (unlikely(result != VK_SUCCESS)) {
+               return vk_device_set_lost(queue->base.device,
+                                         "vk_sync_reset failed (%d)",
+                                         result);
+            }
+         }
+      }
+   }
+
    if (submit->_signal_points) {
       for (uint32_t i = 0; i < submit->signal_count; i++) {
          if (submit->_signal_points[i] == NULL)
@@ -843,20 +874,27 @@ vk_device_export_deferred_sync_file(struct vk_device *device,
    if (sync->type->init_deferred_sync_file == NULL)
       return VK_TIMEOUT;
 
-   for (int pass = 0; pass < 2; pass++) {
-      bool had_busy_queue = false;
+   const uint64_t deadline = vk_queue_get_max_abs_timeout_ns();
+   uint32_t retries = 0;
 
+   for (;;) {
+      VkResult probe = vk_sync_wait(device, sync, 0, VK_SYNC_WAIT_PENDING, 0);
+      if (probe == VK_SUCCESS)
+         return vk_sync_export_sync_file(device, sync, sync_file);
+      if (probe != VK_TIMEOUT)
+         return probe;
+
+      if (vk_device_is_lost_no_report(device))
+         return VK_ERROR_DEVICE_LOST;
+
+      bool had_busy_queue = false;
       vk_foreach_queue(queue, device) {
-         if (pass == 0) {
-            if (mtx_trylock(&queue->submit.mutex) != thrd_success) {
-               had_busy_queue = true;
-               continue;
-            }
-         } else {
-            mtx_lock(&queue->submit.mutex);
+         if (mtx_trylock(&queue->submit.mutex) != thrd_success) {
+            had_busy_queue = true;
+            continue;
          }
 
-         VkResult probe = vk_sync_wait(device, sync, 0, VK_SYNC_WAIT_PENDING, 0);
+         probe = vk_sync_wait(device, sync, 0, VK_SYNC_WAIT_PENDING, 0);
          if (probe == VK_SUCCESS) {
             mtx_unlock(&queue->submit.mutex);
             return vk_sync_export_sync_file(device, sync, sync_file);
@@ -902,6 +940,19 @@ vk_device_export_deferred_sync_file(struct vk_device *device,
 
       if (!had_busy_queue)
          break;
+
+      if (vk_device_check_status(device) == VK_ERROR_DEVICE_LOST)
+         return VK_ERROR_DEVICE_LOST;
+
+      if (deadline != UINT64_MAX && (uint64_t)os_time_get_nano() >= deadline)
+         return vk_device_set_lost(device, "Maximum timeout exceeded!");
+
+      if (retries++ < 8) {
+         thrd_yield();
+      } else {
+         struct timespec sleep_ts = { .tv_nsec = 100 * 1000 };
+         thrd_sleep(&sleep_ts, NULL);
+      }
    }
 
    VkResult probe = vk_sync_wait(device, sync, 0, VK_SYNC_WAIT_PENDING, 0);
@@ -1329,6 +1380,48 @@ vk_queue_submit_move_binary_waits_to_temps(struct vk_device *device,
 }
 
 static VkResult
+vk_queue_submit_capture_ready_binary_waits(struct vk_device *device,
+                                           struct vk_queue_submit *submit)
+{
+   if (!submit->_has_binary_permanent_semaphore_wait)
+      return VK_SUCCESS;
+
+   for (uint32_t i = 0; i < submit->wait_count; i++) {
+      struct vk_sync *sync = submit->waits[i].sync;
+      if ((sync->flags & (VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHARED)) ||
+          submit->_wait_temps[i] != NULL)
+         continue;
+
+      if (sync->type->move == NULL ||
+          !(sync->type->features & VK_SYNC_FEATURE_WAIT_PENDING))
+         continue;
+
+      VkResult probe = vk_sync_wait(device, sync, 0, VK_SYNC_WAIT_PENDING, 0);
+      if (probe == VK_TIMEOUT)
+         continue;
+      if (unlikely(probe != VK_SUCCESS))
+         return probe;
+
+      VkResult res = vk_sync_create(device,
+                                    sync->type,
+                                    0 /* flags */,
+                                    0 /* initial value */,
+                                    &submit->_wait_temps[i]);
+      if (unlikely(res != VK_SUCCESS))
+         return res;
+
+      res = vk_sync_move(device, submit->_wait_temps[i], sync);
+      if (unlikely(res != VK_SUCCESS))
+         return res;
+
+      submit->_has_detached_wait_payload = true;
+      submit->waits[i].sync = submit->_wait_temps[i];
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
 vk_queue_submit(struct vk_queue *queue,
                 struct vk_queue_submit *submit)
 {
@@ -1420,6 +1513,10 @@ vk_queue_submit(struct vk_queue *queue,
       return result;
 
    case VK_QUEUE_SUBMIT_MODE_DEFERRED:
+      result = vk_queue_submit_capture_ready_binary_waits(device, submit);
+      if (unlikely(result != VK_SUCCESS))
+         goto fail;
+
       vk_queue_push_submit(queue, submit);
       return vk_device_flush(queue->base.device);
 
