@@ -417,7 +417,15 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
    }
 
    struct vk_sync *shmem_sync = NULL;
-   if (sub_cmd->uses_device_global_shmem) {
+   if (sub_cmd->uses_global_shmem) {
+      if (device->ws->ops->compute_ctx_wait_idle) {
+         result = device->ws->ops->compute_ctx_wait_idle(compute_ctx->ws_ctx);
+         if (result != VK_SUCCESS) {
+            vk_sync_destroy(&device->vk, signal_sync);
+            return result;
+         }
+      }
+
       result = vk_sync_create(&device->vk,
                               &device->pdevice->ws->syncobj_type,
                               0U,
@@ -429,6 +437,13 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
       }
 
       simple_mtx_lock(&device->compute_global_shmem_sync_mtx);
+      if (device->compute_global_shmem_poisoned) {
+         simple_mtx_unlock(&device->compute_global_shmem_sync_mtx);
+         vk_sync_destroy(&device->vk, shmem_sync);
+         vk_sync_destroy(&device->vk, signal_sync);
+         return vk_error(device, VK_ERROR_DEVICE_LOST);
+      }
+
       if (device->compute_global_shmem_sync &&
           device->compute_global_shmem_last_queue != queue) {
          struct vk_sync_wait shmem_wait = {
@@ -451,7 +466,7 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
                                             dev_info,
                                             signal_sync);
    if (result != VK_SUCCESS) {
-      if (sub_cmd->uses_device_global_shmem)
+      if (sub_cmd->uses_global_shmem)
          simple_mtx_unlock(&device->compute_global_shmem_sync_mtx);
       if (shmem_sync)
          vk_sync_destroy(&device->vk, shmem_sync);
@@ -459,7 +474,7 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
       return result;
    }
 
-   if (sub_cmd->uses_device_global_shmem) {
+   if (sub_cmd->uses_global_shmem) {
       struct vk_sync_wait shmem_src = {
          .sync = signal_sync,
          .stage_mask = ~(VkPipelineStageFlags2)0,
@@ -470,21 +485,29 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
       };
       VkResult clone_res =
          device->ws->ops->null_job_submit(device->ws, &shmem_src, 1U, &shmem_dst);
-      if (device->compute_global_shmem_sync) {
-         vk_sync_destroy(&device->vk, device->compute_global_shmem_sync);
-         device->compute_global_shmem_sync = NULL;
-      }
       if (clone_res == VK_SUCCESS) {
+         if (device->compute_global_shmem_sync)
+            vk_sync_destroy(&device->vk, device->compute_global_shmem_sync);
          device->compute_global_shmem_sync = shmem_sync;
          device->compute_global_shmem_last_queue = queue;
       } else {
          vk_sync_destroy(&device->vk, shmem_sync);
-         (void)vk_sync_wait(&device->vk,
-                            signal_sync,
-                            0U,
-                            VK_SYNC_WAIT_COMPLETE,
-                            UINT64_MAX);
+         VkResult wait_res = vk_sync_wait(&device->vk,
+                                          signal_sync,
+                                          0U,
+                                          VK_SYNC_WAIT_COMPLETE,
+                                          UINT64_MAX);
+         if (device->compute_global_shmem_sync) {
+            vk_sync_destroy(&device->vk, device->compute_global_shmem_sync);
+            device->compute_global_shmem_sync = NULL;
+         }
          device->compute_global_shmem_last_queue = NULL;
+         if (wait_res != VK_SUCCESS) {
+            device->compute_global_shmem_sync = signal_sync;
+            device->compute_global_shmem_poisoned = true;
+            simple_mtx_unlock(&device->compute_global_shmem_sync_mtx);
+            return vk_error(device, VK_ERROR_DEVICE_LOST);
+         }
       }
       simple_mtx_unlock(&device->compute_global_shmem_sync_mtx);
    }

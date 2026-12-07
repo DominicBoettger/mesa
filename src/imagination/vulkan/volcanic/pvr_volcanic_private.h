@@ -467,7 +467,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t draw_count;
    uint32_t num_shared_regs;
    bool uses_barrier;
-   bool uses_device_global_shmem;
+   bool uses_global_shmem;
    bool last_was_fence;
    bool barrier_pending;
    bool cdm_terminated;

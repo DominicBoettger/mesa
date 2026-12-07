@@ -805,6 +805,7 @@ PER_ARCH_FUNCS(volcanic);
       .render_submit = pvr_##arch##_srv_winsys_render_submit,                 \
       .compute_ctx_create = pvr_srv_winsys_compute_ctx_create,                \
       .compute_ctx_destroy = pvr_srv_winsys_compute_ctx_destroy,              \
+      .compute_ctx_wait_idle = pvr_srv_winsys_compute_ctx_wait_idle,          \
       .compute_submit = pvr_##arch##_srv_winsys_compute_submit,               \
       .transfer_ctx_create = pvr_srv_winsys_transfer_ctx_create,              \
       .transfer_ctx_destroy = pvr_srv_winsys_transfer_ctx_destroy,            \

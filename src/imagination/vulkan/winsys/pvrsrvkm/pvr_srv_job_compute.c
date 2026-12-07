@@ -277,6 +277,27 @@ void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
    vk_free(srv_ws->base.alloc, srv_ctx);
 }
 
+VkResult pvr_srv_winsys_compute_ctx_wait_idle(struct pvr_winsys_compute_ctx *ctx)
+{
+   struct pvr_srv_winsys_compute_ctx *srv_ctx =
+      to_pvr_srv_winsys_compute_ctx(ctx);
+
+   if (srv_ctx->umq_lost)
+      return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+
+   if (srv_ctx->last_submit_sync_fd >= 0) {
+      if (sync_wait(srv_ctx->last_submit_sync_fd, -1)) {
+         if (errno == ENOMEM)
+            return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+      }
+      close(srv_ctx->last_submit_sync_fd);
+      srv_ctx->last_submit_sync_fd = -1;
+   }
+
+   return VK_SUCCESS;
+}
+
 VkResult pvr_volcanic_srv_winsys_compute_submit(
    const struct pvr_winsys_compute_ctx *ctx,
    const struct pvr_winsys_compute_submit_info *submit_info,
@@ -334,15 +355,10 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       /* srv_ctx->cb_queue_bo is shared across submits on this UMQ compute
        * context; wait for the prior kick on this context before resetting slots.
        */
-      if (srv_ctx->last_submit_sync_fd >= 0) {
-         if (sync_wait(srv_ctx->last_submit_sync_fd, -1)) {
-            if (errno == ENOMEM)
-               return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-            return vk_error(NULL, VK_ERROR_DEVICE_LOST);
-         }
-         close(srv_ctx->last_submit_sync_fd);
-         srv_ctx->last_submit_sync_fd = -1;
-      }
+      result = pvr_srv_winsys_compute_ctx_wait_idle(
+         (struct pvr_winsys_compute_ctx *)ctx);
+      if (result != VK_SUCCESS)
+         return result;
 
       for (unsigned slot = 0U; slot < 4U; slot++) {
          uint64_t *cbq_slot =
@@ -436,7 +452,14 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
          /* Fall back to draining synchronously if fd duplication fails so the
           * next submit cannot overwrite an active cb_queue_bo.
           */
-         (void)sync_wait(fence, -1);
+         if (sync_wait(fence, -1) != 0) {
+            srv_ctx->umq_lost = true;
+            if (signal_sync)
+               pvr_srv_set_sync_payload(to_srv_sync(signal_sync), fence);
+            else
+               close(fence);
+            return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+         }
       }
    }
 

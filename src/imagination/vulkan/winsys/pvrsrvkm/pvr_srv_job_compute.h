@@ -44,6 +44,7 @@ struct pvr_srv_winsys_compute_ctx {
    struct pvr_winsys_vma *cb_queue_vma;
    uint64_t cb_queue_va;
    int last_submit_sync_fd;
+   bool umq_lost;
 };
 
 #define to_pvr_srv_winsys_compute_ctx(ctx) \
@@ -59,6 +60,7 @@ VkResult pvr_srv_winsys_compute_ctx_create(
    const struct pvr_device_info *dev_info,
    struct pvr_winsys_compute_ctx **const ctx_out);
 void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx);
+VkResult pvr_srv_winsys_compute_ctx_wait_idle(struct pvr_winsys_compute_ctx *ctx);
 
 #ifdef PVR_PER_ARCH
 VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(

@@ -963,7 +963,8 @@ static bool lower_shared_io_to_global(nir_builder *b,
    }
 
    nir_src *offset_src = nir_get_io_offset_src(intr);
-   nir_def *shmem_buf_offset = nir_imul_imm(b, wg_idx, info->shared_size);
+   nir_def *shmem_buf_offset =
+      nir_imul_imm(b, wg_idx, pco_global_shmem_stride(info->shared_size));
    nir_def *byte_off = offset_src->ssa;
    if (nir_intrinsic_has_base(intr))
       byte_off = nir_iadd_imm(b, byte_off, nir_intrinsic_base(intr));

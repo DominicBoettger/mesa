@@ -100,6 +100,7 @@ struct pvr_device {
    simple_mtx_t compute_global_shmem_sync_mtx;
    struct vk_sync *compute_global_shmem_sync;
    struct pvr_queue *compute_global_shmem_last_queue;
+   bool compute_global_shmem_poisoned;
    bool compute_spill_debug_pending;
    struct {
       struct vk_device_dispatch_table command_dispatch;
