@@ -21,9 +21,11 @@
  * SOFTWARE.
  */
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <unistd.h>
 #include <poll.h>
 #include <vulkan/vulkan.h>
@@ -48,6 +50,7 @@ static VkResult pvr_srv_sync_init(struct vk_device *device,
 {
    struct pvr_srv_sync *srv_sync = to_srv_sync(sync);
 
+   simple_mtx_init(&srv_sync->mtx, mtx_plain);
    srv_sync->signaled = initial_value ? true : false;
    srv_sync->fd = -1;
 
@@ -60,26 +63,52 @@ void pvr_srv_sync_finish(struct vk_device *device, struct vk_sync *sync)
 
    if (srv_sync->fd != -1)
       close(srv_sync->fd);
+   simple_mtx_destroy(&srv_sync->mtx);
 }
 
 /* Note: function closes the fd. */
 static void pvr_set_sync_state(struct pvr_srv_sync *srv_sync, bool signaled)
 {
+   simple_mtx_lock(&srv_sync->mtx);
    if (srv_sync->fd != -1) {
       close(srv_sync->fd);
       srv_sync->fd = -1;
    }
 
    srv_sync->signaled = signaled;
+   simple_mtx_unlock(&srv_sync->mtx);
 }
 
 void pvr_srv_set_sync_payload(struct pvr_srv_sync *srv_sync, int payload)
 {
+   simple_mtx_lock(&srv_sync->mtx);
    if (srv_sync->fd != -1)
       close(srv_sync->fd);
 
    srv_sync->fd = payload;
    srv_sync->signaled = (payload == -1);
+   simple_mtx_unlock(&srv_sync->mtx);
+}
+
+VkResult pvr_srv_sync_dup_fd(struct pvr_srv_sync *srv_sync, int *fd_out)
+{
+   int dup_fd = -1;
+
+   simple_mtx_lock(&srv_sync->mtx);
+   if (srv_sync->fd >= 0) {
+      dup_fd = os_dupfd_cloexec(srv_sync->fd);
+      if (dup_fd < 0) {
+         simple_mtx_unlock(&srv_sync->mtx);
+         return vk_errorf(NULL,
+                          VK_ERROR_OUT_OF_HOST_MEMORY,
+                          "dup called on wait sync failed, Errno: %s",
+                          strerror(errno));
+      }
+   }
+   simple_mtx_unlock(&srv_sync->mtx);
+
+   *fd_out = dup_fd;
+   return VK_SUCCESS;
 }
 
 static VkResult pvr_srv_sync_signal(struct vk_device *device,
@@ -162,41 +191,54 @@ static VkResult pvr_srv_sync_get_status(struct vk_device *device,
                                         uint64_t abs_timeout_ns)
 {
    struct pvr_srv_sync *srv_sync = to_srv_sync(wait);
+   bool signaled;
+   int fd = -1;
 
-   if (srv_sync->signaled) {
-      assert(srv_sync->fd == -1);
+   /* Snapshot and dup under srv_sync->mtx so concurrent deferred submission
+    * publishing or replacing the sync payload never races or closes an in-use
+    * descriptor during poll/ioctl.
+    */
+   simple_mtx_lock(&srv_sync->mtx);
+   signaled = srv_sync->signaled;
+   if (!signaled && srv_sync->fd >= 0) {
+      fd = os_dupfd_cloexec(srv_sync->fd);
+      if (fd < 0) {
+         simple_mtx_unlock(&srv_sync->mtx);
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+   simple_mtx_unlock(&srv_sync->mtx);
+
+   if (signaled) {
+      assert(fd == -1);
       return VK_SUCCESS;
    }
 
-   /* Snapshot the fd without mutating srv_sync so concurrent fence waits or
-    * status queries cannot close an in-use descriptor out from under another
-    * caller.
-    */
-   const int fd = srv_sync->fd;
    if (fd == -1)
       return VK_TIMEOUT;
 
+   VkResult result = VK_SUCCESS;
    const int timeout_ms = pvr_get_relative_time_ms(abs_timeout_ns);
    if (timeout_ms == 0) {
       const int poll_ret = pvr_sync_fd_poll_ready(fd);
-      if (poll_ret == 0)
-         return VK_TIMEOUT;
-      if (poll_ret < 0) {
+      if (poll_ret == 0) {
+         result = VK_TIMEOUT;
+      } else if (poll_ret < 0) {
          if (device) {
             struct pvr_device *pvr_dev = container_of(device, struct pvr_device, vk);
             if (pvr_dev->ws->is_volcanic)
                p_atomic_set(&pvr_dev->volcanic_unquiesced_loss, 1);
             p_atomic_set(&pvr_dev->ws->device_lost, 1);
          }
-         return vk_device_set_lost(device,
-                                   "PVR Services sync poll failed (%d)",
-                                   errno);
+         result = vk_device_set_lost(device,
+                                     "PVR Services sync poll failed (%d)",
+                                     errno);
       }
    } else if (pvr_sync_fd_wait_until(fd, abs_timeout_ns)) {
       if (errno == ETIME) {
-         return VK_TIMEOUT;
+         result = VK_TIMEOUT;
       } else if (errno == ENOMEM) {
-         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       } else {
          if (device) {
             struct pvr_device *pvr_dev = container_of(device, struct pvr_device, vk);
@@ -204,13 +246,14 @@ static VkResult pvr_srv_sync_get_status(struct vk_device *device,
                p_atomic_set(&pvr_dev->volcanic_unquiesced_loss, 1);
             p_atomic_set(&pvr_dev->ws->device_lost, 1);
          }
-         return vk_device_set_lost(device,
-                                   "PVR Services sync wait failed (%d)",
-                                   errno);
+         result = vk_device_set_lost(device,
+                                     "PVR Services sync wait failed (%d)",
+                                     errno);
       }
    }
 
-   return VK_SUCCESS;
+   close(fd);
+   return result;
 }
 
 /* abs_timeout_ns == 0 -> Get status without waiting.
@@ -262,9 +305,22 @@ static VkResult pvr_srv_sync_move(struct vk_device *device,
    struct pvr_srv_sync *srv_src_sync = to_srv_sync(src);
 
    if (!(dst->flags & VK_SYNC_IS_SHARED) && !(src->flags & VK_SYNC_IS_SHARED)) {
-      pvr_srv_set_sync_payload(srv_dst_sync, srv_src_sync->fd);
+      if (srv_dst_sync == srv_src_sync)
+         return VK_SUCCESS;
+
+      simple_mtx_lock(&srv_src_sync->mtx);
+      int moved_fd = srv_src_sync->fd;
+      bool moved_signaled = srv_src_sync->signaled;
       srv_src_sync->fd = -1;
-      pvr_srv_sync_reset(device, src);
+      srv_src_sync->signaled = false;
+      simple_mtx_unlock(&srv_src_sync->mtx);
+
+      simple_mtx_lock(&srv_dst_sync->mtx);
+      if (srv_dst_sync->fd != -1)
+         close(srv_dst_sync->fd);
+      srv_dst_sync->fd = moved_fd;
+      srv_dst_sync->signaled = moved_signaled;
+      simple_mtx_unlock(&srv_dst_sync->mtx);
       return VK_SUCCESS;
    }
 
@@ -296,22 +352,26 @@ static VkResult pvr_srv_sync_export_sync_file(struct vk_device *device,
 {
    struct pvr_srv_sync *srv_sync = to_srv_sync(sync);
    VkResult result;
-   int fd;
+   int fd = -1;
 
-   if (srv_sync->fd < 0) {
+   result = pvr_srv_sync_dup_fd(srv_sync, &fd);
+   if (result != VK_SUCCESS)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (fd < 0) {
       struct pvr_device *driver_device =
          container_of(device, struct pvr_device, vk);
 
       result = pvr_srv_sync_get_presignaled_sync(driver_device, &srv_sync);
       if (result != VK_SUCCESS)
          return result;
+
+      result = pvr_srv_sync_dup_fd(srv_sync, &fd);
+      if (result != VK_SUCCESS)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   assert(srv_sync->fd >= 0);
-
-   fd = os_dupfd_cloexec(srv_sync->fd);
-   if (fd < 0)
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   assert(fd >= 0);
 
    *sync_file = fd;
 

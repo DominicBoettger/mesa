@@ -618,19 +618,13 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
 
    if (submit_info->wait) {
       struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);
-
-      if (srv_wait_sync->fd >= 0) {
-         in_fd = os_dupfd_cloexec(srv_wait_sync->fd);
-         if (in_fd == -1) {
-            if (umq_slot)
-               pvr_srv_umq_slot_release_idle((struct pvr_srv_winsys *)srv_ws,
-                                             srv_ctx,
-                                             umq_slot);
-            return vk_errorf(NULL,
-                             VK_ERROR_OUT_OF_HOST_MEMORY,
-                             "dup called on wait sync failed, Errno: %s",
-                             strerror(errno));
-         }
+      result = pvr_srv_sync_dup_fd(srv_wait_sync, &in_fd);
+      if (result != VK_SUCCESS) {
+         if (umq_slot)
+            pvr_srv_umq_slot_release_idle((struct pvr_srv_winsys *)srv_ws,
+                                          srv_ctx,
+                                          umq_slot);
+         return result;
       }
    }
 

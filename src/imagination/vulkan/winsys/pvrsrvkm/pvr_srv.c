@@ -1143,7 +1143,9 @@ static VkResult pvr_srv_create_presignaled_sync(struct pvr_device *device,
       goto err_destroy_sync;
 
    *out_sync = to_srv_sync(sync);
+   simple_mtx_lock(&(*out_sync)->mtx);
    (*out_sync)->signaled = true;
+   simple_mtx_unlock(&(*out_sync)->mtx);
 
    close(timeline_fd);
 

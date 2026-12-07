@@ -967,63 +967,86 @@ kgsl_syncobj_wait(struct tu_device *device,
                   struct kgsl_syncobj *s,
                   uint64_t abs_timeout_ns)
 {
-   if (s->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
+   pthread_mutex_lock(&device->submit_mutex);
+   while (s->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
       /* If this syncobj is unsignaled we need to wait for it to resolve to a
        * valid syncobj prior to letting the rest of the wait continue, this
        * avoids needing kernel support for wait-before-signal semantics.
        */
 
-      if (abs_timeout_ns == 0)
-         return VK_TIMEOUT; // If this is a simple poll then we can return early
+      if (abs_timeout_ns == 0) {
+         pthread_mutex_unlock(&device->submit_mutex);
+         return VK_TIMEOUT;
+      }
 
-      pthread_mutex_lock(&device->submit_mutex);
       struct timespec abstime;
       timespec_from_nsec(&abstime, abs_timeout_ns);
 
-      while (s->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
-         int ret;
-         if (abs_timeout_ns == UINT64_MAX) {
-            ret = pthread_cond_wait(&device->timeline_cond,
-                                    &device->submit_mutex);
-         } else {
-            ret = pthread_cond_timedwait(&device->timeline_cond,
-                                         &device->submit_mutex, &abstime);
-         }
-         if (ret != 0) {
-            pthread_mutex_unlock(&device->submit_mutex);
-            if (ret == ETIMEDOUT)
-               return VK_TIMEOUT;
-
-            return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL pending sync wait failed: %s", strerror(ret));
-         }
+      int ret;
+      if (abs_timeout_ns == UINT64_MAX) {
+         ret = pthread_cond_wait(&device->timeline_cond,
+                                 &device->submit_mutex);
+      } else {
+         ret = pthread_cond_timedwait(&device->timeline_cond,
+                                      &device->submit_mutex, &abstime);
       }
+      if (ret != 0) {
+         if (ret == ETIMEDOUT) {
+            if (s->state != KGSL_SYNCOBJ_STATE_UNSIGNALED)
+               break;
+            pthread_mutex_unlock(&device->submit_mutex);
+            return VK_TIMEOUT;
+         }
 
-      pthread_mutex_unlock(&device->submit_mutex);
+         pthread_mutex_unlock(&device->submit_mutex);
+         return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL pending sync wait failed: %s", strerror(ret));
+      }
    }
 
-   switch (s->state) {
+   enum kgsl_syncobj_state state = s->state;
+   struct tu_queue *queue = s->queue;
+   uint32_t timestamp = s->timestamp;
+   int fd = s->fd;
+   pthread_mutex_unlock(&device->submit_mutex);
+
+   switch (state) {
    case KGSL_SYNCOBJ_STATE_SIGNALED:
       return VK_SUCCESS;
 
    case KGSL_SYNCOBJ_STATE_UNSIGNALED:
       return VK_TIMEOUT;
 
-   case KGSL_SYNCOBJ_STATE_TS: {
-      return wait_timestamp_safe(device, s->queue->msm_queue_id, s->timestamp, abs_timeout_ns);
-   }
+   case KGSL_SYNCOBJ_STATE_TS:
+      return wait_timestamp_safe(device, queue->msm_queue_id, timestamp, abs_timeout_ns);
 
    case KGSL_SYNCOBJ_STATE_FD: {
-      int ret = sync_wait(s->fd, get_relative_ms(abs_timeout_ns));
-      if (ret) {
-         const int error = errno;
-         if (error == ETIME)
-            return VK_TIMEOUT;
+      struct pollfd pfd = {
+         .fd = fd,
+         .events = POLLIN,
+      };
+      int ret;
+      do {
+         ret = poll(&pfd, 1, get_relative_ms(abs_timeout_ns));
+         if (ret > 0) {
+            if (pfd.revents & (POLLERR | POLLNVAL)) {
+               errno = EINVAL;
+               ret = -1;
+            }
+            break;
+         } else if (ret == 0) {
+            errno = ETIME;
+            break;
+         }
+      } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
 
-         return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL sync FD wait failed: fd %d, errno %d (%s)", s->fd, error,
-                          strerror(error));
-      } else {
+      if (ret > 0)
          return VK_SUCCESS;
-      }
+      if (ret == 0)
+         return VK_TIMEOUT;
+
+      const int error = errno;
+      return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL sync FD wait failed: fd %d, errno %d (%s)", fd, error,
+                       strerror(error));
    }
 
    default:
