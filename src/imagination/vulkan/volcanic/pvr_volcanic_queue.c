@@ -30,7 +30,6 @@
 #include "pvr_winsys.h"
 #include "util/macros.h"
 #include "util/os_time.h"
-#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -1764,24 +1763,6 @@ static void pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
    }
 }
 
-static uint64_t
-pvr_volcanic_get_max_abs_timeout_ns(void)
-{
-   static int max_timeout_ms = -1;
-   int val = p_atomic_read(&max_timeout_ms);
-   if (val < 0) {
-      val = (int)debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
-      if (val < 0)
-         val = 0;
-      p_atomic_set(&max_timeout_ms, val);
-   }
-
-   if (val == 0)
-      return UINT64_MAX;
-
-   return (uint64_t)os_time_get_absolute_timeout((uint64_t)val * 1000000ULL);
-}
-
 static VkResult
 pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
 {
@@ -1790,7 +1771,7 @@ pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
    if (!queue->volcanic_wait_sync)
       return VK_SUCCESS;
 
-   const uint64_t overall_deadline = pvr_volcanic_get_max_abs_timeout_ns();
+   const uint64_t overall_deadline = vk_queue_get_max_abs_timeout_ns();
    for (;;) {
       if (vk_device_is_lost_no_report(&device->vk))
          return VK_ERROR_DEVICE_LOST;
@@ -2126,8 +2107,13 @@ PVR_PER_ARCH(QueueSubmit2)(VkQueue _queue,
       .queue = queue,
       .accepted = false,
    };
+
+   if (queue->vk.internally_synchronized)
+      simple_mtx_lock(&queue->volcanic_submit_mtx);
+
    struct pvr_volcanic_submit_scope *prev_scope = pvr_volcanic_submit_scope_tls;
    pvr_volcanic_submit_scope_tls = &scope;
+   VkResult result = VK_SUCCESS;
 
    if (submitCount > 1U) {
       bool any_submitted = false;
@@ -2140,35 +2126,36 @@ PVR_PER_ARCH(QueueSubmit2)(VkQueue _queue,
          if (!is_last && !non_empty)
             continue;
 
-         VkResult result = vk_common_QueueSubmit2(
+         result = vk_common_QueueSubmit2(
             _queue, 1U, &pSubmits[i], is_last ? _fence : VK_NULL_HANDLE);
          if (result != VK_SUCCESS) {
-            pvr_volcanic_submit_scope_tls = prev_scope;
             if (any_submitted || scope.accepted ||
                 result == VK_ERROR_DEVICE_LOST) {
-               return vk_device_set_lost(&queue->device->vk,
-                                         "queue submission failed (%d)",
-                                         result);
+               result = vk_device_set_lost(&queue->device->vk,
+                                           "queue submission failed (%d)",
+                                           result);
             }
-            return result;
+            goto out;
          }
          if (non_empty)
             any_submitted = true;
       }
-      pvr_volcanic_submit_scope_tls = prev_scope;
-      return VK_SUCCESS;
+      goto out;
    }
 
-   VkResult result =
-      vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
-   pvr_volcanic_submit_scope_tls = prev_scope;
+   result = vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
    if (result != VK_SUCCESS &&
        (result == VK_ERROR_DEVICE_LOST || scope.accepted)) {
-      return vk_device_set_lost(
+      result = vk_device_set_lost(
          &queue->device->vk,
          "queue submission failed after work was accepted (%d)",
          result);
    }
+
+out:
+   pvr_volcanic_submit_scope_tls = prev_scope;
+   if (queue->vk.internally_synchronized)
+      simple_mtx_unlock(&queue->volcanic_submit_mtx);
    return result;
 }
 
@@ -2193,11 +2180,14 @@ static VkResult pvr_volcanic_queue_init(
 
    *queue = (struct pvr_queue){ 0 };
    list_inithead(&queue->volcanic_inflight_bo_batches);
+   simple_mtx_init(&queue->volcanic_submit_mtx, mtx_plain);
 
    result =
       vk_queue_init(&queue->vk, &device->vk, pCreateInfo, index_in_family);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      simple_mtx_destroy(&queue->volcanic_submit_mtx);
       return result;
+   }
 
    if (device->ws->features.supports_threaded_submit) {
       result = vk_queue_enable_submit_thread(&queue->vk);
@@ -2231,6 +2221,7 @@ err_transfer_ctx_destroy:
    pvr_volcanic_transfer_ctx_destroy(transfer_ctx);
 err_vk_queue_finish:
    vk_queue_finish(&queue->vk);
+   simple_mtx_destroy(&queue->volcanic_submit_mtx);
    return result;
 }
 
@@ -2285,6 +2276,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
       (struct pvr_volcanic_compute_ctx *)queue->compute_ctx);
    pvr_volcanic_transfer_ctx_destroy(
       (struct pvr_volcanic_transfer_ctx *)queue->transfer_ctx);
+   simple_mtx_destroy(&queue->volcanic_submit_mtx);
 }
 
 VkResult pvr_volcanic_queues_create(struct pvr_device *device,

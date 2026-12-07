@@ -28,22 +28,27 @@
 #include "util/u_debug.h"
 #include "util/u_thread.h"
 
-static uint64_t
+static once_flag vk_queue_max_timeout_once = ONCE_FLAG_INIT;
+static uint64_t vk_queue_max_timeout_ms = 0;
+
+static void
+vk_queue_init_max_timeout_ms(void)
+{
+   int64_t val = debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
+   vk_queue_max_timeout_ms = val > 0 ? (uint64_t)val : 0;
+}
+
+uint64_t
 vk_queue_get_max_abs_timeout_ns(void)
 {
-   static int max_timeout_ms = -1;
-   int val = p_atomic_read(&max_timeout_ms);
-   if (val < 0) {
-      val = (int)debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
-      if (val < 0)
-         val = 0;
-      p_atomic_set(&max_timeout_ms, val);
-   }
+   call_once(&vk_queue_max_timeout_once, vk_queue_init_max_timeout_ms);
 
-   if (val == 0)
+   if (vk_queue_max_timeout_ms == 0 ||
+       vk_queue_max_timeout_ms > UINT64_MAX / 1000000ULL)
       return UINT64_MAX;
 
-   return (uint64_t)os_time_get_absolute_timeout((uint64_t)val * 1000000ULL);
+   return (uint64_t)os_time_get_absolute_timeout(
+      vk_queue_max_timeout_ms * 1000000ULL);
 }
 #include <inttypes.h>
 
@@ -261,6 +266,36 @@ vk_queue_submit_destroy(struct vk_queue *queue,
 {
    vk_queue_submit_cleanup(queue, submit);
    vk_queue_submit_free(queue, submit);
+}
+
+static bool
+vk_queue_submit_has_detached_wait_payload(const struct vk_queue_submit *submit)
+{
+   if (submit->_wait_temps == NULL)
+      return false;
+
+   for (uint32_t i = 0; i < submit->wait_count; i++) {
+      if (submit->_wait_temps[i] != NULL)
+         return true;
+   }
+
+   return false;
+}
+
+static VkResult
+vk_queue_submit_fail_destroy(struct vk_queue *queue,
+                             struct vk_queue_submit *submit,
+                             VkResult result)
+{
+   if (submit != NULL && vk_queue_submit_has_detached_wait_payload(submit)) {
+      result = vk_device_set_lost(
+         queue->base.device,
+         "queue submission failed with detached wait payload (%d)",
+         result);
+   }
+   if (submit != NULL)
+      vk_queue_submit_destroy(queue, submit);
+   return result;
 }
 
 static void
@@ -1023,8 +1058,7 @@ vk_queue_submit_create(struct vk_queue *queue,
    return VK_SUCCESS;
 
 fail:
-   vk_queue_submit_destroy(queue, submit);
-   return result;
+   return vk_queue_submit_fail_destroy(queue, submit, result);
 }
 
 static VkResult
@@ -1199,8 +1233,12 @@ vk_queue_submit(struct vk_queue *queue,
             if (!was_signaled) {
                result = vk_sync_reset(queue->base.device,
                                       submit->waits[i].sync);
-               if (unlikely(result != VK_SUCCESS))
+               if (unlikely(result != VK_SUCCESS)) {
+                  result = vk_device_set_lost(device,
+                                              "vk_sync_reset failed (%d)",
+                                              result);
                   goto fail;
+               }
             }
          }
       }
@@ -1227,8 +1265,7 @@ vk_queue_submit(struct vk_queue *queue,
    UNREACHABLE("Invalid submit mode");
 
 fail:
-   vk_queue_submit_destroy(queue, submit);
-   return result;
+   return vk_queue_submit_fail_destroy(queue, submit, result);
 }
 
 static VkResult
@@ -1254,7 +1291,7 @@ vk_queue_merge_submit(struct vk_queue *queue,
    if (likely(result == VK_SUCCESS)) {
       *last_submit = submit;
    } else {
-      vk_queue_submit_destroy(queue, submit);
+      result = vk_queue_submit_fail_destroy(queue, submit, result);
    }
 
    return result;
@@ -1383,11 +1420,11 @@ vk_common_QueueSubmit2(VkQueue _queue,
       struct vk_queue_submit *submit;
       result = vk_queue_submit_create(queue, &info, &submit);
       if (unlikely(result != VK_SUCCESS))
-         return result;
+         return vk_queue_submit_fail_destroy(queue, last_submit, result);
 
       result = vk_queue_merge_submit(queue, &last_submit, submit);
       if (unlikely(result != VK_SUCCESS))
-         return result;
+         return vk_queue_submit_fail_destroy(queue, last_submit, result);
    }
 
    if (last_submit != NULL) {
