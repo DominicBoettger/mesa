@@ -229,6 +229,7 @@ void pvr_volcanic_render_target_dataset_destroy(
 
    struct pvr_device *device = rt_dataset->device;
 
+   pvr_volcanic_diag_rt("destroy", -1, rt_dataset);
    if (rt_dataset->ws_rt_dataset)
       device->ws->ops->render_target_dataset_destroy(rt_dataset->ws_rt_dataset);
    pvr_volcanic_dump_rgn_dataset(rt_dataset);

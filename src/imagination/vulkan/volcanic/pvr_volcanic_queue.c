@@ -21,6 +21,7 @@
 #include "pvr_debug.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
+#include "pvr_free_list.h"
 #include "pvr_image.h"
 #include "pvr_macros.h"
 #include "util/u_math.h"
@@ -193,6 +194,75 @@ pvr_volcanic_diag_zls_log(struct pvr_volcanic_diag_frag_state *st, uint64_t job,
                           const struct pvr_volcanic_kmd_frag_stream_info *f,
                           uint64_t zlsctl_before,
                           const uint8_t *stream, uint32_t stream_len);
+
+static uint64_t
+pvr_volcanic_diag_bo_va(const struct pvr_bo *bo)
+{
+   return bo && bo->vma ? bo->vma->dev_addr.addr : 0U;
+}
+
+static uint64_t
+pvr_volcanic_diag_bo_size(const struct pvr_bo *bo)
+{
+   return bo && bo->vma ? bo->vma->size : 0U;
+}
+
+/* One line per RT dataset event (create, cache hit or miss, submit,
+ * destroy) with the dataset's identity and the device addresses of its
+ * buffers, so that a fault address can be placed in or outside them and
+ * each fragment job tied to the dataset it ran on. Part of the
+ * fragment-job log: written only when that log is on.
+ */
+void
+pvr_volcanic_diag_rt(const char *event, int64_t job,
+                     const struct pvr_rt_dataset *rt)
+{
+   if (!pvr_volcanic_diag_frag() || !rt)
+      return;
+   struct pvr_volcanic_diag_frag_state *st = &pvr_volcanic_diag_frag_state;
+   simple_mtx_lock(&st->mtx);
+   if (st->lines + 1U > st->max_lines) {
+      simple_mtx_unlock(&st->mtx);
+      return;
+   }
+   const struct pvr_free_list *lfl = rt->local_free_list;
+   const struct pvr_free_list *gfl = rt->global_free_list;
+   fprintf(st->out, "rango-diag: rt pid=%d %s job=%" PRId64 " rt=%p wh=%ux%u"
+           " samples=%u layers=%u ref=%d idx=%u ws=%p"
+           " tpc=0x%" PRIx64 "+0x%" PRIx64 " vheap_rtc=0x%" PRIx64 "+0x%" PRIx64
+           " rgn=0x%" PRIx64 "+0x%" PRIx64 " rgn_stride=0x%" PRIx64
+           " mta=0x%" PRIx64 "+0x%" PRIx64 " mlist=0x%" PRIx64 "+0x%" PRIx64
+           " rgn0=0x%" PRIx64 " rgn1=0x%" PRIx64
+           " lfl=0x%" PRIx64 "+0x%" PRIx64 " gfl=0x%" PRIx64 "+0x%" PRIx64 "\n",
+           (int)getpid(), event, job, (const void *)rt, rt->width, rt->height,
+           rt->samples, rt->layers, p_atomic_read(&rt->ref_count),
+           (unsigned)rt->rt_data_idx, (const void *)rt->ws_rt_dataset,
+           pvr_volcanic_diag_bo_va(rt->tpc_bo), pvr_volcanic_diag_bo_size(rt->tpc_bo),
+           pvr_volcanic_diag_bo_va(rt->vheap_rtc_bo), pvr_volcanic_diag_bo_size(rt->vheap_rtc_bo),
+           pvr_volcanic_diag_bo_va(rt->rgn_headers_bo), pvr_volcanic_diag_bo_size(rt->rgn_headers_bo),
+           rt->rgn_headers_stride,
+           pvr_volcanic_diag_bo_va(rt->mta_bo), pvr_volcanic_diag_bo_size(rt->mta_bo),
+           pvr_volcanic_diag_bo_va(rt->mlist_bo), pvr_volcanic_diag_bo_size(rt->mlist_bo),
+           rt->rt_datas[0].rgn_headers_dev_addr.addr, rt->rt_datas[1].rgn_headers_dev_addr.addr,
+           lfl ? pvr_volcanic_diag_bo_va(lfl->bo) : 0U, lfl ? lfl->size : 0U,
+           gfl ? pvr_volcanic_diag_bo_va(gfl->bo) : 0U, gfl ? gfl->size : 0U);
+   st->lines++;
+   simple_mtx_unlock(&st->mtx);
+}
+
+/* RANGO_DIAG_RT_NOCACHE=1 or the file /run/rango-diag/rt-nocache: every
+ * render pass gets a dataset of its own instead of the device cache's
+ * (read once per process).
+ */
+bool
+pvr_volcanic_diag_rt_nocache(void)
+{
+   static int nocache = -1;
+   if (nocache < 0)
+      nocache = debug_get_bool_option("RANGO_DIAG_RT_NOCACHE", false) ||
+                access("/run/rango-diag/rt-nocache", F_OK) == 0;
+   return nocache;
+}
 
 static void
 pvr_volcanic_diag_frag_log(const struct pvr_volcanic_kmd_frag_stream_info *f,
@@ -1110,6 +1180,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
    rango_submit_end(&cache);
    submit_info.rt_data_idx = rt_dataset->rt_data_idx;
+   pvr_volcanic_diag_rt("submit",
+                        (int64_t)p_atomic_read(&pvr_volcanic_diag_frag_state.jobs) - 1,
+                        rt_dataset);
    submit_info.frame_num = device->global_queue_present_count;
    submit_info.job_num = p_atomic_fetch_add(&device->global_cmd_buffer_submit_count, 1);
    submit_info.has_fragment_job = true;

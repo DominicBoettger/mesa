@@ -711,4 +711,11 @@ VkResult pvr_volcanic_render_target_dataset_create(
 void pvr_volcanic_render_target_dataset_destroy(
    struct pvr_rt_dataset *rt_dataset);
 
+/* rango-diag: RT dataset events in the fragment-job log, and the switch
+ * that bypasses the device's dataset cache.
+ */
+void pvr_volcanic_diag_rt(const char *event, int64_t job,
+                          const struct pvr_rt_dataset *rt);
+bool pvr_volcanic_diag_rt_nocache(void);
+
 #endif /* PVR_VOLCANIC_PRIVATE_H */

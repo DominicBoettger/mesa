@@ -55,6 +55,17 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
    width = MAX2(width, 1U);
    height = MAX2(height, 1U);
 
+   if (pvr_volcanic_diag_rt_nocache()) {
+      /* rango-diag: a dataset for this pass alone, owned by the caller */
+      VkResult res = pvr_volcanic_render_target_dataset_create(device, width, height,
+                                                               samples, layers, &rt);
+      if (res != VK_SUCCESS)
+         return res;
+      pvr_volcanic_diag_rt("nocache", -1, rt);
+      *dataset = rt;
+      return VK_SUCCESS;
+   }
+
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
    for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
       if (cache[i].width == width && cache[i].height == height &&
@@ -66,6 +77,7 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
    }
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
    if (rt) {
+      pvr_volcanic_diag_rt("hit", -1, rt);
       *dataset = rt;
       return VK_SUCCESS;
    }
@@ -106,6 +118,7 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
    cache[idx].samples = samples;
    cache[idx].layers = layers;
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
+   pvr_volcanic_diag_rt("miss", -1, rt);
    *dataset = rt;
    return VK_SUCCESS;
 }
