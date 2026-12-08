@@ -1079,8 +1079,9 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
    return pvr_volcanic_execute_transfer_sub_cmd(device, sub_cmd);
 }
 
-static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
-                                                 struct vk_queue_submit *submit)
+static VkResult
+pvr_volcanic_driver_queue_submit_jobs(struct vk_queue *vk_queue,
+                                      struct vk_queue_submit *submit)
 {
    RANGO_PHASE(trace_entry, VOLCANIC_DRIVER, vk_queue, submit->command_buffer_count, ((uint64_t)submit->wait_count << 32) | submit->signal_count);
    struct pvr_queue *queue = container_of(vk_queue, struct pvr_queue, vk);
@@ -1181,6 +1182,61 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    }
 
    return VK_SUCCESS;
+}
+
+/* A submit that fails with a lost device (the kernel refuses every job of a
+ * context that a GPU reset found guilty) leaves its signal operations
+ * without a fence, and a wait for one of those points with WAIT_FOR_SUBMIT
+ * never returns: a thread that began such a wait before the loss was seen
+ * stays blocked for good. Signal them on the CPU so nothing waits for work
+ * that will not run. A timeline point the queue already reached is left
+ * alone, since a timeline must not go backwards.
+ */
+static void
+pvr_volcanic_signal_failed_submit(struct pvr_device *device,
+                                  struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0U; i < submit->signal_count; i++) {
+      struct vk_sync *sync = submit->signals[i].sync;
+      const uint64_t value = submit->signals[i].signal_value;
+      VkResult result;
+
+      if (!(sync->type->features & VK_SYNC_FEATURE_CPU_SIGNAL))
+         continue;
+
+      if (sync->flags & VK_SYNC_IS_TIMELINE) {
+         uint64_t current = 0;
+
+         result = vk_sync_get_value(&device->vk, sync, &current);
+         if (result == VK_SUCCESS && current >= value)
+            continue;
+      }
+
+      result = vk_sync_signal(&device->vk, sync, value);
+      if (result != VK_SUCCESS) {
+         mesa_loge("pvr_volcanic_driver_queue_submit: CPU signal[%u/%u] "
+                   "after a failed submit failed (res=%d, value=%" PRIu64 ")",
+                   i,
+                   submit->signal_count,
+                   result,
+                   value);
+      }
+   }
+}
+
+static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
+                                                 struct vk_queue_submit *submit)
+{
+   struct pvr_queue *queue = container_of(vk_queue, struct pvr_queue, vk);
+   VkResult result;
+
+   result = pvr_volcanic_driver_queue_submit_jobs(vk_queue, submit);
+   if (result != VK_ERROR_DEVICE_LOST)
+      return result;
+
+   pvr_volcanic_signal_failed_submit(queue->device, submit);
+
+   return vk_queue_set_lost(vk_queue, "a job of this submit was refused");
 }
 
 static VkResult pvr_volcanic_queue_init(
