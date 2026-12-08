@@ -768,6 +768,30 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    if (!submit_info.fragment.fw_stream_len)
       return vk_errorf(device, VK_ERROR_UNKNOWN, "Volcanic fragment stream exceeds capacity");
 
+   if (debug_get_bool_option("RANGO_DIAG_FRAG", false)) {
+      mesa_loge("rango-diag: frag job draws=%u scissor=0x%" PRIx64
+                " dbias=0x%" PRIx64 " oclqry=0x%" PRIx64 " zlsctl=0x%" PRIx64
+                " zls=0x%" PRIx64 " sls=0x%" PRIx64 " eot_pds=0x%" PRIx64
+                " pixout=0x%" PRIx64,
+                sub_cmd->draw_count,
+                frag_info.isp_scissor_base.addr, frag_info.isp_dbias_base.addr,
+                frag_info.isp_oclqry_base.addr, (uint64_t)frag_info.isp_zlsctl,
+                frag_info.isp_zload_store_base.addr,
+                frag_info.isp_stencil_load_store_base.addr,
+                (uint64_t)frag_info.event_pixel_pds_data,
+                (uint64_t)frag_info.usc_pixel_output_ctrl);
+      for (unsigned i = 0; i < 2U; i++)
+         mesa_loge("rango-diag: frag pbe%u 0x%016" PRIx64 " 0x%016" PRIx64
+                   " 0x%016" PRIx64, i, frag_info.pbe_word[i][0],
+                   frag_info.pbe_word[i][1], frag_info.pbe_word[i][2]);
+      mesa_loge("rango-diag: frag bgnd 0x%016" PRIx64 " 0x%016" PRIx64
+                " 0x%016" PRIx64 " pr 0x%016" PRIx64 " 0x%016" PRIx64
+                " 0x%016" PRIx64,
+                frag_info.pds_bgnd[0], frag_info.pds_bgnd[1],
+                frag_info.pds_bgnd[2], frag_info.pds_pr_bgnd[0],
+                frag_info.pds_pr_bgnd[1], frag_info.pds_pr_bgnd[2]);
+   }
+
    rango_submit_end(&trace_entry);
    RANGO_PHASE(syncs, GRAPHICS_CREATE_SYNCS, sub_cmd, -1, 0);
    submit_info.rt_dataset = rt_dataset->ws_rt_dataset;
