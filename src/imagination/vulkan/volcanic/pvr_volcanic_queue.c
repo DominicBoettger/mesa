@@ -7,6 +7,7 @@
 #include "util/rango_submit_trace.h"
 #include <assert.h>
 #include <inttypes.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +39,20 @@
 #include "vk_util.h"
 
 #include "util/u_atomic.h"
+
+/* Diagnostic switch for the fragment-job log: the RANGO_DIAG_FRAG variable,
+ * or the file /run/rango-diag/frag (root-owned tmpfs, gone after a reboot),
+ * read once per process.
+ */
+static bool
+pvr_volcanic_diag_frag(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = debug_get_bool_option("RANGO_DIAG_FRAG", false) ||
+           access("/run/rango-diag/frag", F_OK) == 0;
+   return on;
+}
 
 static bool
 pvr_volcanic_dump_rgn_enabled(void)
@@ -783,7 +798,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    if (!submit_info.fragment.fw_stream_len)
       return vk_errorf(device, VK_ERROR_UNKNOWN, "Volcanic fragment stream exceeds capacity");
 
-   if (debug_get_bool_option("RANGO_DIAG_FRAG", false)) {
+   if (pvr_volcanic_diag_frag()) {
       mesa_loge("rango-diag: frag job draws=%u scissor=0x%" PRIx64
                 " dbias=0x%" PRIx64 " oclqry=0x%" PRIx64 " zlsctl=0x%" PRIx64
                 " zls=0x%" PRIx64 " sls=0x%" PRIx64 " eot_pds=0x%" PRIx64
