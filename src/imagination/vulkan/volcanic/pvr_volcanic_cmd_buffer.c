@@ -4446,7 +4446,13 @@ static void pvr_volcanic_emit_dce_draw_common(
             : VOLCANIC_DCE_FLATSHADE_CTRL_DEFAULT,
       .vertex_output_stride = 1U,
       .output_size = vs_vtxouts,
-      .input_size = vs_vtxins,
+      /* input_size_m1 has five bits and does not size the vertex inputs:
+       * the stock driver leaves it 0 for the vertex stage and sizes the
+       * input registers through usc_unified_size alone. Shaders above 32
+       * input dwords use that encoding; smaller ones keep the encoding
+       * they were tested with.
+       */
+      .input_size = vs_vtxins <= 32U ? vs_vtxins : 1U,
       .cam_vertex_count = bisect_no_so_cam ? 32U : 0U,
       .cam_size = bisect_no_so_cam ? 64U : 0U,
       .usc_unified_size = vs_usc_unified_size,

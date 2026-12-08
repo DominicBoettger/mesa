@@ -2143,10 +2143,12 @@ static VkResult pvr_volcanic_upload_vertex_pds(
    struct pvr_volcanic_compute_pds_prog pds_prog = { 0 };
    VkResult result;
 
-   /* DCE_SHADER_STATE0 has five bits for input_size_m1. */
-   if (vs_data->common.vtxins > 32)
+   /* The vertex inputs are sized by DCE_SHADER_STATE1.usc_unified_size
+    * (7 bits, units of two registers), not by the five-bit input_size_m1.
+    */
+   if (DIV_ROUND_UP(vs_data->common.vtxins, 2U) > 127U)
       return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "Volcanic VS requires %u input dwords (maximum 32)",
+                       "Volcanic VS requires %u input dwords (maximum 254)",
                        vs_data->common.vtxins);
 
    const pvr_dev_addr_t usc_exec_offset = PVR_DEV_ADDR(
