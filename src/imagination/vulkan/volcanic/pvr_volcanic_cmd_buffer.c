@@ -5114,6 +5114,16 @@ static void pvr_volcanic_draw(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                 cmd_buffer->draw.gfx_pipeline->graphics.split_instances);
    if (!count || !instance_count)
       return;
+   /* A draw without a bound graphics pipeline would still be emitted with
+    * the default vertex PDS program and no vertex shader of the
+    * application, which can lock up the geometry stage. Zink releases that
+    * only assert(pipeline) bind VK_NULL_HANDLE after a failed pipeline
+    * creation and draw on, so drop such draws here.
+    */
+   if (!cmd_buffer->draw.gfx_pipeline) {
+      mesa_logw_once("pvr: draw without a bound graphics pipeline dropped");
+      return;
+   }
    const struct pvr_volcanic_dce_non_indexed_draw_data direct = {
       .vertex_count = count,
       .instance_count = split ? 1 : instance_count,
