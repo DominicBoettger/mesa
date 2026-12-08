@@ -39,19 +39,132 @@
 #include "vk_util.h"
 
 #include "util/u_atomic.h"
+#include "util/simple_mtx.h"
 
-/* Diagnostic switch for the fragment-job log: the RANGO_DIAG_FRAG variable,
- * or the file /run/rango-diag/frag (root-owned tmpfs, gone after a reboot),
- * read once per process.
+/* Fragment-job address log (diagnostic, off by default). Switched on by
+ * RANGO_DIAG_FRAG=1 or the file /run/rango-diag/frag, read once per
+ * process. It writes to /run/rango-diag/frag-<pid>.log (stderr if that
+ * cannot be opened), never to the journal: the first
+ * RANGO_DIAG_FRAG_FULL jobs (default 200) in full, after that only jobs
+ * with an odd address, and at most RANGO_DIAG_FRAG_MAX_LINES lines
+ * (default 20000) per process. Each line is written at once, so the lines
+ * before a crash are kept.
  */
+struct pvr_volcanic_diag_frag_state {
+   simple_mtx_t mtx;
+   FILE *out;
+   uint64_t jobs, suppressed;
+   unsigned full, max_lines, lines;
+   int on;
+};
+
+static struct pvr_volcanic_diag_frag_state pvr_volcanic_diag_frag_state = {
+   .mtx = SIMPLE_MTX_INITIALIZER,
+   .on = -1,
+};
+
+/* A value "near" 0xfffffffffff0, the write fault's 48-bit address: bits
+ * 32..47 all set (in the top 4 GiB of the 48-bit space, also when the
+ * value is sign-extended to 64 bits).
+ */
+static bool
+pvr_volcanic_diag_frag_high(uint64_t v)
+{
+   return ((v >> 32) & 0xffffULL) == 0xffffULL;
+}
+
+static bool
+pvr_volcanic_diag_frag_odd(const struct pvr_volcanic_kmd_frag_stream_info *f,
+                           uint32_t draw_count)
+{
+   if (draw_count && (!f->isp_scissor_base.addr || !f->isp_dbias_base.addr))
+      return true;
+   if (f->isp_zlsctl && !f->isp_zload_store_base.addr)
+      return true;
+   const uint64_t addrs[] = {
+      f->isp_scissor_base.addr, f->isp_dbias_base.addr,
+      f->isp_oclqry_base.addr, f->isp_zload_store_base.addr,
+      f->isp_stencil_load_store_base.addr,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(addrs); i++)
+      if (pvr_volcanic_diag_frag_high(addrs[i]))
+         return true;
+   for (unsigned i = 0; i < 8U; i++)
+      for (unsigned j = 0; j < 3U; j++)
+         if (pvr_volcanic_diag_frag_high(f->pbe_word[i][j]))
+            return true;
+   for (unsigned j = 0; j < 3U; j++)
+      if (pvr_volcanic_diag_frag_high(f->pds_bgnd[j]) ||
+          pvr_volcanic_diag_frag_high(f->pds_pr_bgnd[j]))
+         return true;
+   return false;
+}
+
 static bool
 pvr_volcanic_diag_frag(void)
 {
-   static int on = -1;
-   if (on < 0)
-      on = debug_get_bool_option("RANGO_DIAG_FRAG", false) ||
-           access("/run/rango-diag/frag", F_OK) == 0;
-   return on;
+   struct pvr_volcanic_diag_frag_state *st = &pvr_volcanic_diag_frag_state;
+   if (st->on >= 0)
+      return st->on;
+   simple_mtx_lock(&st->mtx);
+   if (st->on < 0) {
+      bool on = debug_get_bool_option("RANGO_DIAG_FRAG", false) ||
+                access("/run/rango-diag/frag", F_OK) == 0;
+      if (on) {
+         char path[64];
+         snprintf(path, sizeof(path), "/run/rango-diag/frag-%d.log", (int)getpid());
+         st->out = fopen(path, "a");
+         if (!st->out)
+            st->out = stderr;
+         setvbuf(st->out, NULL, _IOLBF, 0);
+         st->full = debug_get_num_option("RANGO_DIAG_FRAG_FULL", 200);
+         st->max_lines = debug_get_num_option("RANGO_DIAG_FRAG_MAX_LINES", 20000);
+      }
+      st->on = on;
+   }
+   simple_mtx_unlock(&st->mtx);
+   return st->on;
+}
+
+static void
+pvr_volcanic_diag_frag_log(const struct pvr_volcanic_kmd_frag_stream_info *f,
+                           uint32_t draw_count)
+{
+   struct pvr_volcanic_diag_frag_state *st = &pvr_volcanic_diag_frag_state;
+   simple_mtx_lock(&st->mtx);
+   const uint64_t job = st->jobs++;
+   const bool odd = pvr_volcanic_diag_frag_odd(f, draw_count);
+   if ((job >= st->full && !odd) || st->lines + 4U > st->max_lines) {
+      st->suppressed++;
+      if ((st->suppressed % 10000U) == 0 && st->lines < st->max_lines) {
+         fprintf(st->out, "rango-diag: frag pid=%d jobs=%" PRIu64
+                 " suppressed=%" PRIu64 "\n", (int)getpid(), st->jobs,
+                 st->suppressed);
+         st->lines++;
+      }
+      simple_mtx_unlock(&st->mtx);
+      return;
+   }
+   fprintf(st->out, "rango-diag: frag pid=%d job=%" PRIu64 "%s draws=%u"
+           " scissor=0x%" PRIx64 " dbias=0x%" PRIx64 " oclqry=0x%" PRIx64
+           " zlsctl=0x%" PRIx64 " zls=0x%" PRIx64 " sls=0x%" PRIx64
+           " eot_pds=0x%" PRIx32 " pixout=0x%" PRIx32 "\n",
+           (int)getpid(), job, odd ? " ODD" : "", draw_count,
+           f->isp_scissor_base.addr, f->isp_dbias_base.addr,
+           f->isp_oclqry_base.addr, (uint64_t)f->isp_zlsctl,
+           f->isp_zload_store_base.addr, f->isp_stencil_load_store_base.addr,
+           f->event_pixel_pds_data, f->usc_pixel_output_ctrl);
+   for (unsigned i = 0; i < 2U; i++)
+      fprintf(st->out, "rango-diag: frag pid=%d job=%" PRIu64 " pbe%u 0x%016"
+              PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 "\n", (int)getpid(),
+              job, i, f->pbe_word[i][0], f->pbe_word[i][1], f->pbe_word[i][2]);
+   fprintf(st->out, "rango-diag: frag pid=%d job=%" PRIu64 " bgnd 0x%016"
+           PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 " pr 0x%016" PRIx64
+           " 0x%016" PRIx64 " 0x%016" PRIx64 "\n", (int)getpid(), job,
+           f->pds_bgnd[0], f->pds_bgnd[1], f->pds_bgnd[2], f->pds_pr_bgnd[0],
+           f->pds_pr_bgnd[1], f->pds_pr_bgnd[2]);
+   st->lines += 4U;
+   simple_mtx_unlock(&st->mtx);
 }
 
 static bool
@@ -798,29 +911,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    if (!submit_info.fragment.fw_stream_len)
       return vk_errorf(device, VK_ERROR_UNKNOWN, "Volcanic fragment stream exceeds capacity");
 
-   if (pvr_volcanic_diag_frag()) {
-      mesa_loge("rango-diag: frag job draws=%u scissor=0x%" PRIx64
-                " dbias=0x%" PRIx64 " oclqry=0x%" PRIx64 " zlsctl=0x%" PRIx64
-                " zls=0x%" PRIx64 " sls=0x%" PRIx64 " eot_pds=0x%" PRIx64
-                " pixout=0x%" PRIx64,
-                sub_cmd->draw_count,
-                frag_info.isp_scissor_base.addr, frag_info.isp_dbias_base.addr,
-                frag_info.isp_oclqry_base.addr, (uint64_t)frag_info.isp_zlsctl,
-                frag_info.isp_zload_store_base.addr,
-                frag_info.isp_stencil_load_store_base.addr,
-                (uint64_t)frag_info.event_pixel_pds_data,
-                (uint64_t)frag_info.usc_pixel_output_ctrl);
-      for (unsigned i = 0; i < 2U; i++)
-         mesa_loge("rango-diag: frag pbe%u 0x%016" PRIx64 " 0x%016" PRIx64
-                   " 0x%016" PRIx64, i, frag_info.pbe_word[i][0],
-                   frag_info.pbe_word[i][1], frag_info.pbe_word[i][2]);
-      mesa_loge("rango-diag: frag bgnd 0x%016" PRIx64 " 0x%016" PRIx64
-                " 0x%016" PRIx64 " pr 0x%016" PRIx64 " 0x%016" PRIx64
-                " 0x%016" PRIx64,
-                frag_info.pds_bgnd[0], frag_info.pds_bgnd[1],
-                frag_info.pds_bgnd[2], frag_info.pds_pr_bgnd[0],
-                frag_info.pds_pr_bgnd[1], frag_info.pds_pr_bgnd[2]);
-   }
+   if (pvr_volcanic_diag_frag())
+      pvr_volcanic_diag_frag_log(&frag_info, sub_cmd->draw_count);
 
    rango_submit_end(&trace_entry);
    RANGO_PHASE(syncs, GRAPHICS_CREATE_SYNCS, sub_cmd, -1, 0);
