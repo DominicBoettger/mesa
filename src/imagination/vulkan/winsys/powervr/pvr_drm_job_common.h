@@ -24,9 +24,15 @@
 #ifndef PVR_DRM_JOB_COMMON_H
 #define PVR_DRM_JOB_COMMON_H
 
+#include <errno.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+#include <xf86drm.h>
+
 #include "drm-uapi/pvr_drm.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
+#include "vk_log.h"
 
 static enum drm_pvr_ctx_priority
 pvr_drm_from_winsys_priority(enum pvr_winsys_ctx_priority priority)
@@ -41,6 +47,29 @@ pvr_drm_from_winsys_priority(enum pvr_winsys_ctx_priority priority)
    default:
       UNREACHABLE("Invalid winsys context priority.");
    }
+}
+
+/* DRM_IOCTL_PVR_SUBMIT_JOBS. The kernel refuses with EIO the jobs of a
+ * context that a GPU reset found guilty (and of a device that is going
+ * away); that context never runs again, so EIO is a lost device. Any other
+ * error stays VK_ERROR_OUT_OF_DEVICE_MEMORY, to match pvrsrv.
+ */
+static inline VkResult
+pvr_drm_submit_jobs(int fd,
+                    struct drm_pvr_ioctl_submit_jobs_args *args,
+                    const char *what)
+{
+   if (!drmIoctl(fd, DRM_IOCTL_PVR_SUBMIT_JOBS, args))
+      return VK_SUCCESS;
+
+   const int err = errno;
+   return vk_errorf(NULL,
+                    err == EIO ? VK_ERROR_DEVICE_LOST
+                               : VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                    "Failed to submit %s job (errno %d: %s)",
+                    what,
+                    err,
+                    strerror(err));
 }
 
 #endif /* PVR_DRM_JOB_COMMON_H */

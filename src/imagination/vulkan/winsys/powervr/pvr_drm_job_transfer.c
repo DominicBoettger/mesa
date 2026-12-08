@@ -171,10 +171,5 @@ VkResult pvr_drm_winsys_transfer_submit(
       };
    }
 
-   /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   return pvr_ioctlf(drm_ws->base.render_fd,
-                     DRM_IOCTL_PVR_SUBMIT_JOBS,
-                     &args,
-                     VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                     "Failed to submit transfer job");
+   return pvr_drm_submit_jobs(drm_ws->base.render_fd, &args, "transfer");
 }

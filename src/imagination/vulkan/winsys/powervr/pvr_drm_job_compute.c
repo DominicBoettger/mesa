@@ -232,12 +232,8 @@ VkResult pvr_drm_winsys_compute_submit(
       };
    }
 
-   /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   VkResult res = pvr_ioctlf(drm_ws->base.render_fd,
-                             DRM_IOCTL_PVR_SUBMIT_JOBS,
-                             &args,
-                             VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                             "Failed to submit compute job");
+   VkResult res =
+      pvr_drm_submit_jobs(drm_ws->base.render_fd, &args, "compute");
    if (res != VK_SUCCESS) {
       mesa_loge("pvr_drm_winsys_compute_submit: DRM_IOCTL_PVR_SUBMIT_JOBS failed "
                 "(errno=%d %s, flags=0x%x, fw_len=%u, sync_ops=%u)",

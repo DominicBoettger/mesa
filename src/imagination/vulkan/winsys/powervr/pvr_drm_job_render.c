@@ -654,11 +654,6 @@ VkResult pvr_drm_winsys_render_submit(
    if (submit_info->has_fragment_job)
       jobs_args[2].sync_ops.count = num_frag_syncs;
 
-   /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
    RANGO_PHASE(ioctl, WINSYS_SUBMIT_IOCTL, ctx, args.jobs.count, 0);
-   return pvr_ioctlf(drm_ws->base.render_fd,
-                     DRM_IOCTL_PVR_SUBMIT_JOBS,
-                     &args,
-                     VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                     "Failed to submit render job");
+   return pvr_drm_submit_jobs(drm_ws->base.render_fd, &args, "render");
 }
