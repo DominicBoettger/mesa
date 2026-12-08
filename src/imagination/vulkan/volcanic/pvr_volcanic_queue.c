@@ -49,6 +49,20 @@
  * with an odd address, and at most RANGO_DIAG_FRAG_MAX_LINES lines
  * (default 20000) per process. Each line is written at once, so the lines
  * before a crash are kept.
+ *
+ * Each logged job also gets its depth/stencil state: ISP_ZLSCTL decoded,
+ * the three ZLS words, both load/store bases and strides, the attached
+ * depth and stencil views' images and layouts, the render area, and the
+ * whole fragment firmware stream as dwords. Jobs that store depth or
+ * stencil are logged past the first RANGO_DIAG_FRAG_FULL jobs too
+ * (" ZSTORE").
+ *
+ * Diagnostic switch, also off by default: RANGO_DIAG_NO_ZLS_STORE or the
+ * file /run/rango-diag/no-zls-store (read once per process; its first
+ * word, or the variable's value, is z, s or zs, default zs) clears
+ * ZSTOREEN and/or SSTOREEN of every fragment job before it is packed. The
+ * attachment's contents after the pass are then undefined; it only tells
+ * whether a store takes part in a fault. Never for a release.
  */
 struct pvr_volcanic_diag_frag_state {
    simple_mtx_t mtx;
@@ -56,12 +70,59 @@ struct pvr_volcanic_diag_frag_state {
    uint64_t jobs, suppressed;
    unsigned full, max_lines, lines;
    int on;
+   int no_store; /* -1 unread, else a mask of the ZLSCTL bits to clear */
 };
+
+/* ISP_ZLSCTL (csbgen/volcanic/cr.xml) */
+#define DIAG_ZLSCTL_ZLOADEN (UINT64_C(1) << 8)
+#define DIAG_ZLSCTL_ZSTOREEN (UINT64_C(1) << 9)
+#define DIAG_ZLSCTL_SLOADEN (UINT64_C(1) << 12)
+#define DIAG_ZLSCTL_SSTOREEN (UINT64_C(1) << 13)
 
 static struct pvr_volcanic_diag_frag_state pvr_volcanic_diag_frag_state = {
    .mtx = SIMPLE_MTX_INITIALIZER,
    .on = -1,
+   .no_store = -1,
 };
+
+/* The ZLSCTL bits the diagnostic switch clears (0 when it is off) */
+static uint64_t
+pvr_volcanic_diag_no_zls_store(void)
+{
+   struct pvr_volcanic_diag_frag_state *st = &pvr_volcanic_diag_frag_state;
+   if (st->no_store >= 0)
+      return (uint64_t)st->no_store;
+   simple_mtx_lock(&st->mtx);
+   if (st->no_store < 0) {
+      char mode[8] = "";
+      const char *env = getenv("RANGO_DIAG_NO_ZLS_STORE");
+      bool on = false;
+      if (env && env[0]) {
+         snprintf(mode, sizeof(mode), "%s", env);
+         on = true;
+      } else {
+         FILE *f = fopen("/run/rango-diag/no-zls-store", "r");
+         if (f) {
+            if (fscanf(f, "%7s", mode) != 1)
+               mode[0] = '\0';
+            fclose(f);
+            on = true;
+         }
+      }
+      int mask = 0;
+      if (on) {
+         if (!strcmp(mode, "z"))
+            mask = (int)DIAG_ZLSCTL_ZSTOREEN;
+         else if (!strcmp(mode, "s"))
+            mask = (int)DIAG_ZLSCTL_SSTOREEN;
+         else
+            mask = (int)(DIAG_ZLSCTL_ZSTOREEN | DIAG_ZLSCTL_SSTOREEN);
+      }
+      st->no_store = mask;
+   }
+   simple_mtx_unlock(&st->mtx);
+   return (uint64_t)st->no_store;
+}
 
 /* A value "near" 0xfffffffffff0, the write fault's 48-bit address: bits
  * 32..47 all set (in the top 4 GiB of the 48-bit space, also when the
@@ -127,14 +188,26 @@ pvr_volcanic_diag_frag(void)
 }
 
 static void
+pvr_volcanic_diag_zls_log(struct pvr_volcanic_diag_frag_state *st, uint64_t job,
+                          const struct pvr_volcanic_sub_cmd *sub,
+                          const struct pvr_volcanic_kmd_frag_stream_info *f,
+                          uint64_t zlsctl_before,
+                          const uint8_t *stream, uint32_t stream_len);
+
+static void
 pvr_volcanic_diag_frag_log(const struct pvr_volcanic_kmd_frag_stream_info *f,
-                           uint32_t draw_count)
+                           uint32_t draw_count,
+                           const struct pvr_volcanic_sub_cmd *sub,
+                           uint64_t zlsctl_before,
+                           const uint8_t *stream, uint32_t stream_len)
 {
    struct pvr_volcanic_diag_frag_state *st = &pvr_volcanic_diag_frag_state;
    simple_mtx_lock(&st->mtx);
    const uint64_t job = st->jobs++;
    const bool odd = pvr_volcanic_diag_frag_odd(f, draw_count);
-   if ((job >= st->full && !odd) || st->lines + 4U > st->max_lines) {
+   const bool zstore =
+      (zlsctl_before & (DIAG_ZLSCTL_ZSTOREEN | DIAG_ZLSCTL_SSTOREEN)) != 0;
+   if ((job >= st->full && !odd && !zstore) || st->lines + 9U > st->max_lines) {
       st->suppressed++;
       if ((st->suppressed % 10000U) == 0 && st->lines < st->max_lines) {
          fprintf(st->out, "rango-diag: frag pid=%d jobs=%" PRIu64
@@ -145,11 +218,11 @@ pvr_volcanic_diag_frag_log(const struct pvr_volcanic_kmd_frag_stream_info *f,
       simple_mtx_unlock(&st->mtx);
       return;
    }
-   fprintf(st->out, "rango-diag: frag pid=%d job=%" PRIu64 "%s draws=%u"
+   fprintf(st->out, "rango-diag: frag pid=%d job=%" PRIu64 "%s%s draws=%u"
            " scissor=0x%" PRIx64 " dbias=0x%" PRIx64 " oclqry=0x%" PRIx64
            " zlsctl=0x%" PRIx64 " zls=0x%" PRIx64 " sls=0x%" PRIx64
            " eot_pds=0x%" PRIx32 " pixout=0x%" PRIx32 "\n",
-           (int)getpid(), job, odd ? " ODD" : "", draw_count,
+           (int)getpid(), job, odd ? " ODD" : "", zstore ? " ZSTORE" : "", draw_count,
            f->isp_scissor_base.addr, f->isp_dbias_base.addr,
            f->isp_oclqry_base.addr, (uint64_t)f->isp_zlsctl,
            f->isp_zload_store_base.addr, f->isp_stencil_load_store_base.addr,
@@ -164,6 +237,7 @@ pvr_volcanic_diag_frag_log(const struct pvr_volcanic_kmd_frag_stream_info *f,
            f->pds_bgnd[0], f->pds_bgnd[1], f->pds_bgnd[2], f->pds_pr_bgnd[0],
            f->pds_pr_bgnd[1], f->pds_pr_bgnd[2]);
    st->lines += 4U;
+   pvr_volcanic_diag_zls_log(st, job, sub, f, zlsctl_before, stream, stream_len);
    simple_mtx_unlock(&st->mtx);
 }
 
@@ -695,6 +769,93 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
    return VK_SUCCESS;
 }
 
+static void
+pvr_volcanic_diag_view_log(struct pvr_volcanic_diag_frag_state *st,
+                           uint64_t job, const char *name,
+                           const struct pvr_image_view *view,
+                           VkImageAspectFlags aspect)
+{
+   if (!view) {
+      fprintf(st->out, "rango-diag: frag pid=%d job=%" PRIu64 " %s none\n",
+              (int)getpid(), job, name);
+      return;
+   }
+   const struct pvr_image *image = pvr_image_view_get_image(view);
+   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+   const VkImageSubresource res = {
+      .aspectMask = aspect,
+      .mipLevel = view->vk.base_mip_level,
+      .arrayLayer = view->vk.base_array_layer,
+   };
+   VkSubresourceLayout layout = { 0 };
+   pvr_get_image_subresource_layout(image, &res, &layout);
+   fprintf(st->out, "rango-diag: frag pid=%d job=%" PRIu64 " %s viewfmt=%d"
+           " imgfmt=%d type=%d mip=%u layer=%u+%u img=0x%" PRIx64
+           " memlayout=%d extent=%ux%u phys=%ux%u samples=%u usage=0x%x"
+           " off=0x%" PRIx64 " row=%" PRIu64 " array=%" PRIu64
+           " size=0x%" PRIx64 " lsize=0x%" PRIx64 "\n",
+           (int)getpid(), job, name, (int)view->vk.format,
+           (int)image->vk.format, (int)view->vk.view_type,
+           view->vk.base_mip_level, view->vk.base_array_layer,
+           view->vk.layer_count, image->dev_addr.addr, (int)image->memlayout,
+           image->vk.extent.width, image->vk.extent.height,
+           plane->physical_extent.width, plane->physical_extent.height,
+           (unsigned)image->vk.samples, (unsigned)image->vk.usage,
+           (uint64_t)layout.offset, (uint64_t)layout.rowPitch,
+           (uint64_t)layout.arrayPitch, (uint64_t)plane->size,
+           (uint64_t)plane->layer_size);
+}
+
+/* Called with st->mtx held, for a job that is logged */
+static void
+pvr_volcanic_diag_zls_log(struct pvr_volcanic_diag_frag_state *st, uint64_t job,
+                          const struct pvr_volcanic_sub_cmd *sub,
+                          const struct pvr_volcanic_kmd_frag_stream_info *f,
+                          uint64_t zlsctl_before,
+                          const uint8_t *stream, uint32_t stream_len)
+{
+   const uint64_t c = f->isp_zlsctl;
+   fprintf(st->out, "rango-diag: frag pid=%d job=%" PRIu64 " zls ctl=0x%"
+           PRIx64 " before=0x%" PRIx64 " zformat=%u zload=%u zstore=%u"
+           " sload=%u sstore=%u zres=%u sres=%u zfbc=%u sfbc=%u words=%u"
+           " w0=0x%016" PRIx64 " w1=0x%016" PRIx64 " w2=0x%016" PRIx64
+           " zbase=0x%" PRIx64 " sbase=0x%" PRIx64 " zstride=0x%x"
+           " sstride=0x%x bgdepth=0x%x bgvals=0x%x\n",
+           (int)getpid(), job, c, zlsctl_before, (unsigned)((c >> 17) & 3U),
+           (unsigned)((c >> 8) & 1U), (unsigned)((c >> 9) & 1U),
+           (unsigned)((c >> 12) & 1U), (unsigned)((c >> 13) & 1U),
+           (unsigned)((c >> 19) & 3U), (unsigned)((c >> 24) & 3U),
+           (unsigned)((c >> 22) & 1U), (unsigned)((c >> 23) & 1U),
+           (unsigned)f->has_zls_words, f->zls_words[0], f->zls_words[1],
+           f->zls_words[2], f->isp_zload_store_base.addr,
+           f->isp_stencil_load_store_base.addr, f->zls_stride, f->sls_stride,
+           (unsigned)f->isp_bgobjdepth, (unsigned)f->isp_bgobjvals);
+   fprintf(st->out, "rango-diag: frag pid=%d job=%" PRIu64 " ds aspects=0x%x"
+           " load=0x%x store=0x%x same_view=%d mvr=%d spm_color_store=%d"
+           " samples=%u area=%d,%d+%ux%u fb=%ux%u rt_layers=%u\n",
+           (int)getpid(), job, (unsigned)sub->ds_aspects,
+           (unsigned)sub->ds_load, (unsigned)sub->ds_store,
+           sub->depth_view == sub->stencil_view, sub->ds_multiview_or_resolve,
+           sub->spm_color_store, (unsigned)sub->samples,
+           sub->render_area.offset.x, sub->render_area.offset.y,
+           sub->render_area.extent.width, sub->render_area.extent.height,
+           sub->fb_width, sub->fb_height,
+           sub->rt_dataset ? sub->rt_dataset->layers : 0U);
+   pvr_volcanic_diag_view_log(st, job, "depth", sub->depth_view,
+                              VK_IMAGE_ASPECT_DEPTH_BIT);
+   pvr_volcanic_diag_view_log(st, job, "stencil", sub->stencil_view,
+                              VK_IMAGE_ASPECT_STENCIL_BIT);
+   fprintf(st->out, "rango-diag: frag pid=%d job=%" PRIu64 " stream len=%u:",
+           (int)getpid(), job, stream_len);
+   for (uint32_t i = 0; i + 4U <= stream_len; i += 4U) {
+      uint32_t dw;
+      memcpy(&dw, stream + i, sizeof(dw));
+      fprintf(st->out, " %08x", dw);
+   }
+   fprintf(st->out, "\n");
+   st->lines += 5U;
+}
+
 /* CP4A SetupZLSState reads physical allocation dimensions for WORD0,
  * the render rectangle for WORD1, and linear row pitch in pixels for WORD2.
  * This stream describes a shared, uncompressed, single-sample D24S8 image.
@@ -903,6 +1064,11 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    if (dev_info->quirks.has_laguna_d24s8 && sub_cmd->ds_aspects &&
        !pack_d24s8(sub_cmd, &frag_info))
       return vk_device_set_lost(&device->vk, "Unsupported Laguna depth/stencil attachment layout");
+   /* Diagnostic only (rango-diag, see the frag log above) */
+   const uint64_t diag_zlsctl_before = frag_info.isp_zlsctl;
+   const uint64_t diag_no_store = pvr_volcanic_diag_no_zls_store();
+   if (diag_no_store)
+      frag_info.isp_zlsctl &= ~diag_no_store;
    submit_info.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
       dev_info,
       &frag_info,
@@ -912,7 +1078,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       return vk_errorf(device, VK_ERROR_UNKNOWN, "Volcanic fragment stream exceeds capacity");
 
    if (pvr_volcanic_diag_frag())
-      pvr_volcanic_diag_frag_log(&frag_info, sub_cmd->draw_count);
+      pvr_volcanic_diag_frag_log(&frag_info, sub_cmd->draw_count, sub_cmd,
+                                 diag_zlsctl_before,
+                                 submit_info.fragment.fw_stream,
+                                 submit_info.fragment.fw_stream_len);
 
    rango_submit_end(&trace_entry);
    RANGO_PHASE(syncs, GRAPHICS_CREATE_SYNCS, sub_cmd, -1, 0);
