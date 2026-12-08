@@ -38,19 +38,91 @@ static inline nir_def *get_src_def(nir_tex_instr *tex,
    return src_idx >= 0 ? tex->src[src_idx].src.ssa : NULL;
 }
 
+static inline bool is_volcanic(const struct pvr_device_info *dev_info)
+{
+   return dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+}
+
+/* Volcanic image state is four 64-bit words with its own field layout.
+ * IMAGE_WORD0/1 are the first four texture state dwords; IMAGE_WORD2 (base
+ * level, level count, sample count) is in the first two descriptor meta
+ * dwords (see the Volcanic CreateImageView).
+ */
+static inline nir_def *volcanic_tex_word(nir_builder *b,
+                                         nir_def *tex_state,
+                                         nir_def *tex_meta,
+                                         unsigned word)
+{
+   switch (word) {
+   case 0:
+      return nir_channels(b, tex_state, 0x3);
+   case 1:
+      return nir_channels(b, tex_state, 0xc);
+   case 2:
+      return nir_channels(b, tex_meta, 0x3);
+   default:
+      UNREACHABLE("");
+   }
+}
+
+/**
+ * \brief Returns the size of a texture or image for a level.
+ *
+ * \param[in] b NIR builder.
+ * \param[in] dev_info Device info.
+ * \param[in] tex_state Texture state words.
+ * \param[in] tex_meta Texture meta words (only read on Volcanic).
+ * \return The size, as three components.
+ */
+static nir_def *tex_state_size(nir_builder *b,
+                               const struct pvr_device_info *dev_info,
+                               nir_def *tex_state,
+                               nir_def *tex_meta,
+                               nir_def *num_comps,
+                               nir_def *dim,
+                               nir_def *is_array,
+                               nir_def *is_image,
+                               nir_def *lod)
+{
+   if (is_volcanic(dev_info)) {
+      return usclib_volcanic_tex_state_size(
+         b,
+         volcanic_tex_word(b, tex_state, tex_meta, 0),
+         volcanic_tex_word(b, tex_state, tex_meta, 1),
+         volcanic_tex_word(b, tex_state, tex_meta, 2),
+         num_comps,
+         dim,
+         is_array,
+         is_image,
+         lod);
+   }
+
+   return usclib_tex_state_size(b,
+                                tex_state,
+                                num_comps,
+                                dim,
+                                is_array,
+                                is_image,
+                                lod);
+}
+
 /**
  * \brief Lowers a basic texture query (no sampling required).
  *
  * \param[in] b NIR builder.
  * \param[in] tex NIR texture instruction.
  * \param[in] tex_state Texture state words.
+ * \param[in] tex_meta Texture meta words.
+ * \param[in] data Shader data.
+ * \param[in] dev_info Device info.
  * \return True if progress was made.
  */
 static bool lower_tex_query_basic(nir_builder *b,
                                   nir_tex_instr *tex,
                                   nir_def *tex_state,
                                   nir_def *tex_meta,
-                                  pco_data *data)
+                                  pco_data *data,
+                                  const struct pvr_device_info *dev_info)
 {
    nir_def *new_def;
 
@@ -59,12 +131,20 @@ static bool lower_tex_query_basic(nir_builder *b,
    switch (tex->op) {
    case nir_texop_query_levels:
       data->common.uses.usclib = true;
-      new_def = usclib_tex_state_levels(b, tex_state);
+      new_def = is_volcanic(dev_info)
+                   ? usclib_volcanic_tex_state_levels(
+                        b,
+                        volcanic_tex_word(b, tex_state, tex_meta, 2))
+                   : usclib_tex_state_levels(b, tex_state);
       break;
 
    case nir_texop_texture_samples:
       data->common.uses.usclib = true;
-      new_def = usclib_tex_state_samples(b, tex_state);
+      new_def = is_volcanic(dev_info)
+                   ? usclib_volcanic_tex_state_samples(
+                        b,
+                        volcanic_tex_word(b, tex_state, tex_meta, 2))
+                   : usclib_tex_state_samples(b, tex_state);
       break;
 
    case nir_texop_txs: {
@@ -81,13 +161,15 @@ static bool lower_tex_query_basic(nir_builder *b,
       nir_def *is_array = nir_imm_bool(b, tex->is_array);
       nir_def *is_image = nir_imm_bool(b, false);
       nir_def *lod = get_src_def(tex, nir_tex_src_lod);
-      nir_def *size_comps = usclib_tex_state_size(b,
-                                                  tex_state,
-                                                  num_comps,
-                                                  dim,
-                                                  is_array,
-                                                  is_image,
-                                                  lod);
+      nir_def *size_comps = tex_state_size(b,
+                                           dev_info,
+                                           tex_state,
+                                           tex_meta,
+                                           num_comps,
+                                           dim,
+                                           is_array,
+                                           is_image,
+                                           lod);
 
       data->common.uses.usclib = true;
 
@@ -510,7 +592,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                              .binding = tex_binding);
 
    if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
-      return lower_tex_query_basic(b, tex, tex_state, tex_meta, data);
+      return lower_tex_query_basic(b, tex, tex_state, tex_meta, data, dev_info);
 
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
@@ -970,17 +1052,27 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                                   .desc_set = desc_set,
                                                   .binding = binding);
 
+      nir_def *tex_meta = is_volcanic(dev_info)
+                             ? nir_load_tex_meta_pco(b,
+                                                     PCO_IMAGE_META_COUNT,
+                                                     elem,
+                                                     .desc_set = desc_set,
+                                                     .binding = binding)
+                             : NULL;
+
       nir_def *num_comps = nir_imm_int(b, intr->def.num_components);
       nir_def *dim = nir_imm_int(b, image_dim);
       nir_def *is_array_ = nir_imm_bool(b, is_array);
       nir_def *is_image = nir_imm_bool(b, true);
-      nir_def *size_comps = usclib_tex_state_size(b,
-                                                  tex_state,
-                                                  num_comps,
-                                                  dim,
-                                                  is_array_,
-                                                  is_image,
-                                                  lod);
+      nir_def *size_comps = tex_state_size(b,
+                                           dev_info,
+                                           tex_state,
+                                           tex_meta,
+                                           num_comps,
+                                           dim,
+                                           is_array_,
+                                           is_image,
+                                           lod);
 
       data->common.uses.usclib = true;
 
