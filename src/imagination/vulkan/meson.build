@@ -192,6 +192,13 @@ foreach arch : ['rogue', 'volcanic']
 endforeach
 
 
+pvr_icd_link_args = vulkan_icd_link_args
+pvr_icd_link_depends = vulkan_icd_link_depends
+if host_machine.system() == 'linux' and not with_platform_android
+  pvr_icd_link_args = ['-Wl,--version-script', join_paths(meson.current_source_dir(), 'pvr-host-upload.sym')]
+  pvr_icd_link_depends = files('pvr-host-upload.sym')
+endif
+
 libvulkan_powervr_mesa = shared_library(
   'vulkan_powervr_mesa',
   [pvr_files, pvr_entrypoints, pvr_drirc, u_format_pack_h],
@@ -217,12 +224,12 @@ libvulkan_powervr_mesa = shared_library(
   ],
   c_args : pvr_flags,
   link_args : [
-    vulkan_icd_link_args,
+    pvr_icd_link_args,
     ld_args_build_id,
     ld_args_bsymbolic,
     ld_args_gc_sections
   ],
-  link_depends : vulkan_icd_link_depends,
+  link_depends : pvr_icd_link_depends,
   gnu_symbol_visibility : 'hidden',
   install : true,
 )

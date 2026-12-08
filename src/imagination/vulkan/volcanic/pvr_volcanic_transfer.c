@@ -613,6 +613,84 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
    return VK_SUCCESS;
 }
 
+
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL
+rango_pvr_host_rgba8_upload_v1(VkImage handle, const void *source,
+                              size_t pitch, uint32_t x, uint32_t y,
+                              uint32_t width, uint32_t height);
+
+/* Private v1 bridge for the pinned Zink carrier. The caller owns GPU-use
+ * synchronization and supplies the CPU-readable rows of the source.
+ */
+__attribute__((visibility("default")))
+VKAPI_ATTR VkResult VKAPI_CALL
+rango_pvr_host_rgba8_upload_v1(VkImage handle, const void *source,
+                              size_t pitch, uint32_t x, uint32_t y,
+                              uint32_t width, uint32_t height)
+{
+   VK_FROM_HANDLE(pvr_image, image, handle);
+   const VkImageUsageFlags2KHR usage =
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   if (!image || !source || !width || !height ||
+       image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.format != VK_FORMAT_R8G8B8A8_UNORM ||
+       image->vk.usage != usage || image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
+       image->plane_count != 1 || image->memlayout != PVR_MEMLAYOUT_LINEAR ||
+       image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       !image->vma || !image->vma->bo || image->vma->bo->is_imported ||
+       (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                 VK_IMAGE_CREATE_PROTECTED_BIT)))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   if (!range_fits(x, width, image->vk.extent.width) ||
+       !range_fits(y, height, image->vk.extent.height))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   size_t row_bytes;
+   if (__builtin_mul_overflow((size_t)width, (size_t)4, &row_bytes) ||
+       pitch < row_bytes || height - 1 > (SIZE_MAX - row_bytes) / pitch)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   struct transfer_map dst = {0};
+   VkResult result = transfer_map(image->vma->bo->ws->ops, VK_NULL_HANDLE,
+                                  handle, true, &dst);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct transfer_surface surface;
+   const VkImageSubresourceLayers layer = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+   if (!image_surface(&dst, &layer, &surface)) {
+      result = VK_ERROR_FEATURE_NOT_PRESENT;
+   } else {
+      const bool packed = !x && row_bytes == pitch && row_bytes == surface.row_pitch &&
+                          row_bytes <= SIZE_MAX / height;
+      RANGO_PHASE(upload, BUFFER_IMAGE_COPY, &surface,
+                  1 | (packed << 5) | (1 << 6) | (4 << 8),
+                  ((uint64_t)MIN2(surface.row_pitch, UINT32_MAX) << 32) |
+                  MIN2(pitch, UINT32_MAX));
+      if (packed)
+         memcpy(surface_ptr(&surface, 0, 0, y, x), source, row_bytes * height);
+      else
+         for (uint32_t row = 0; row < height; row++)
+            memcpy(surface_ptr(&surface, 0, 0, y + row, x),
+                   (const uint8_t *)source + row * pitch, row_bytes);
+#ifdef __aarch64__
+      /* Order writes through the non-cacheable CPU mapping before subsequent
+       * CPU/queue handoff to the GPU's outer shareable domain.
+       */
+      __asm__ volatile("dmb oshst" ::: "memory");
+#endif
+   }
+   const VkResult unmap = transfer_unmap(&dst, true);
+   if (unmap != VK_SUCCESS)
+      return vk_device_set_lost(image->vk.base.device,
+                                "private RGBA8 upload failed to end CPU access");
+   return result;
+}
+
 static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
                            const struct transfer_map *dst)
 {
