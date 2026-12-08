@@ -32,6 +32,8 @@ struct pvr_buffer {
    /* Immutable source of one private, queued CPU upload. */
    void *cached_upload;
    VkImage cached_upload_target;
+   uint32_t cached_upload_row_bytes;
+   bool cached_upload_strided;
    /* vma this buffer is bound to */
    struct pvr_winsys_vma *vma;
    /* Device address the buffer is mapped to in device virtual address space */

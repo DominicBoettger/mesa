@@ -5,7 +5,7 @@
 		vk_icdNegotiateLoaderICDInterfaceVersion;
 
 		rango_pvr_host_rgba8_upload_v1;
-		rango_pvr_cache_upload_v1;
+		rango_pvr_cache_upload_v2;
 
 	local:
 		# When static linking LLVM, all its symbols are public API.

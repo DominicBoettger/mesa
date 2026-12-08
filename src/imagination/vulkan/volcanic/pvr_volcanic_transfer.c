@@ -240,6 +240,7 @@ struct transfer_map {
    struct pvr_winsys_bo *bo;
    struct pvr_image *image;
    bool cached_upload;
+   bool cached_upload_strided;
    VkBufferUsageFlags2 buffer_usage;
    uint8_t *data;
    VkDeviceSize size;
@@ -588,7 +589,7 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
    const unsigned copy_flags = to_image | (img.twiddled << 1) | (block_copy << 2) |
       (image->bo->is_imported << 3) |
       ((buffer->bo && buffer->bo->is_imported) << 4) | (buffer->cached_upload << 7) |
-      (img.copy_bytes << 8);
+      (img.copy_bytes << 8) | (buffer->cached_upload_strided << 16);
    RANGO_PHASE(copy, BUFFER_IMAGE_COPY, r, copy_flags,
                ((uint64_t)MIN2(img.row_pitch, UINT32_MAX) << 32) |
                MIN2(buf.row_pitch, UINT32_MAX));
@@ -718,18 +719,29 @@ rango_pvr_host_rgba8_upload_v1(VkImage handle, const void *source,
 
 __attribute__((visibility("default")))
 VKAPI_ATTR bool VKAPI_CALL
-rango_pvr_cache_upload_v1(VkBuffer staging, VkImage target, const void *source,
-                          size_t size);
+rango_pvr_cache_upload_v2(VkBuffer staging, VkImage target, const void *source,
+                          size_t source_pitch, uint32_t width, uint32_t height);
 
 __attribute__((visibility("default")))
 VKAPI_ATTR bool VKAPI_CALL
-rango_pvr_cache_upload_v1(VkBuffer staging, VkImage target, const void *source,
-                          size_t size)
+rango_pvr_cache_upload_v2(VkBuffer staging, VkImage target, const void *source,
+                          size_t source_pitch, uint32_t width, uint32_t height)
 {
    VK_FROM_HANDLE(pvr_buffer, buffer, staging);
    VK_FROM_HANDLE(pvr_image, image, target);
 
-   if (!buffer || !image || !source || !size || size > 8 * 1024 * 1024 ||
+   size_t row_bytes, size;
+   /* The source points at the first pixel of the box and may have the parent
+    * buffer's pitch. Read only the box, including on the last row.
+    */
+   if (!width || !height ||
+       __builtin_mul_overflow((size_t)width, (size_t)4, &row_bytes) ||
+       __builtin_mul_overflow(row_bytes, (size_t)height, &size) ||
+       size > 8 * 1024 * 1024 || source_pitch < row_bytes ||
+       (height - 1) > (PTRDIFF_MAX - row_bytes) / source_pitch)
+      return false;
+
+   if (!buffer || !image || !source ||
        buffer->cached_upload || buffer->vk.size != size ||
        buffer->vk.base.device != image->vk.base.device ||
        !vk_to_pvr_device(buffer->vk.base.device)->ws->is_volcanic ||
@@ -749,8 +761,16 @@ rango_pvr_cache_upload_v1(VkBuffer staging, VkImage target, const void *source,
    if (!snapshot)
       return false;
 
-   memcpy(snapshot, source, size);
+   if (source_pitch == row_bytes) {
+      memcpy(snapshot, source, size);
+   } else {
+      for (uint32_t row = 0; row < height; row++)
+         memcpy((uint8_t *)snapshot + row * row_bytes,
+                (const uint8_t *)source + row * source_pitch, row_bytes);
+   }
    buffer->cached_upload_target = target;
+   buffer->cached_upload_row_bytes = row_bytes;
+   buffer->cached_upload_strided = source_pitch != row_bytes;
    buffer->cached_upload = snapshot;
    return true;
 }
@@ -1091,14 +1111,20 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
       VK_FROM_HANDLE(pvr_buffer, buffer, op->src_buffer);
       VkResult result;
       if (buffer && buffer->cached_upload) {
+         const VkBufferImageCopy2 *region = &op->buffer_image_region;
          if (op->kind != PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE ||
-             op->dst_image != buffer->cached_upload_target)
+             op->dst_image != buffer->cached_upload_target ||
+             region->bufferOffset || region->bufferRowLength || region->bufferImageHeight ||
+             region->imageExtent.depth != 1 ||
+             (uint64_t)region->imageExtent.width * 4 != buffer->cached_upload_row_bytes ||
+             region->imageExtent.height != buffer->vk.size / buffer->cached_upload_row_bytes)
             return vk_device_set_lost(&device->vk, "unexpected cached upload consumer");
 
          src.data = buffer->cached_upload;
          src.size = buffer->vk.size;
          src.buffer_usage = buffer->vk.usage;
          src.cached_upload = true;
+         src.cached_upload_strided = buffer->cached_upload_strided;
          result = VK_SUCCESS;
       } else {
          result = transfer_map(device->ws->ops, op->src_buffer,
