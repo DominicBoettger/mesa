@@ -74,10 +74,10 @@ struct pvr_volcanic_diag_frag_state {
 };
 
 /* ISP_ZLSCTL (csbgen/volcanic/cr.xml) */
-#define DIAG_ZLSCTL_ZLOADEN (UINT64_C(1) << 8)
-#define DIAG_ZLSCTL_ZSTOREEN (UINT64_C(1) << 9)
-#define DIAG_ZLSCTL_SLOADEN (UINT64_C(1) << 12)
-#define DIAG_ZLSCTL_SSTOREEN (UINT64_C(1) << 13)
+#define DIAG_ZLSCTL_SLOADEN (UINT64_C(1) << 8)
+#define DIAG_ZLSCTL_ZLOADEN (UINT64_C(1) << 9)
+#define DIAG_ZLSCTL_SSTOREEN (UINT64_C(1) << 12)
+#define DIAG_ZLSCTL_ZSTOREEN (UINT64_C(1) << 13)
 
 static struct pvr_volcanic_diag_frag_state pvr_volcanic_diag_frag_state = {
    .mtx = SIMPLE_MTX_INITIALIZER,
@@ -822,8 +822,8 @@ pvr_volcanic_diag_zls_log(struct pvr_volcanic_diag_frag_state *st, uint64_t job,
            " zbase=0x%" PRIx64 " sbase=0x%" PRIx64 " zstride=0x%x"
            " sstride=0x%x bgdepth=0x%x bgvals=0x%x\n",
            (int)getpid(), job, c, zlsctl_before, (unsigned)((c >> 17) & 3U),
-           (unsigned)((c >> 8) & 1U), (unsigned)((c >> 9) & 1U),
-           (unsigned)((c >> 12) & 1U), (unsigned)((c >> 13) & 1U),
+           (unsigned)((c >> 9) & 1U), (unsigned)((c >> 13) & 1U),
+           (unsigned)((c >> 8) & 1U), (unsigned)((c >> 12) & 1U),
            (unsigned)((c >> 19) & 3U), (unsigned)((c >> 24) & 3U),
            (unsigned)((c >> 22) & 1U), (unsigned)((c >> 23) & 1U),
            (unsigned)f->has_zls_words, f->zls_words[0], f->zls_words[1],
