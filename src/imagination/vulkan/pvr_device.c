@@ -785,6 +785,7 @@ void pvr_DestroyBuffer(VkDevice _device,
    if (buffer->vma)
       pvr_unbind_memory(device, buffer->vma);
 
+   free(buffer->cached_upload);
    vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
 }
 

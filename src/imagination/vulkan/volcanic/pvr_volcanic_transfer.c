@@ -239,6 +239,7 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
 struct transfer_map {
    struct pvr_winsys_bo *bo;
    struct pvr_image *image;
+   bool cached_upload;
    VkBufferUsageFlags2 buffer_usage;
    uint8_t *data;
    VkDeviceSize size;
@@ -254,6 +255,8 @@ static VkResult transfer_map(const struct pvr_winsys_ops *ops,
    VK_FROM_HANDLE(pvr_image, image, image_handle);
    if (!image && !buffer)
       return VK_SUCCESS;
+   if (buffer && buffer->cached_upload)
+      return VK_ERROR_DEVICE_LOST;
 
    struct pvr_winsys_vma *vma = image ? image->vma : buffer->vma;
    if (!vma || !vma->bo || vma->bo->size > SIZE_MAX ||
@@ -583,7 +586,8 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
    const bool block_copy =
       img.twiddled || img.copy_bytes != img.bytes || img.copy_bytes != buf.bytes;
    const unsigned copy_flags = to_image | (img.twiddled << 1) | (block_copy << 2) |
-      (image->bo->is_imported << 3) | (buffer->bo->is_imported << 4) |
+      (image->bo->is_imported << 3) |
+      ((buffer->bo && buffer->bo->is_imported) << 4) | (buffer->cached_upload << 7) |
       (img.copy_bytes << 8);
    RANGO_PHASE(copy, BUFFER_IMAGE_COPY, r, copy_flags,
                ((uint64_t)MIN2(img.row_pitch, UINT32_MAX) << 32) |
@@ -710,6 +714,45 @@ rango_pvr_host_rgba8_upload_v1(VkImage handle, const void *source,
                                 "private RGBA8 upload failed to end CPU access");
    }
    return result;
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR bool VKAPI_CALL
+rango_pvr_cache_upload_v1(VkBuffer staging, VkImage target, const void *source,
+                          size_t size);
+
+__attribute__((visibility("default")))
+VKAPI_ATTR bool VKAPI_CALL
+rango_pvr_cache_upload_v1(VkBuffer staging, VkImage target, const void *source,
+                          size_t size)
+{
+   VK_FROM_HANDLE(pvr_buffer, buffer, staging);
+   VK_FROM_HANDLE(pvr_image, image, target);
+
+   if (!buffer || !image || !source || !size || size > 8 * 1024 * 1024 ||
+       buffer->cached_upload || buffer->vk.size != size ||
+       buffer->vk.base.device != image->vk.base.device ||
+       !vk_to_pvr_device(buffer->vk.base.device)->ws->is_volcanic ||
+       !(buffer->vk.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+       !image->vma || !image->vma->bo || image->vma->bo->is_imported ||
+       image->memlayout != PVR_MEMLAYOUT_LINEAR ||
+       image->vk.format != VK_FORMAT_R8G8B8A8_UNORM ||
+       image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       image->vk.usage != 0x97 || image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.mip_levels != 1 ||
+       image->vk.array_layers != 1 || image->plane_count != 1 ||
+       (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                 VK_IMAGE_CREATE_PROTECTED_BIT)))
+      return false;
+
+   void *snapshot = malloc(size);
+   if (!snapshot)
+      return false;
+
+   memcpy(snapshot, source, size);
+   buffer->cached_upload_target = target;
+   buffer->cached_upload = snapshot;
+   return true;
 }
 
 static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
@@ -1045,11 +1088,22 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                   rango_pvr_span_begin ? rango_transfer_detail(op) : 0);
       struct transfer_map src = { 0 }, dst = { 0 };
       RANGO_PHASE(map_src, TRANSFER_MAP_SOURCE, sub_cmd, op->kind, 0);
-      VkResult result = transfer_map(device->ws->ops,
-                                     op->src_buffer,
-                                     op->src_image,
-                                     false,
-                                     &src);
+      VK_FROM_HANDLE(pvr_buffer, buffer, op->src_buffer);
+      VkResult result;
+      if (buffer && buffer->cached_upload) {
+         if (op->kind != PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE ||
+             op->dst_image != buffer->cached_upload_target)
+            return vk_device_set_lost(&device->vk, "unexpected cached upload consumer");
+
+         src.data = buffer->cached_upload;
+         src.size = buffer->vk.size;
+         src.buffer_usage = buffer->vk.usage;
+         src.cached_upload = true;
+         result = VK_SUCCESS;
+      } else {
+         result = transfer_map(device->ws->ops, op->src_buffer,
+                               op->src_image, false, &src);
+      }
       rango_submit_end(&map_src);
       if (result != VK_SUCCESS)
          return result;
@@ -1067,6 +1121,10 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                         op->trace_upload_slot);
          }
          result = execute_op(op, &src, &dst);
+#ifdef __aarch64__
+         if (result == VK_SUCCESS && src.cached_upload)
+            __asm__ volatile("dmb oshst" ::: "memory");
+#endif
       }
 
       RANGO_PHASE(unmap, TRANSFER_UNMAP, sub_cmd, op->kind, 0);

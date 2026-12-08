@@ -29,6 +29,9 @@ struct pvr_buffer {
 
    /* Derived and other state */
    uint32_t alignment;
+   /* Immutable source of one private, queued CPU upload. */
+   void *cached_upload;
+   VkImage cached_upload_target;
    /* vma this buffer is bound to */
    struct pvr_winsys_vma *vma;
    /* Device address the buffer is mapped to in device virtual address space */
