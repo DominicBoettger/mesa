@@ -2150,6 +2150,25 @@ static VkResult pvr_volcanic_upload_vertex_pds(
       return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
                        "Volcanic VS requires %u input dwords (maximum 254)",
                        vs_data->common.vtxins);
+   /* The packers only assert their field widths, and release builds
+    * shift an oversized value into the neighbouring fields. Refuse what
+    * does not fit instead.
+    */
+   if (vs_data->vs.vtxouts > 255U)
+      return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Volcanic VS writes %u output dwords (output_size and "
+                       "vtxsize hold 255)",
+                       vs_data->vs.vtxouts);
+   if (MAX3(vs_data->vs.f32_smooth, vs_data->vs.f32_flat, vs_data->vs.f32_npc) > 255U)
+      return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Volcanic VS has %u/%u/%u smooth/flat/npc varyings "
+                       "(STATE_VARYING0 holds 255 each)",
+                       vs_data->vs.f32_smooth, vs_data->vs.f32_flat,
+                       vs_data->vs.f32_npc);
+   if (vs_data->common.temps > 254U)
+      return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Volcanic VS uses %u temps (the PDS temp count holds 254)",
+                       vs_data->common.temps);
 
    const pvr_dev_addr_t usc_exec_offset = PVR_DEV_ADDR(
       (pipeline->graphics.vs_shader_bo->dev_addr.addr -
@@ -2296,8 +2315,35 @@ static VkResult pvr_volcanic_upload_coeff_pds(
    struct pvr_device *device,
    struct pvr_volcanic_pipeline *pipeline)
 {
+   if (pipeline->graphics.fs_usc_temps > 254U)
+      return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Volcanic FS uses %u temps (the PDS temp count holds 254)",
+                       pipeline->graphics.fs_usc_temps);
    if (!pipeline->graphics.fs_usc_coeffs)
       return VK_SUCCESS;
+   /* PIXEL_SHADER_TABLE_ENTRY1.usc_common_size: 6 bits of four
+    * components (three coefficient dwords each).
+    */
+   if (DIV_ROUND_UP(DIV_ROUND_UP(pipeline->graphics.fs_usc_coeffs, 3U), 4U) > 63U)
+      return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Volcanic FS reads %u coefficient dwords (maximum 756)",
+                       pipeline->graphics.fs_usc_coeffs);
+   /* One DOUTI per 4 components of each kind plus z and w, at most one
+    * program's 32 instructions; the source slot of each DOUTI has 7 bits.
+    */
+   const uint32_t coeff_comps = pipeline->graphics.vs_f32_linear +
+                                pipeline->graphics.vs_f32_flat +
+                                pipeline->graphics.vs_f32_npc;
+   const uint32_t coeff_doutis =
+      DIV_ROUND_UP(pipeline->graphics.vs_f32_linear, 4U) +
+      DIV_ROUND_UP(pipeline->graphics.vs_f32_flat, 4U) +
+      DIV_ROUND_UP(pipeline->graphics.vs_f32_npc, 4U) +
+      pipeline->graphics.fs_uses_z + pipeline->graphics.fs_uses_w;
+   if (coeff_doutis > 32U || 1U + pipeline->graphics.fs_uses_z + coeff_comps > 128U)
+      return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Volcanic coefficient program needs %u DOUTI for %u "
+                       "varying components (maximum 32 and 127)",
+                       coeff_doutis, coeff_comps);
    const struct pvr_volcanic_coeff_pds_info info = {
       .smooth = pipeline->graphics.vs_f32_linear,
       .flat = pipeline->graphics.vs_f32_flat,
