@@ -399,6 +399,24 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          VK_COMPARE_OP_NEVER;
 
    pvr_csb_pack (&sampler->descriptor.words[0], TEXSTATE_SAMPLER_WORD0, word) {
+      /* The LOD clamp is unsigned 4.8 fixed point and the LOD adjust signed
+       * 5.8 around ZERO_UINT, as on Rogue. Left at 0, the clamp pins every
+       * lookup to the view's base level. Unlike Rogue's BRN 51025 cores, the
+       * bounds take no rounding bias: DXT-48-1536 does not list the quirk
+       * and rounds NEAREST mip selection after the clamp.
+       */
+      const float lod_clamp_max =
+         (float)((1u << (VOLCANIC_TEXSTATE_CLAMP_INTEGER_BITS +
+                         VOLCANIC_TEXSTATE_CLAMP_FRACTIONAL_BITS)) -
+                 1u) /
+         (1u << VOLCANIC_TEXSTATE_CLAMP_FRACTIONAL_BITS);
+      const float max_dadjust = ((float)(VOLCANIC_TEXSTATE_DADJUST_MAX_UINT -
+                                         VOLCANIC_TEXSTATE_DADJUST_ZERO_UINT)) /
+                                (1u << VOLCANIC_TEXSTATE_DADJUST_FRACTIONAL_BITS);
+      const float min_dadjust = ((float)VOLCANIC_TEXSTATE_DADJUST_MIN_UINT -
+                                 (float)VOLCANIC_TEXSTATE_DADJUST_ZERO_UINT) /
+                                (1u << VOLCANIC_TEXSTATE_DADJUST_FRACTIONAL_BITS);
+
       word.magfilter = pvr_volcanic_sampler_filter(pCreateInfo->magFilter);
       word.minfilter = pvr_volcanic_sampler_filter(pCreateInfo->minFilter);
       word.mipfilter =
@@ -409,7 +427,17 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          pvr_volcanic_sampler_addr_mode(pCreateInfo->addressModeV);
       word.addrmode_w =
          pvr_volcanic_sampler_addr_mode(pCreateInfo->addressModeW);
-      word.dadjust = VOLCANIC_TEXSTATE_DADJUST_ZERO_UINT;
+      word.dadjust =
+         VOLCANIC_TEXSTATE_DADJUST_ZERO_UINT +
+         util_signed_fixed(
+            CLAMP(pCreateInfo->mipLodBias, min_dadjust, max_dadjust),
+            VOLCANIC_TEXSTATE_DADJUST_FRACTIONAL_BITS);
+      word.minlod = util_unsigned_fixed(
+         CLAMP(pCreateInfo->minLod, 0.0f, lod_clamp_max),
+         VOLCANIC_TEXSTATE_CLAMP_FRACTIONAL_BITS);
+      word.maxlod = util_unsigned_fixed(
+         CLAMP(pCreateInfo->maxLod, 0.0f, lod_clamp_max),
+         VOLCANIC_TEXSTATE_CLAMP_FRACTIONAL_BITS);
       word.anisoctl = VOLCANIC_TEXSTATE_ANISOCTL_DISABLED;
       if (pCreateInfo->anisotropyEnable) {
          if (pCreateInfo->maxAnisotropy >= 16.0f)
