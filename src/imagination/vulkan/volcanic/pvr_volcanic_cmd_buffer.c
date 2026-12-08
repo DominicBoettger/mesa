@@ -1347,6 +1347,24 @@ pvr_volcanic_write_static_sampler(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return true;
 }
 
+/* Volcanic images are bound by texture state heap index (dw0 of the
+ * descriptor's shared registers, read by ISA_SMP), so the state words are not
+ * in shared registers as on Rogue, where the descriptor is copied there as
+ * is. Texture and image queries need some of them: copy IMAGE_WORD0 (width,
+ * height) and the low half of IMAGE_WORD2 (base level, level count, sample
+ * count) into the descriptor's state dwords 1..3, which nothing else reads.
+ * The metadata dwords 4..7 are left alone. CreateImageView keeps IMAGE_WORD2
+ * in the descriptor's meta dwords.
+ */
+static void
+pvr_volcanic_sh_image_query_words(const struct pvr_image_descriptor *desc,
+                                  uint32_t *shared)
+{
+   shared[PCO_VOLCANIC_IMAGE_SH_WORD0_LO] = (uint32_t)desc->words[0];
+   shared[PCO_VOLCANIC_IMAGE_SH_WORD0_HI] = (uint32_t)(desc->words[0] >> 32);
+   shared[PCO_VOLCANIC_IMAGE_SH_WORD2_LO] = desc->meta[0];
+}
+
 /* The sampler consumes a heap index. Buffer-size queries consume the
  * element count directly from the metadata in shared registers.
  */
@@ -1549,16 +1567,30 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
           */
          for (unsigned b = 0; b < set->layout->binding_count; ++b) {
             const struct pvr_descriptor_set_layout_binding *binding = &set->layout->bindings[b];
-            if (binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
-                binding->type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+            const bool texel_buffer =
+               binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+               binding->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            const bool image =
+               binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+               binding->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+               binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+               binding->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            if (!texel_buffer && !image)
                continue;
             for (unsigned e = 0; e < binding->descriptor_count; ++e) {
                size_t offset = binding->offset + (size_t)e * binding->stride;
                if (offset + binding->stride > range.count * sizeof(uint32_t))
                   break;
                const void *desc = (const uint8_t *)set->mapping + offset;
-               if (!upload_texel_buffer(cmd_buffer, desc,
-                                        sh_img + range.start + offset / sizeof(uint32_t)))
+               uint32_t *shared = sh_img + range.start + offset / sizeof(uint32_t);
+               if (image) {
+                  /* Same query words as for graphics; dw0 is unchanged. */
+                  struct pvr_image_descriptor img_desc;
+                  memcpy(&img_desc, desc, sizeof(img_desc));
+                  pvr_volcanic_sh_image_query_words(&img_desc, shared);
+                  continue;
+               }
+               if (!upload_texel_buffer(cmd_buffer, desc, shared))
                   return cmd_buffer->status;
             }
          }
@@ -3526,8 +3558,11 @@ static bool pvr_volcanic_build_stage_sh_pds(
                   return false;
                const uint32_t smp_idx = img_idx + 2U;
                if (words_fit && dst_dw + 12U <= total_sh_dw) {
-                  sh_buf[dst_dw + 0U] = img_idx;
+                  sh_buf[dst_dw + PCO_VOLCANIC_IMAGE_SH_INDEX] = img_idx;
                   sh_buf[dst_dw + 8U] = smp_idx;
+                  pvr_volcanic_sh_image_query_words(
+                     (const struct pvr_image_descriptor *)tex_desc,
+                     sh_buf + dst_dw);
                }
                break;
             }
@@ -3554,7 +3589,16 @@ static bool pvr_volcanic_build_stage_sh_pds(
                                                  &img_idx))
                   return false;
                if (words_fit)
-                  sh_buf[dst_dw + 0U] = img_idx;
+                  sh_buf[dst_dw + PCO_VOLCANIC_IMAGE_SH_INDEX] = img_idx;
+               if (dst_dw + 4U <= total_sh_dw &&
+                   src_off + sizeof(struct pvr_image_descriptor) <=
+                      set_dw * sizeof(uint32_t)) {
+                  struct pvr_image_descriptor desc;
+                  memcpy(&desc,
+                         (const uint8_t *)set->mapping + src_off,
+                         sizeof(desc));
+                  pvr_volcanic_sh_image_query_words(&desc, sh_buf + dst_dw);
+               }
                break;
             }
             case VK_DESCRIPTOR_TYPE_SAMPLER: {

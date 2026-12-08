@@ -175,6 +175,20 @@ enum pco_image_meta {
    PCO_IMAGE_META_COUNT,
 };
 
+/** Volcanic image state words in an image descriptor's shared registers.
+ *
+ * Volcanic binds images by texture state heap index: ISA_SMP reads the
+ * index from the descriptor's first state dword, and the state words live
+ * in the heap, not in shared registers. Texture and image queries read the
+ * words they need from the descriptor's otherwise unused state dwords.
+ */
+enum pco_volcanic_image_sh {
+   PCO_VOLCANIC_IMAGE_SH_INDEX, /** Texture state heap index (ISA_SMP). */
+   PCO_VOLCANIC_IMAGE_SH_WORD0_LO, /** IMAGE_WORD0 bits 31:0. */
+   PCO_VOLCANIC_IMAGE_SH_WORD0_HI, /** IMAGE_WORD0 bits 63:32. */
+   PCO_VOLCANIC_IMAGE_SH_WORD2_LO, /** IMAGE_WORD2 bits 31:0. */
+};
+
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {
    PCO_SAMPLER_META_COMPARE_OP,
