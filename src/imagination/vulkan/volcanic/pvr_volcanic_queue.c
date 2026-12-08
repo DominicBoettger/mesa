@@ -611,12 +611,27 @@ pack_d24s8(const struct pvr_volcanic_sub_cmd *sub,
        !layout.arrayPitch || layout.arrayPitch > UINT32_MAX)
       return false;
 
+   /* D24S8 interleaves both aspects in one image. CP4A SetupZLSState
+    * (0xa3bc4..0xa3bf4, 0xa3f48ff) never stores one aspect alone: once
+    * either is stored it stores both, and loads each aspect the pass does
+    * not clear, so the store writes back what was there. On Rango a depth
+    * store without the stencil store faulted on a write outside the image.
+    */
+   VkImageAspectFlags load = sub->ds_load;
+   VkImageAspectFlags store = 0;
+   if (sub->ds_store) {
+      store = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      if (!sub->depth_clear)
+         load |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (!sub->stencil_clear)
+         load |= VK_IMAGE_ASPECT_STENCIL_BIT;
+   }
    const struct pvr_volcanic_zls_v2_info info = {
       .zformat = 1,
-      .zloaden = sub->ds_load & VK_IMAGE_ASPECT_DEPTH_BIT,
-      .sloaden = sub->ds_load & VK_IMAGE_ASPECT_STENCIL_BIT,
-      .zstoreen = sub->ds_store & VK_IMAGE_ASPECT_DEPTH_BIT,
-      .sstoreen = sub->ds_store & VK_IMAGE_ASPECT_STENCIL_BIT,
+      .zloaden = load & VK_IMAGE_ASPECT_DEPTH_BIT,
+      .sloaden = load & VK_IMAGE_ASPECT_STENCIL_BIT,
+      .zstoreen = store & VK_IMAGE_ASPECT_DEPTH_BIT,
+      .sstoreen = store & VK_IMAGE_ASPECT_STENCIL_BIT,
       /* SetupZLSState uses floor(log2) of each physical allocation axis. */
       .size_x_log2 = util_logbase2(plane->physical_extent.width),
       .size_y_log2 = util_logbase2(plane->physical_extent.height),
