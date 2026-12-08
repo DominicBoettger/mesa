@@ -7,6 +7,7 @@
 #ifndef PVR_VOLCANIC_PRIVATE_H
 #define PVR_VOLCANIC_PRIVATE_H
 
+#include "util/rango_submit_trace.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -456,6 +457,7 @@ enum pvr_volcanic_transfer_op_kind {
 
 
 struct pvr_volcanic_transfer_op {
+   uint32_t trace_upload_slot;
    enum pvr_volcanic_transfer_op_kind kind;
    VkBuffer src_buffer;
    VkBuffer dst_buffer;

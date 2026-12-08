@@ -21,6 +21,7 @@
  * IN THE SOFTWARE.
  */
 
+#include "util/rango_submit_trace.h"
 #include "vk_sync.h"
 
 #include <assert.h>
@@ -444,6 +445,7 @@ vk_sync_wait_many(struct vk_device *device,
                   enum vk_sync_wait_flags wait_flags,
                   uint64_t abs_timeout_ns)
 {
+   RANGO_PHASE(trace_entry, SYNC_WAIT_MANY, device, wait_flags, wait_count);
    uint64_t max_abs_timeout_ns = get_max_abs_timeout_ns();
    if (abs_timeout_ns > max_abs_timeout_ns) {
       VkResult result =

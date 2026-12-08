@@ -21,6 +21,7 @@
  * IN THE SOFTWARE.
  */
 
+#include "util/rango_submit_trace.h"
 #include "vk_synchronization.h"
 
 #include "vk_alloc.h"
@@ -403,9 +404,11 @@ vk_common_QueueSubmit(
     const VkSubmitInfo*                         pSubmits,
     VkFence                                     fence)
 {
+   RANGO_PHASE(trace_entry, LEGACY_SUBMIT, _queue, submitCount, 0);
    VK_FROM_HANDLE(vk_queue, queue, _queue);
    struct vk_device *device = queue->base.device;
 
+   RANGO_PHASE(convert, LEGACY_TRANSLATE, _queue, submitCount, 0);
    STACK_ARRAY(VkSubmitInfo2, submit_info_2, submitCount);
    STACK_ARRAY(VkPerformanceQuerySubmitInfoKHR, perf_query_submit_info, submitCount);
 
@@ -523,6 +526,7 @@ vk_common_QueueSubmit(
       n_signal_semaphores += pSubmits[s].signalSemaphoreCount;
    }
 
+   rango_submit_end(&convert);
    VkResult result = device->dispatch_table.QueueSubmit2(_queue,
                                                          submitCount,
                                                          submit_info_2,

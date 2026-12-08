@@ -21,6 +21,7 @@
  * IN THE SOFTWARE.
  */
 
+#include "util/rango_submit_trace.h"
 #include "vk_queue.h"
 
 #include "util/perf/cpu_trace.h"
@@ -180,8 +181,11 @@ vk_queue_submit_alloc(struct vk_queue *queue,
                         struct vk_sync_timeline_point *, signal_count);
    }
 
-   if (!vk_multialloc_zalloc(&ma, &queue->base.device->alloc,
-                             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
+   RANGO_PHASE(arena, ALLOC_ARENA, queue, command_buffer_count, ma.size);
+   bool allocated = vk_multialloc_zalloc(&ma, &queue->base.device->alloc,
+                                        VK_SYSTEM_ALLOCATION_SCOPE_DEVICE) != NULL;
+   rango_submit_end(&arena);
+   if (!allocated)
       return NULL;
 
    submit->waits           = waits;
@@ -240,6 +244,7 @@ static void
 vk_queue_submit_destroy(struct vk_queue *queue,
                         struct vk_queue_submit *submit)
 {
+   RANGO_PHASE(trace_entry, SUBMIT_CLEANUP, queue, -1, 0);
    vk_queue_submit_cleanup(queue, submit);
    vk_queue_submit_free(queue, submit);
 }
@@ -584,12 +589,14 @@ static VkResult
 vk_queue_submit_final(struct vk_queue *queue,
                       struct vk_queue_submit *submit)
 {
+   RANGO_PHASE(trace_entry, FINAL_SUBMIT, queue, submit->command_buffer_count, 0);
    VkResult result;
 
    /* Now that we know all our time points exist, fetch the time point syncs
     * from any vk_sync_timelines.  While we're here, also compact down the
     * list of waits to get rid of any trivial timeline waits.
     */
+   RANGO_PHASE(unwrap, SYNC_UNWRAP, queue, submit->wait_count, submit->signal_count);
    uint32_t wait_count = 0;
    for (uint32_t i = 0; i < submit->wait_count; i++) {
       struct vk_sync_timeline_point *wait_point;
@@ -641,15 +648,24 @@ vk_queue_submit_final(struct vk_queue *queue,
     * actual hardware resources. The lock on the real queue unconditionally
     * serializes submissions across all aliases.
     */
+   rango_submit_end(&unwrap);
    if (queue->real_queue) {
       struct vk_queue *real_queue = queue->real_queue;
 
+      RANGO_PHASE(queue_lock, RUNTIME_QUEUE_LOCK, queue, -1, 0);
       simple_mtx_lock(&real_queue->lock);
+      rango_submit_end(&queue_lock);
+      RANGO_PHASE(driver, RUNTIME_DRIVER, queue, -1, 0);
       result = real_queue->driver_submit(real_queue, submit);
+      rango_submit_end(&driver);
       simple_mtx_unlock(&real_queue->lock);
    } else {
+      RANGO_PHASE(queue_lock, RUNTIME_QUEUE_LOCK, queue, -1, 0);
       vk_queue_lock(queue);
+      rango_submit_end(&queue_lock);
+      RANGO_PHASE(driver, RUNTIME_DRIVER, queue, -1, 0);
       result = queue->driver_submit(queue, submit);
+      rango_submit_end(&driver);
       vk_queue_unlock(queue);
    }
 
@@ -675,6 +691,7 @@ vk_queue_submit_final(struct vk_queue *queue,
 VkResult
 vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out)
 {
+   RANGO_PHASE(trace_entry, DEFERRED_FLUSH, queue, -1, 0);
    VkResult result = VK_SUCCESS;
 
    assert(queue->submit.mode == VK_QUEUE_SUBMIT_MODE_DEFERRED);
@@ -880,6 +897,7 @@ vk_queue_submit_create(struct vk_queue *queue,
                        const struct vulkan_submit_info *info,
                        struct vk_queue_submit **submit_out)
 {
+   RANGO_PHASE(trace_entry, CREATE_SUBMIT, queue, info->command_buffer_count, 0);
    VkResult result;
    uint32_t sparse_memory_bind_entry_count = 0;
    uint32_t sparse_memory_image_bind_entry_count = 0;
@@ -1056,6 +1074,7 @@ static VkResult
 vk_queue_submit(struct vk_queue *queue,
                 struct vk_queue_submit *submit)
 {
+   RANGO_PHASE(trace_entry, EXECUTE_SUBMIT, queue, queue->submit.mode, 0);
    struct vk_device *device = queue->base.device;
    VkResult result;
 
@@ -1167,6 +1186,7 @@ vk_queue_merge_submit(struct vk_queue *queue,
                       struct vk_queue_submit **last_submit,
                       struct vk_queue_submit *submit)
 {
+   RANGO_PHASE(trace_entry, MERGE_SUBMIT, queue, -1, 0);
    if (*last_submit == NULL) {
       *last_submit = submit;
       return VK_SUCCESS;
@@ -1283,6 +1303,7 @@ vk_common_QueueSubmit2(VkQueue _queue,
                           const VkSubmitInfo2 *pSubmits,
                           VkFence _fence)
 {
+   RANGO_PHASE(trace_entry, SUBMIT2, _queue, submitCount, 0);
    VK_FROM_HANDLE(vk_queue, queue, _queue);
    VK_FROM_HANDLE(vk_fence, fence, _fence);
    VkResult result;

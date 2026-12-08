@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/rango_submit_trace.h"
 #include <assert.h>
 #include <inttypes.h>
 #include <stdint.h>
@@ -651,6 +652,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd)
 {
+   RANGO_PHASE(trace_entry, GRAPHICS_STREAM, sub_cmd, sub_cmd->draw_count, ((uint64_t)sub_cmd->fb_width << 32) | sub_cmd->fb_height);
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    struct pvr_volcanic_render_ctx *render_ctx =
       (struct pvr_volcanic_render_ctx *)queue->gfx_ctx;
@@ -766,6 +768,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    if (!submit_info.fragment.fw_stream_len)
       return vk_errorf(device, VK_ERROR_UNKNOWN, "Volcanic fragment stream exceeds capacity");
 
+   rango_submit_end(&trace_entry);
+   RANGO_PHASE(syncs, GRAPHICS_CREATE_SYNCS, sub_cmd, -1, 0);
    submit_info.rt_dataset = rt_dataset->ws_rt_dataset;
    result = vk_sync_create(&device->vk,
                            &device->pdevice->ws->syncobj_type,
@@ -786,7 +790,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    }
 
    /* Two queues can submit recorded jobs using the same cached dataset. */
+   rango_submit_end(&syncs);
+   RANGO_PHASE(cache, GRAPHICS_CACHE_LOCK, sub_cmd, -1, 0);
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
+   rango_submit_end(&cache);
    submit_info.rt_data_idx = rt_dataset->rt_data_idx;
    submit_info.frame_num = device->global_queue_present_count;
    submit_info.job_num = p_atomic_fetch_add(&device->global_cmd_buffer_submit_count, 1);
@@ -928,11 +935,13 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       fprintf(stderr, "\n");
    }
 
+   RANGO_PHASE(winsys, GRAPHICS_WINSYS, sub_cmd, -1, 0);
    result = device->ws->ops->render_submit(render_ctx->ws_ctx,
                                            &submit_info,
                                            dev_info,
                                            signal_sync_geom,
                                            signal_sync_frag);
+   rango_submit_end(&winsys);
    if (result != VK_SUCCESS) {
       simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
       vk_sync_destroy(&device->vk, signal_sync_geom);
@@ -940,6 +949,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       return result;
    }
 
+   RANGO_PHASE(retire_syncs, GRAPHICS_RETIRE_SYNCS, sub_cmd, -1, 0);
    rt_dataset->rt_data_idx =
       (rt_dataset->rt_data_idx + 1U) % ARRAY_SIZE(rt_dataset->rt_datas);
 
@@ -966,14 +976,18 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
 {
    struct pvr_device *device = queue->device;
    if (queue->volcanic_wait_sync) {
+      RANGO_PHASE(wait, INDIRECT_WAIT, source, -1, 0);
       VkResult result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
                                      VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      rango_submit_end(&wait);
       if (result != VK_SUCCESS)
          return result;
    }
    struct pvr_volcanic_cmd_buffer work = { 0 };
    memcpy(work.xfb.offsets, xfb_offsets, sizeof(work.xfb.offsets));
+   RANGO_PHASE(expand, INDIRECT_EXPAND, source, -1, 0);
    VkResult result = pvr_volcanic_expand_indirect_draws(&work, recorded, source);
+   rango_submit_end(&expand);
    struct pvr_volcanic_sub_cmd *submitted_sub = NULL;
    struct pvr_volcanic_deferred_rt *deferred_rt = NULL;
    bool submitted = false;
@@ -995,8 +1009,10 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
          if (result == VK_SUCCESS) {
             submitted = true;
             submitted_sub = sub;
+            RANGO_PHASE(retire_wait, INDIRECT_RETIRE_WAIT, source, -1, 0);
             result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
                                   VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+            rango_submit_end(&retire_wait);
             if (result == VK_SUCCESS)
                waited = true;
          }
@@ -1053,8 +1069,10 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
     * vk_sync_wait handles DRM syncobjs that implement only wait_many.
     */
    if (queue->volcanic_wait_sync) {
+      RANGO_PHASE(wait, TRANSFER_WAIT, sub_cmd, -1, 0);
       VkResult result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
                                      VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      rango_submit_end(&wait);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -1064,11 +1082,13 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
 static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                  struct vk_queue_submit *submit)
 {
+   RANGO_PHASE(trace_entry, VOLCANIC_DRIVER, vk_queue, submit->command_buffer_count, ((uint64_t)submit->wait_count << 32) | submit->signal_count);
    struct pvr_queue *queue = container_of(vk_queue, struct pvr_queue, vk);
    struct pvr_device *device = queue->device;
    VkResult result;
 
    if (submit->wait_count > 0U) {
+      RANGO_PHASE(waits_phase, VOLCANIC_WAIT_MERGE, vk_queue, submit->wait_count, 0);
       result = pvr_volcanic_process_queue_waits(queue,
                                                 submit->waits,
                                                 submit->wait_count);
@@ -1092,6 +1112,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                            sub_cmd,
                            &cmd_buffer->sub_cmds,
                            link) {
+         RANGO_PHASE(subcommand, VOLCANIC_SUBCOMMAND, sub_cmd, sub_cmd->type, i);
          if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
             result = pvr_volcanic_submit_compute_sub_cmd(device, queue, sub_cmd);
             if (result != VK_SUCCESS) {
@@ -1131,6 +1152,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
       }
    }
 
+   RANGO_PHASE(signals_phase, VOLCANIC_SIGNAL, vk_queue, submit->signal_count, 0);
    for (uint32_t i = 0U; i < submit->signal_count; i++) {
       struct vk_sync_wait signal_waits[1];
       unsigned wait_count = 0;

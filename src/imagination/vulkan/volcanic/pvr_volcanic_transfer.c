@@ -11,6 +11,7 @@
  * layouts. Optimal 3D images use twiddled block addresses.
  */
 
+#include "util/rango_submit_trace.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -105,11 +106,16 @@ void PVR_PER_ARCH(CmdCopyBufferToImage2)(
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    if (!pCopyBufferToImageInfo || pCopyBufferToImageInfo->regionCount == 0U)
       return;
+   RANGO_UPLOAD_CALLER(caller, cmd_buffer, pCopyBufferToImageInfo->regionCount);
    for (uint32_t i = 0U; i < pCopyBufferToImageInfo->regionCount; i++) {
       struct pvr_volcanic_transfer_op *op =
          pvr_volcanic_transfer_op_begin(cmd_buffer);
       if (!op)
          return;
+      RANGO_PHASE(record, UPLOAD_RECORD, cmd_buffer, i,
+                  ((uint64_t)pCopyBufferToImageInfo->pRegions[i].imageExtent.width << 32) |
+                  pCopyBufferToImageInfo->pRegions[i].imageExtent.height);
+      op->trace_upload_slot = record;
       op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE;
       op->src_buffer = pCopyBufferToImageInfo->srcBuffer;
       op->dst_image = pCopyBufferToImageInfo->dstImage;
@@ -233,6 +239,7 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
 struct transfer_map {
    struct pvr_winsys_bo *bo;
    struct pvr_image *image;
+   VkBufferUsageFlags2 buffer_usage;
    uint8_t *data;
    VkDeviceSize size;
 };
@@ -268,6 +275,8 @@ static VkResult transfer_map(const struct pvr_winsys_ops *ops,
 
    map->bo = bo;
    map->image = image;
+   if (buffer)
+      map->buffer_usage = buffer->vk.usage;
    map->data = (uint8_t *)bo->map + vma->bo_offset;
    map->size = MIN2(bo->size - vma->bo_offset,
                     image ? image->total_size : buffer->vk.size);
@@ -571,6 +580,25 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
           (buffer->size - r->bufferOffset - last_layer_end) / buf.layer_pitch)
       return VK_ERROR_UNKNOWN;
 
+   const bool block_copy =
+      img.twiddled || img.copy_bytes != img.bytes || img.copy_bytes != buf.bytes;
+   const unsigned copy_flags = to_image | (img.twiddled << 1) | (block_copy << 2) |
+      (image->bo->is_imported << 3) | (buffer->bo->is_imported << 4) |
+      (img.copy_bytes << 8);
+   RANGO_PHASE(copy, BUFFER_IMAGE_COPY, r, copy_flags,
+               ((uint64_t)MIN2(img.row_pitch, UINT32_MAX) << 32) |
+               MIN2(buf.row_pitch, UINT32_MAX));
+   if (copy) {
+      const struct pvr_image *resource = image->image;
+      RANGO_PHASE(format, COPY_IMAGE_FORMAT, resource, resource->vk.format,
+                  resource->vk.usage);
+      rango_submit_end(&format);
+      RANGO_PHASE(dimensions, COPY_IMAGE_EXTENT, resource, resource->vk.tiling,
+                  ((uint64_t)resource->vk.extent.width << 32) | resource->vk.extent.height);
+      rango_submit_end(&dimensions);
+      RANGO_PHASE(usage, COPY_BUFFER_USAGE, r, buffer_format, buffer->buffer_usage);
+      rango_submit_end(&usage);
+   }
    buf.base = buffer->data + r->bufferOffset;
    for (uint32_t layer = 0; layer < img.layers; layer++) {
       for (uint32_t z = 0; z < extent.depth; z++) {
@@ -869,6 +897,44 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
    return VK_SUCCESS;
 }
 
+static uint64_t
+rango_transfer_detail(const struct pvr_volcanic_transfer_op *op)
+{
+   uint32_t width = 0, height = 0;
+   switch (op->kind) {
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER:
+      return op->buffer_region.size;
+   case PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER:
+      return op->fill_size;
+   case PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER:
+      return op->update_size;
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE:
+      width = op->image_region.extent.width;
+      height = op->image_region.extent.height;
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE:
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER:
+      width = op->buffer_image_region.imageExtent.width;
+      height = op->buffer_image_region.imageExtent.height;
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE: {
+      const VkOffset3D *offsets = op->blit_region.dstOffsets;
+      int64_t dx = (int64_t)offsets[1].x - offsets[0].x;
+      int64_t dy = (int64_t)offsets[1].y - offsets[0].y;
+      width = dx < 0 ? -dx : dx;
+      height = dy < 0 ? -dy : dy;
+      break;
+   }
+   case PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE: {
+      VK_FROM_HANDLE(pvr_image, image, op->dst_image);
+      width = image->vk.extent.width;
+      height = image->vk.extent.height;
+      break;
+   }
+   }
+   return ((uint64_t)width << 32) | height;
+}
+
 VkResult
 pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                                       struct pvr_volcanic_sub_cmd *sub_cmd)
@@ -876,24 +942,38 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
    util_dynarray_foreach (&sub_cmd->transfer_ops,
                           struct pvr_volcanic_transfer_op,
                           op) {
+      RANGO_PHASE(operation, TRANSFER_OPERATION, sub_cmd, op->kind,
+                  rango_pvr_span_begin ? rango_transfer_detail(op) : 0);
       struct transfer_map src = { 0 }, dst = { 0 };
+      RANGO_PHASE(map_src, TRANSFER_MAP_SOURCE, sub_cmd, op->kind, 0);
       VkResult result = transfer_map(device->ws->ops,
                                      op->src_buffer,
                                      op->src_image,
                                      false,
                                      &src);
+      rango_submit_end(&map_src);
       if (result != VK_SUCCESS)
          return result;
+      RANGO_PHASE(map_dst, TRANSFER_MAP_DEST, sub_cmd, op->kind, 0);
       result = transfer_map(device->ws->ops,
                             op->dst_buffer,
                             op->dst_image,
                             true,
                             &dst);
-      if (result == VK_SUCCESS)
+      rango_submit_end(&map_dst);
+      if (result == VK_SUCCESS) {
+         RANGO_PHASE(execute, TRANSFER_EXECUTE, sub_cmd, op->kind, 0);
+         if (op->trace_upload_slot) {
+            RANGO_PHASE(record_link, UPLOAD_RECORD_LINK, sub_cmd, 0,
+                        op->trace_upload_slot);
+         }
          result = execute_op(op, &src, &dst);
+      }
 
+      RANGO_PHASE(unmap, TRANSFER_UNMAP, sub_cmd, op->kind, 0);
       VkResult dst_result = transfer_unmap(&dst, true);
       VkResult src_result = transfer_unmap(&src, false);
+      rango_submit_end(&unmap);
       if (result != VK_SUCCESS)
          return result;
       if (dst_result != VK_SUCCESS)

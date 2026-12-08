@@ -21,6 +21,7 @@
  * IN THE SOFTWARE.
  */
 
+#include "util/rango_submit_trace.h"
 #include "vk_common_entrypoints.h"
 #include "vk_device.h"
 #include "vk_util.h"
@@ -111,6 +112,7 @@ vk_common_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
                                uint32_t regionCount,
                                const VkBufferImageCopy *pRegions)
 {
+   RANGO_UPLOAD_CALLER(caller, commandBuffer, regionCount);
    /* We don't have a vk_command_buffer object but we can assume, since we're
     * using common dispatch, that it's a vk_object of some sort.
     */

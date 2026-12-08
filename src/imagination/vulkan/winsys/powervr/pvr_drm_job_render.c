@@ -21,6 +21,7 @@
  * SOFTWARE.
  */
 
+#include "util/rango_submit_trace.h"
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -502,6 +503,7 @@ VkResult pvr_drm_winsys_render_submit(
    struct vk_sync *signal_sync_frag)
 
 {
+   RANGO_PHASE(trace_entry, WINSYS_RENDER, ctx, -1, 0);
    const struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ctx->ws);
    const struct pvr_drm_winsys_render_ctx *drm_ctx =
       to_pvr_drm_winsys_render_ctx(ctx);
@@ -653,6 +655,7 @@ VkResult pvr_drm_winsys_render_submit(
       jobs_args[2].sync_ops.count = num_frag_syncs;
 
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
+   RANGO_PHASE(ioctl, WINSYS_SUBMIT_IOCTL, ctx, args.jobs.count, 0);
    return pvr_ioctlf(drm_ws->base.render_fd,
                      DRM_IOCTL_PVR_SUBMIT_JOBS,
                      &args,
