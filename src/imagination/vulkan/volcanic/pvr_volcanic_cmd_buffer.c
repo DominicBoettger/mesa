@@ -3891,7 +3891,9 @@ static void pvr_volcanic_emit_dce_draw_common(
       fs_tex_pds_code_off = code_off;
       fs_tex_pds_data_off = data_off;
       fs_tex_pds_data_dw = data_dw;
-      fs_usc_bytes = ALIGN_POT(MIN2(pipe->graphics.fs_usc_shareds, 256U) * 4U, 16U);
+      /* Pipeline creation refuses more than 256 shared registers. */
+      assert(pipe->graphics.fs_usc_shareds <= 256U);
+      fs_usc_bytes = ALIGN_POT(pipe->graphics.fs_usc_shareds * 4U, 16U);
       if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
          fprintf(stderr,
                  "[pvr-volcanic] fs_tex_pds: (data %udw code %udw) data:",

@@ -2319,6 +2319,13 @@ static VkResult pvr_volcanic_upload_coeff_pds(
       return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
                        "Volcanic FS uses %u temps (the PDS temp count holds 254)",
                        pipeline->graphics.fs_usc_temps);
+   /* The draw sizes the fragment unified store for at most 256 shared
+    * registers (PIXEL_SHADER_TABLE_ENTRY1.usc_unified_size).
+    */
+   if (pipeline->graphics.fs_usc_shareds > 256U)
+      return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Volcanic FS uses %u shared registers (maximum 256)",
+                       pipeline->graphics.fs_usc_shareds);
    if (!pipeline->graphics.fs_usc_coeffs)
       return VK_SUCCESS;
    /* PIXEL_SHADER_TABLE_ENTRY1.usc_common_size: 6 bits of four
