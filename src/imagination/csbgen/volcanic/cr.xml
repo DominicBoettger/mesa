@@ -268,16 +268,19 @@ Clean-room Volcanic Control Register (CR) definitions with verified provenance:
     <field name="mode" start="0" end="1" type="ISP_AA_MODE"/>
   </struct>
 
+  <!-- Load/store enables as CP4A SetupZLSState (0xa3c40..0xa3cd4) packs
+       them from its per-aspect load and store flags: loads in bits 8/9,
+       stores in bits 12/13, stencil in the lower bit of each pair. -->
   <struct name="ISP_ZLSCTL" length="1">
     <field name="s_resolve_mode" start="24" end="25" type="ZLS_RESOLVE_MODE"/>
     <field name="s_fbc_or_flush" start="23" end="23" type="bool"/>
     <field name="z_fbc_or_flush" start="22" end="22" type="bool"/>
     <field name="z_resolve_mode" start="19" end="20" type="ZLS_RESOLVE_MODE"/>
     <field name="zformat" start="17" end="18" type="ZLS_FORMAT"/>
-    <field name="sstoreen" start="13" end="13" type="bool"/>
-    <field name="sloaden" start="12" end="12" type="bool"/>
-    <field name="zstoreen" start="9" end="9" type="bool"/>
-    <field name="zloaden" start="8" end="8" type="bool"/>
+    <field name="zstoreen" start="13" end="13" type="bool"/>
+    <field name="sstoreen" start="12" end="12" type="bool"/>
+    <field name="zloaden" start="9" end="9" type="bool"/>
+    <field name="sloaden" start="8" end="8" type="bool"/>
   </struct>
 
   <struct name="ZLS_WORD0" length="2">
