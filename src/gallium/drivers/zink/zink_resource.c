@@ -2965,6 +2965,18 @@ fail:
 typedef VkResult (VKAPI_PTR *rango_host_upload_fn)(VkImage, const void *, size_t,
                                                   uint32_t, uint32_t, uint32_t, uint32_t);
 
+
+extern void rango_pvr_host_reject(uint32_t reason, uint64_t detail)
+   __attribute__((weak, visibility("default")));
+
+static bool
+rango_upload_reject(bool reject, uint32_t reason, uint64_t detail)
+{
+   if (reject && rango_pvr_host_reject)
+      rango_pvr_host_reject(reason, detail);
+   return reject;
+}
+
 /* The temporary launcher pins a single ICD via VK_DRIVER_FILES and supplies
  * that same already-loaded library here. Keep this bridge local to that kit.
  */
@@ -2978,43 +2990,66 @@ rango_direct_image_subdata(struct zink_context *ctx, struct zink_resource *res,
    const char *layer_filter = getenv("VK_LOADER_LAYERS_DISABLE");
    struct pipe_resource *pres = &res->base.b;
    struct zink_screen *screen = zink_screen(ctx->base.screen);
-   if (!path || path[0] != '/' || !expected_exe ||
-       !layer_filter || strcmp(layer_filter, "~all~") ||
-       zink_driverid(screen) != VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
-       ctx->tc || p_atomic_read(&screen->base.num_contexts) != 1 ||
-       level || (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) ||
-       pres->target != PIPE_TEXTURE_2D || pres->last_level || pres->array_size != 1 ||
-       !res->valid || res->fb_bind_count || res->transient || res->obj->dt ||
-       !res->obj->host_visible || res->obj->vkusage != 0x97 ||
-       res->obj->exportable || res->obj->exportable_dmabuf ||
-       res->format != VK_FORMAT_R8G8B8A8_UNORM || box->z || box->depth != 1 ||
-       box->x < 0 || box->y < 0 || box->width <= 0 || box->height <= 0 ||
-       (res->layout != VK_IMAGE_LAYOUT_GENERAL &&
-        res->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-        res->layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL))
+   /* OFF is silent. The paired wrapper sets neither opt-in variable in OFF. */
+   if (!path && !expected_exe)
+      return false;
+   bool reject = rango_upload_reject(!path || path[0] != '/', 1, 0);
+   reject |= rango_upload_reject(!expected_exe, 2, 0);
+   reject |= rango_upload_reject(!layer_filter || strcmp(layer_filter, "~all~"), 3, 0);
+   reject |= rango_upload_reject(zink_driverid(screen) != VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA,
+                                 4, zink_driverid(screen));
+   reject |= rango_upload_reject(ctx->tc != NULL, 5, 0);
+   unsigned contexts = p_atomic_read(&screen->base.num_contexts);
+   reject |= rango_upload_reject(contexts != 1, 6, contexts);
+   reject |= rango_upload_reject(level != 0, 7, level);
+   reject |= rango_upload_reject(usage & TC_TRANSFER_MAP_THREADED_UNSYNC, 8, usage);
+   reject |= rango_upload_reject(pres->target != PIPE_TEXTURE_2D ||
+                                 pres->last_level || pres->array_size != 1, 9,
+                                 ((uint64_t)pres->target << 48) |
+                                 ((uint64_t)pres->last_level << 32) | pres->array_size);
+   reject |= rango_upload_reject(!res->valid, 10, 0);
+   reject |= rango_upload_reject(res->fb_bind_count != 0, 11, res->fb_bind_count);
+   reject |= rango_upload_reject(res->transient != NULL, 12, 0);
+   reject |= rango_upload_reject(res->obj->dt != NULL, 13, 0);
+   reject |= rango_upload_reject(!res->obj->host_visible, 14, 0);
+   reject |= rango_upload_reject(res->obj->vkusage != 0x97, 15, res->obj->vkusage);
+   reject |= rango_upload_reject(res->obj->exportable || res->obj->exportable_dmabuf,
+                                 16, res->obj->exportable | (res->obj->exportable_dmabuf << 1));
+   reject |= rango_upload_reject(res->format != VK_FORMAT_R8G8B8A8_UNORM, 17, res->format);
+   reject |= rango_upload_reject(box->z || box->depth != 1 ||
+                                 box->x < 0 || box->y < 0 || box->width <= 0 ||
+                                 box->height <= 0, 18, (uint32_t)box->depth);
+   reject |= rango_upload_reject(res->layout != VK_IMAGE_LAYOUT_GENERAL &&
+                                 res->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                                 res->layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 19, res->layout);
+   if (reject)
       return false;
 
    char executable[PATH_MAX];
    ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
-   if (length < 0 || (size_t)length == sizeof(executable) - 1)
+   if (rango_upload_reject(length < 0 || (size_t)length == sizeof(executable) - 1,
+                           20, 0))
       return false;
    executable[length] = 0;
-   if (strcmp(executable, expected_exe))
+   if (rango_upload_reject(strcmp(executable, expected_exe) != 0, 21, 0))
       return false;
-   if (screen->device_lost)
+   if (rango_upload_reject(screen->device_lost, 22, 0))
       return true;
 
    void *icd = dlopen(path, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
-   if (!icd)
+   if (rango_upload_reject(!icd, 23, 0))
       return false;
    rango_host_upload_fn upload = (rango_host_upload_fn)dlsym(icd, "rango_pvr_host_rgba8_upload_v1");
-   if (!upload) {
+   if (rango_upload_reject(!upload, 24, 0)) {
       dlclose(icd);
       return false;
    }
    zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box), box->z, box->depth, false);
    const bool idle = zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_RW);
    if (!idle || screen->device_lost) {
+      rango_upload_reject(!idle, 25, 0);
+      rango_upload_reject(screen->device_lost, 22, 1);
       dlclose(icd);
       return screen->device_lost;
    }
@@ -3023,10 +3058,11 @@ rango_direct_image_subdata(struct zink_context *ctx, struct zink_resource *res,
                                box->x, box->y, box->width, box->height);
    dlclose(icd);
    if (ret == VK_ERROR_DEVICE_LOST) {
+      rango_upload_reject(true, 27, (uint32_t)ret);
       zink_screen_handle_vkresult(screen, ret);
       return true;
    }
-   if (ret != VK_SUCCESS)
+   if (rango_upload_reject(ret != VK_SUCCESS, 26, (uint32_t)ret))
       return false;
 
    /* The copy is synchronous. Keep the existing layout and track the host
