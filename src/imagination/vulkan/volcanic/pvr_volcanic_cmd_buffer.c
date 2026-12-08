@@ -1365,6 +1365,50 @@ pvr_volcanic_sh_image_query_words(const struct pvr_image_descriptor *desc,
    shared[PCO_VOLCANIC_IMAGE_SH_WORD2_LO] = desc->meta[0];
 }
 
+/* Volcanic binds images and samplers by texture state heap index: ISA_SMP
+ * takes the image index from dword 0 and the sampler index from dword 8 of
+ * a combined image sampler's shared registers (dword 0 for a sampler). Upload
+ * the descriptor's state into the heap and return the indices. A combined
+ * image sampler is uploaded as one 48-byte block (image state, then sampler
+ * state), so its sampler index is the image index + 2.
+ */
+static bool
+pvr_volcanic_bind_tex_desc(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                           struct pvr_winsys_heap *heap,
+                           VkDescriptorType type,
+                           const uint8_t *desc,
+                           uint32_t *img_idx,
+                           uint32_t *smp_idx)
+{
+   pvr_dev_addr_t addr = PVR_DEV_ADDR_INVALID;
+
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
+      uint8_t tex_desc[48] = { 0 };
+      memcpy(tex_desc, desc, 32U);
+      memcpy(tex_desc + 32U, desc + sizeof(struct pvr_image_descriptor), 16U);
+      if (!pvr_volcanic_cmd_upload_in_heap(cmd_buffer, heap, sizeof(tex_desc),
+                                           128U, tex_desc, &addr) ||
+          !pvr_volcanic_tex_state_index(cmd_buffer, heap, addr, 2U, img_idx))
+         return false;
+      *smp_idx = *img_idx + 2U;
+      return true;
+   }
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      return pvr_volcanic_cmd_upload_in_heap(cmd_buffer, heap, 32U, 128U,
+                                             desc, &addr) &&
+             pvr_volcanic_tex_state_index(cmd_buffer, heap, addr, 0U, img_idx);
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+      return pvr_volcanic_cmd_upload_in_heap(cmd_buffer, heap, 16U, 128U,
+                                             desc, &addr) &&
+             pvr_volcanic_tex_state_index(cmd_buffer, heap, addr, 0U, smp_idx);
+   default:
+      UNREACHABLE("not a texture state descriptor");
+   }
+}
+
 /* The sampler consumes a heap index. Buffer-size queries consume the
  * element count directly from the metadata in shared registers.
  */
@@ -1575,7 +1619,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                binding->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
                binding->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-            if (!texel_buffer && !image)
+            const bool sampler = binding->type == VK_DESCRIPTOR_TYPE_SAMPLER;
+            if (!texel_buffer && !image && !sampler)
                continue;
             for (unsigned e = 0; e < binding->descriptor_count; ++e) {
                size_t offset = binding->offset + (size_t)e * binding->stride;
@@ -1583,11 +1628,26 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                   break;
                const void *desc = (const uint8_t *)set->mapping + offset;
                uint32_t *shared = sh_img + range.start + offset / sizeof(uint32_t);
-               if (image) {
-                  /* Same query words as for graphics; dw0 is unchanged. */
+               if (image || sampler) {
+                  /* The same shared register layout as for graphics: heap
+                   * indices in dwords 0 and 8, query words in dwords 1..3.
+                   */
+                  uint32_t img_idx = 0U, smp_idx = 0U;
+                  if (!pvr_volcanic_bind_tex_desc(cmd_buffer,
+                                                  cmd_buffer->device->heaps.texture_state_heap,
+                                                  binding->type, desc, &img_idx,
+                                                  &smp_idx))
+                     return cmd_buffer->status;
+                  if (sampler) {
+                     shared[0] = smp_idx;
+                     continue;
+                  }
                   struct pvr_image_descriptor img_desc;
                   memcpy(&img_desc, desc, sizeof(img_desc));
                   pvr_volcanic_sh_image_query_words(&img_desc, shared);
+                  shared[PCO_VOLCANIC_IMAGE_SH_INDEX] = img_idx;
+                  if (binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                     shared[8] = smp_idx;
                   continue;
                }
                if (!upload_texel_buffer(cmd_buffer, desc, shared))
@@ -3533,35 +3593,17 @@ static bool pvr_volcanic_build_stage_sh_pds(
             case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
                if (!set || !set->mapping)
                   break;
-               uint8_t tex_desc[48] = { 0 };
-               memcpy(tex_desc,
-                      (const uint8_t *)set->mapping + src_off,
-                      32U);
-               memcpy(tex_desc + 32U,
-                      (const uint8_t *)set->mapping + src_off +
-                         sizeof(struct pvr_image_descriptor),
-                      16U);
-               pvr_dev_addr_t tex_state_addr = PVR_DEV_ADDR_INVALID;
-               if (!pvr_volcanic_cmd_upload_in_heap(cmd_buffer,
-                                                    tex_state_heap,
-                                                    sizeof(tex_desc),
-                                                    128U,
-                                                    tex_desc,
-                                                    &tex_state_addr))
+               const uint8_t *desc = (const uint8_t *)set->mapping + src_off;
+               uint32_t img_idx = 0U, smp_idx = 0U;
+               if (!pvr_volcanic_bind_tex_desc(cmd_buffer, tex_state_heap,
+                                               bind->type, desc, &img_idx,
+                                               &smp_idx))
                   return false;
-               uint32_t img_idx = 0U;
-               if (!pvr_volcanic_tex_state_index(cmd_buffer,
-                                                 tex_state_heap,
-                                                 tex_state_addr,
-                                                 2U,
-                                                 &img_idx))
-                  return false;
-               const uint32_t smp_idx = img_idx + 2U;
                if (words_fit && dst_dw + 12U <= total_sh_dw) {
                   sh_buf[dst_dw + PCO_VOLCANIC_IMAGE_SH_INDEX] = img_idx;
                   sh_buf[dst_dw + 8U] = smp_idx;
                   pvr_volcanic_sh_image_query_words(
-                     (const struct pvr_image_descriptor *)tex_desc,
+                     (const struct pvr_image_descriptor *)desc,
                      sh_buf + dst_dw);
                }
                break;
@@ -3571,55 +3613,32 @@ static bool pvr_volcanic_build_stage_sh_pds(
             case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
                if (!set || !set->mapping)
                   break;
-               pvr_dev_addr_t tex_state_addr = PVR_DEV_ADDR_INVALID;
-               if (!pvr_volcanic_cmd_upload_in_heap(cmd_buffer,
-                                                    tex_state_heap,
-                                                    32U,
-                                                    128U,
-                                                    (const uint8_t *)
-                                                       set->mapping +
-                                                       src_off,
-                                                    &tex_state_addr))
-                  return false;
-               uint32_t img_idx = 0U;
-               if (!pvr_volcanic_tex_state_index(cmd_buffer,
-                                                 tex_state_heap,
-                                                 tex_state_addr,
-                                                 0U,
-                                                 &img_idx))
+               const uint8_t *desc = (const uint8_t *)set->mapping + src_off;
+               uint32_t img_idx = 0U, smp_idx = 0U;
+               if (!pvr_volcanic_bind_tex_desc(cmd_buffer, tex_state_heap,
+                                               bind->type, desc, &img_idx,
+                                               &smp_idx))
                   return false;
                if (words_fit)
                   sh_buf[dst_dw + PCO_VOLCANIC_IMAGE_SH_INDEX] = img_idx;
                if (dst_dw + 4U <= total_sh_dw &&
                    src_off + sizeof(struct pvr_image_descriptor) <=
                       set_dw * sizeof(uint32_t)) {
-                  struct pvr_image_descriptor desc;
-                  memcpy(&desc,
-                         (const uint8_t *)set->mapping + src_off,
-                         sizeof(desc));
-                  pvr_volcanic_sh_image_query_words(&desc, sh_buf + dst_dw);
+                  struct pvr_image_descriptor img_desc;
+                  memcpy(&img_desc, desc, sizeof(img_desc));
+                  pvr_volcanic_sh_image_query_words(&img_desc, sh_buf + dst_dw);
                }
                break;
             }
             case VK_DESCRIPTOR_TYPE_SAMPLER: {
                if (!set || !set->mapping)
                   break;
-               pvr_dev_addr_t tex_state_addr = PVR_DEV_ADDR_INVALID;
-               if (!pvr_volcanic_cmd_upload_in_heap(cmd_buffer,
-                                                    tex_state_heap,
-                                                    16U,
-                                                    128U,
-                                                    (const uint8_t *)
-                                                       set->mapping +
-                                                       src_off,
-                                                    &tex_state_addr))
-                  return false;
-               uint32_t smp_idx = 0U;
-               if (!pvr_volcanic_tex_state_index(cmd_buffer,
-                                                 tex_state_heap,
-                                                 tex_state_addr,
-                                                 0U,
-                                                 &smp_idx))
+               uint32_t img_idx = 0U, smp_idx = 0U;
+               if (!pvr_volcanic_bind_tex_desc(cmd_buffer, tex_state_heap,
+                                               bind->type,
+                                               (const uint8_t *)set->mapping +
+                                                  src_off,
+                                               &img_idx, &smp_idx))
                   return false;
                if (words_fit)
                   sh_buf[dst_dw + 0U] = smp_idx;
