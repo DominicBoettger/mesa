@@ -3086,6 +3086,86 @@ rango_direct_image_subdata(struct zink_context *ctx, struct zink_resource *res,
    zink_resource_copies_reset(res);
    return true;
 }
+typedef bool (VKAPI_PTR *rango_cache_upload_fn)(VkBuffer, VkImage,
+                                                  const void *, size_t);
+
+static bool
+rango_cached_image_subdata(struct zink_context *ctx, struct zink_resource *res,
+                           unsigned level, unsigned usage, const struct pipe_box *box,
+                           const void *data, unsigned stride)
+{
+   const char *unlayered = getenv("RANGO_PVR_UNLAYERED");
+   const char *path = getenv("RANGO_PVR_CACHED_UPLOAD_ICD");
+   const char *expected_exe = getenv("RANGO_PVR_CACHED_UPLOAD_EXE");
+   const char *layer_filter = getenv("VK_LOADER_LAYERS_DISABLE");
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
+   struct pipe_resource *pres = &res->base.b;
+
+   /* Limit the first experiment to the observed RGBA8 upload path. Its
+    * destination can still be in use: the usual queued copy owns ordering.
+    */
+   if (!path || path[0] != '/' || !expected_exe ||
+       !unlayered || strcmp(unlayered, "1") ||
+       !layer_filter || strcmp(layer_filter, "~all~") ||
+       zink_driverid(screen) != VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
+       ctx->tc || screen->device_lost || level || usage ||
+       pres->target != PIPE_TEXTURE_2D || pres->last_level || pres->array_size != 1 ||
+       pres->nr_samples > 1 || res->transient || res->unflushed_transient ||
+       res->obj->dt || !res->obj->transfer_dst || res->obj->vkusage != 0x97 ||
+       res->obj->exportable || res->obj->exportable_dmabuf ||
+       res->format != VK_FORMAT_R8G8B8A8_UNORM || !data ||
+       box->x < 0 || box->y < 0 || box->z || box->depth != 1 ||
+       box->width <= 0 || box->height <= 0 ||
+       (uint64_t)box->x + box->width > pres->width0 ||
+       (uint64_t)box->y + box->height > pres->height0 ||
+       (uint64_t)box->width * 4 != stride)
+      return false;
+
+   uint64_t size = (uint64_t)stride * box->height;
+   if (size > 8 * 1024 * 1024)
+      return false;
+
+   char executable[PATH_MAX];
+   ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+   if (length < 0 || (size_t)length == sizeof(executable) - 1)
+      return false;
+   executable[length] = 0;
+   if (strcmp(executable, expected_exe))
+      return false;
+
+   void *icd = dlopen(path, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
+   if (!icd)
+      return false;
+   rango_cache_upload_fn snapshot =
+      (rango_cache_upload_fn)dlsym(icd, "rango_pvr_cache_upload_v1");
+   if (!snapshot) {
+      dlclose(icd);
+      return false;
+   }
+
+   /* Dedicated source, never mapped with Vulkan or exposed to the GL caller.
+    * The copy references it through the ordinary Zink batch.
+    */
+   struct pipe_resource *staging =
+      pipe_buffer_create(&screen->base, PIPE_BIND_LINEAR, PIPE_USAGE_STREAM, size);
+   if (!staging) {
+      dlclose(icd);
+      return false;
+   }
+   struct zink_resource *src = zink_resource(staging);
+   bool accepted = snapshot(src->obj->buffer, res->obj->image, data, size);
+   dlclose(icd);
+   if (accepted) {
+      zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box),
+                                    box->z, box->depth, false);
+      if (!res->valid && res->fb_bind_count)
+         ctx->rp_loadop_changed = true;
+      res->valid = true;
+      zink_copy_image_buffer(ctx, res, src, 0, 0, 0, level, box, PIPE_MAP_WRITE);
+   }
+   pipe_resource_reference(&staging, NULL);
+   return accepted;
+}
 #endif
 
 static void
@@ -3178,6 +3258,12 @@ zink_image_subdata(struct pipe_context *pctx,
       return;
    }
 #ifdef __linux__
+   if (rango_cached_image_subdata(ctx, res, level, usage, box, data, stride)) {
+      res->subdata = false;
+      if (res->fb_bind_count)
+         ctx->rp_tc_info_updated = true;
+      return;
+   }
    if (rango_direct_image_subdata(ctx, res, level, usage, box, data, stride)) {
       res->subdata = false;
       return;
