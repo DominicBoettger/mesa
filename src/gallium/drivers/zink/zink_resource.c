@@ -21,6 +21,12 @@
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#ifdef __linux__
+#include <dlfcn.h>
+#include <limits.h>
+#include <unistd.h>
+#endif
+
 #include "zink_resource.h"
 
 #include "zink_batch.h"
@@ -45,6 +51,7 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_upload_mgr.h"
+#include "util/os_misc.h"
 #include "util/os_file.h"
 #include "frontend/winsys_handle.h"
 
@@ -2953,6 +2960,89 @@ fail:
    return NULL;
 }
 
+
+#ifdef __linux__
+typedef VkResult (VKAPI_PTR *rango_host_upload_fn)(VkImage, const void *, size_t,
+                                                  uint32_t, uint32_t, uint32_t, uint32_t);
+
+/* The temporary launcher pins a single ICD via VK_DRIVER_FILES and supplies
+ * that same already-loaded library here. Keep this bridge local to that kit.
+ */
+static bool
+rango_direct_image_subdata(struct zink_context *ctx, struct zink_resource *res,
+                           unsigned level, unsigned usage, const struct pipe_box *box,
+                           const void *data, unsigned stride)
+{
+   const char *path = getenv("RANGO_PVR_HOST_UPLOAD_ICD");
+   const char *expected_exe = getenv("RANGO_PVR_HOST_UPLOAD_EXE");
+   const char *layer_filter = getenv("VK_LOADER_LAYERS_DISABLE");
+   struct pipe_resource *pres = &res->base.b;
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
+   if (!path || path[0] != '/' || !expected_exe ||
+       !layer_filter || strcmp(layer_filter, "~all~") ||
+       zink_driverid(screen) != VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
+       ctx->tc || p_atomic_read(&screen->base.num_contexts) != 1 ||
+       level || (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) ||
+       pres->target != PIPE_TEXTURE_2D || pres->last_level || pres->array_size != 1 ||
+       !res->valid || res->fb_bind_count || res->transient || res->obj->dt ||
+       !res->obj->host_visible || res->obj->vkusage != 0x97 ||
+       res->obj->exportable || res->obj->exportable_dmabuf ||
+       res->format != VK_FORMAT_R8G8B8A8_UNORM || box->z || box->depth != 1 ||
+       box->x < 0 || box->y < 0 || box->width <= 0 || box->height <= 0 ||
+       (res->layout != VK_IMAGE_LAYOUT_GENERAL &&
+        res->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+        res->layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL))
+      return false;
+
+   char executable[PATH_MAX];
+   ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+   if (length < 0 || (size_t)length == sizeof(executable) - 1)
+      return false;
+   executable[length] = 0;
+   if (strcmp(executable, expected_exe))
+      return false;
+   if (screen->device_lost)
+      return true;
+
+   void *icd = dlopen(path, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
+   if (!icd)
+      return false;
+   rango_host_upload_fn upload = (rango_host_upload_fn)dlsym(icd, "rango_pvr_host_rgba8_upload_v1");
+   if (!upload) {
+      dlclose(icd);
+      return false;
+   }
+   zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box), box->z, box->depth, false);
+   const bool idle = zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_RW);
+   if (!idle || screen->device_lost) {
+      dlclose(icd);
+      return screen->device_lost;
+   }
+
+   const VkResult ret = upload(res->obj->image, data, stride,
+                               box->x, box->y, box->width, box->height);
+   dlclose(icd);
+   if (ret == VK_ERROR_DEVICE_LOST) {
+      zink_screen_handle_vkresult(screen, ret);
+      return true;
+   }
+   if (ret != VK_SUCCESS)
+      return false;
+
+   /* The copy is synchronous. Keep the existing layout and track the host
+    * write on both command paths. Resource use already sees the same BO.
+    */
+   zink_resource_disable_unordered(res, true);
+   res->obj->access = VK_ACCESS_HOST_WRITE_BIT;
+   res->obj->access_stage = VK_PIPELINE_STAGE_HOST_BIT;
+   res->obj->unordered_access = VK_ACCESS_HOST_WRITE_BIT;
+   res->obj->unordered_access_stage = VK_PIPELINE_STAGE_HOST_BIT;
+   res->obj->last_write = VK_ACCESS_HOST_WRITE_BIT;
+   zink_resource_copies_reset(res);
+   return true;
+}
+#endif
+
 static void
 zink_image_subdata(struct pipe_context *pctx,
                   struct pipe_resource *pres,
@@ -3042,6 +3132,12 @@ zink_image_subdata(struct pipe_context *pctx,
       res->subdata = false;
       return;
    }
+#ifdef __linux__
+   if (rango_direct_image_subdata(ctx, res, level, usage, box, data, stride)) {
+      res->subdata = false;
+      return;
+   }
+#endif
    /* fallback case for per-resource unsupported or device-level unsupported */
    u_default_texture_subdata(pctx, pres, level, usage, box, data, stride, layer_stride);
    res->subdata = false;

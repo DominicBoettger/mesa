@@ -258,13 +258,15 @@ zink_create_instance(struct zink_screen *screen, struct zink_instance_info *inst
    ici.pApplicationInfo = &ai;
    ici.ppEnabledExtensionNames = extensions;
    ici.enabledExtensionCount = num_extensions;
-   ici.ppEnabledLayerNames = layers;
-   ici.enabledLayerCount = num_layers;
+   const char *unlayered = getenv("RANGO_PVR_UNLAYERED");
+   const bool suppress_layers = unlayered && !strcmp(unlayered, "1");
+   ici.ppEnabledLayerNames = suppress_layers ? NULL : layers;
+   ici.enabledLayerCount = suppress_layers ? 0 : num_layers;
 
    VkLayerSettingEXT ds_layer = {0};
    VkLayerSettingsCreateInfoEXT lsci = {0};
    uint32_t no_device_select_value = instance_info->no_device_select;
-   if (have_EXT_layer_settings && have_layer_MESA_device_select) {
+   if (!suppress_layers && have_EXT_layer_settings && have_layer_MESA_device_select) {
        ds_layer.pLayerName = "MESA_device_select";
        ds_layer.pSettingName = "no_device_select";
        ds_layer.type = VK_LAYER_SETTING_TYPE_BOOL32_EXT;
