@@ -639,6 +639,39 @@ typedef enum {
    ZINK_SUBMIT_MAX
 } zink_submit;
 
+
+extern uint32_t rango_zink_busy_begin(uint32_t kind, const void *key,
+                                      int32_t aux, uint64_t timeline)
+   __attribute__((weak, visibility("default")));
+extern void rango_zink_busy_end(uint32_t slot, unsigned flags)
+   __attribute__((weak, visibility("default")));
+
+static inline uint32_t
+rango_busy_span(uint32_t kind, const void *key,
+                int32_t aux, uint64_t timeline)
+{
+   if (rango_zink_busy_begin && rango_zink_busy_end)
+      return rango_zink_busy_begin(kind, key, aux, timeline);
+   return 0;
+}
+
+static inline void
+rango_busy_end(uint32_t slot, unsigned flags)
+{
+   if (slot)
+      rango_zink_busy_end(slot, flags);
+}
+
+static inline void
+rango_busy_mark(uint32_t kind, const void *key,
+                int32_t aux, uint64_t timeline)
+{
+   rango_busy_end(rango_busy_span(kind, key, aux, timeline), 0);
+}
+
+bool rango_zink_upload_usage_check(struct zink_screen *screen,
+                                   const struct zink_bo_usage *use, unsigned access);
+
 #define ZINK_MAX_SIGNALS 3
 
 static void
@@ -654,6 +687,11 @@ submit_queue(void *data, void *gdata, int thread_index)
    int num_si = ZINK_SUBMIT_MAX;
    while (!bs->fence.batch_id)
       bs->fence.batch_id = (uint32_t)p_atomic_inc_return(&screen->curr_batch);
+   uint32_t assign = rango_busy_span(85, screen, 0, bs->fence.batch_id);
+   if (assign) {
+      rango_busy_mark(89, &bs->usage, bs->usage.submit_count, bs->fence.batch_id);
+      rango_busy_end(assign, 0);
+   }
    bs->usage.usage = bs->fence.batch_id;
    assert(bs->usage.usage);
    bs->usage.unflushed = false;
@@ -819,6 +857,7 @@ submit_queue(void *data, void *gdata, int thread_index)
    simple_mtx_lock(screen->queue_lock);
    rango_wait_end(lock_span);
    uint32_t submit_span = rango_wait_begin(RANGO_ZINK_VK_SUBMIT, &bs->flush_completed, -1);
+   rango_busy_mark(86, screen, 0, batch_id);
    VRAM_ALLOC_LOOP(result,
       VKSCR(QueueSubmit)(screen->queue, num_si, submit, VK_NULL_HANDLE),
       if (result != VK_SUCCESS) {
@@ -826,6 +865,7 @@ submit_queue(void *data, void *gdata, int thread_index)
          bs->is_device_lost = true;
       }
    );
+   rango_busy_mark(87, screen, (int32_t)result, batch_id);
    rango_wait_end(submit_span);
    simple_mtx_unlock(screen->queue_lock);
 
@@ -1168,7 +1208,10 @@ zink_batch_reference_program(struct zink_context *ctx,
    bs->has_work = true;
 }
 
-/* a fast (hopefully) way to check whether a given batch has completed */
+/* The upload diagnostic observes the return path of the original check.
+ * In particular, assigning a timeline number does not mean vkQueueSubmit
+ * has reached the driver, so record the two worker call boundaries as well.
+ */
 bool
 zink_screen_usage_check_completion(struct zink_screen *screen, const struct zink_batch_usage *u)
 {
@@ -1176,8 +1219,36 @@ zink_screen_usage_check_completion(struct zink_screen *screen, const struct zink
       return true;
    if (zink_batch_usage_is_unflushed(u))
       return false;
-
    return zink_screen_timeline_wait(screen, u->usage, 0);
+}
+
+bool rango_zink_timeline_poll_observed(struct zink_screen *screen, uint64_t timeline,
+                                      unsigned *outcome);
+
+bool
+rango_zink_upload_usage_check(struct zink_screen *screen,
+                              const struct zink_bo_usage *use, unsigned access)
+{
+   const struct zink_batch_usage *u = use->u;
+   if (!zink_batch_usage_exists(u))
+      return true;
+   const bool unflushed = zink_batch_usage_is_unflushed(u);
+   const uint32_t timeline = unflushed ? 0 : u->usage;
+   uint32_t slot = rango_busy_span(84, screen, access, timeline);
+   if (slot)
+      rango_busy_mark(88, (const void *)u, 0,
+                      ((uint64_t)use->submit_count << 32) | u->submit_count);
+   if (unflushed) {
+      rango_busy_end(slot, 4);
+      return false;
+   }
+
+   if (!slot)
+      return zink_screen_timeline_wait(screen, timeline, 0);
+   unsigned outcome = 0;
+   const bool ready = rango_zink_timeline_poll_observed(screen, timeline, &outcome);
+   rango_busy_end(slot, outcome | (timeline == 0 ? 256 : 0));
+   return ready;
 }
 
 /* an even faster check that doesn't ioctl */

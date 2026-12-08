@@ -2554,29 +2554,59 @@ zink_screen_import_dmabuf_semaphore(struct zink_screen *screen, struct zink_reso
 #endif
 }
 
-bool
-zink_screen_timeline_wait(struct zink_screen *screen, uint64_t batch_id, uint64_t timeout)
+static bool
+timeline_wait(struct zink_screen *screen, uint64_t batch_id, uint64_t timeout, unsigned *outcome)
 {
    MESA_TRACE_FUNC();
    VkSemaphoreWaitInfo wi = {0};
 
-   if (zink_screen_check_last_finished(screen, batch_id))
+   if (zink_screen_check_last_finished(screen, batch_id)) {
+      if (outcome)
+         *outcome = 32;
       return true;
+   }
 
    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
    wi.semaphoreCount = 1;
    wi.pSemaphores = &screen->sem;
    wi.pValues = &batch_id;
    bool success = false;
-   if (screen->device_lost)
+   if (screen->device_lost) {
+      if (outcome)
+         *outcome = 64;
       return true;
+   }
    VkResult ret = VKSCR(WaitSemaphores)(screen->dev, &wi, timeout);
+   if (outcome) {
+      switch (ret) {
+      case VK_TIMEOUT: *outcome = 8; break;
+      case VK_SUCCESS: *outcome = 16; break;
+      case VK_ERROR_DEVICE_LOST: *outcome = 64; break;
+      default: *outcome = 128; break;
+      }
+   }
    success = zink_screen_handle_vkresult(screen, ret);
 
    if (success)
       zink_screen_update_last_finished(screen, batch_id);
 
    return success;
+}
+
+bool
+zink_screen_timeline_wait(struct zink_screen *screen, uint64_t batch_id, uint64_t timeout)
+{
+   return timeline_wait(screen, batch_id, timeout, NULL);
+}
+
+bool rango_zink_timeline_poll_observed(struct zink_screen *screen, uint64_t timeline,
+                                      unsigned *outcome);
+
+bool
+rango_zink_timeline_poll_observed(struct zink_screen *screen, uint64_t timeline,
+                                 unsigned *outcome)
+{
+   return timeline_wait(screen, timeline, 0, outcome);
 }
 
 static uint32_t

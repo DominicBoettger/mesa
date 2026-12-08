@@ -2980,6 +2980,9 @@ rango_upload_reject(bool reject, uint32_t reason, uint64_t detail)
 /* The temporary launcher pins a single ICD via VK_DRIVER_FILES and supplies
  * that same already-loaded library here. Keep this bridge local to that kit.
  */
+bool rango_zink_upload_usage_check(struct zink_screen *screen,
+                                   const struct zink_bo_usage *use, unsigned access);
+
 static bool
 rango_direct_image_subdata(struct zink_context *ctx, struct zink_resource *res,
                            unsigned level, unsigned usage, const struct pipe_box *box,
@@ -3046,7 +3049,13 @@ rango_direct_image_subdata(struct zink_context *ctx, struct zink_resource *res,
       return false;
    }
    zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box), box->z, box->depth, false);
-   const bool idle = zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_RW);
+   const bool trace_shape = box->width == 1038 && box->height == 1076 &&
+                            pres->width0 == 1038 && pres->height0 == 1588;
+   const struct zink_bo *bo = res->obj->bo;
+   const bool idle = trace_shape ?
+      rango_zink_upload_usage_check(screen, &bo->reads, 1) &&
+      rango_zink_upload_usage_check(screen, &bo->writes, 2) :
+      zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_RW);
    if (!idle || screen->device_lost) {
       rango_upload_reject(!idle, 25, 0);
       rango_upload_reject(screen->device_lost, 22, 1);
