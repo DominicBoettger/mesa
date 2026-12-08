@@ -541,6 +541,8 @@ void pvr_volcanic_cmd_buffer_reset_state(
    cmd_buffer->draw.push_constants_size = 0U;
    cmd_buffer->scratch_bo = NULL;
    cmd_buffer->scratch_bo_size = 0U;
+   cmd_buffer->spill_bo = NULL;
+   cmd_buffer->spill_bo_size = 0U;
    cmd_buffer->status = VK_SUCCESS;
 }
 
@@ -1288,6 +1290,49 @@ pvr_volcanic_write_scratch(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       sh_buf[range.start + 1U] = (uint32_t)(sva >> 32);
       sh_buf[range.start + 2U] = scratch_size;
    }
+   return true;
+}
+
+/* The base of the register spill area of a vertex or fragment shader:
+ * pco_ra addresses a spilled register as base + block * instance + 4 * slot
+ * (setup_spill_base), with base and block from three shared registers.
+ * Without them the stores go to whatever those registers hold. One block
+ * per hardware instance, instances as for scratch above.
+ */
+static bool
+pvr_volcanic_write_spill(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                         uint32_t *sh_buf,
+                         unsigned total_sh_dw,
+                         unsigned spill_block,
+                         pco_range range)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   if (range.count < 3U || !spill_block || range.start + 3U > total_sh_dw)
+      return true;
+
+   const size_t req_bytes = ALIGN_POT((size_t)spill_block * 65536ULL, 4096ULL);
+   if (!cmd_buffer->spill_bo || cmd_buffer->spill_bo_size < req_bytes) {
+      struct pvr_bo *bo = NULL;
+      VkResult res = pvr_bo_alloc(device,
+                                  device->heaps.general_heap,
+                                  req_bytes,
+                                  4096U,
+                                  0U,
+                                  &bo);
+      if (res != VK_SUCCESS || !bo) {
+         cmd_buffer->status =
+            res != VK_SUCCESS ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         return false;
+      }
+      list_addtail(&bo->link, &cmd_buffer->bo_list);
+      cmd_buffer->spill_bo = bo;
+      cmd_buffer->spill_bo_size = req_bytes;
+   }
+
+   const uint64_t va = cmd_buffer->spill_bo->vma->dev_addr.addr;
+   sh_buf[range.start + 0U] = (uint32_t)(va & 0xffffffffULL);
+   sh_buf[range.start + 1U] = (uint32_t)(va >> 32);
+   sh_buf[range.start + 2U] = spill_block;
    return true;
 }
 
@@ -3405,6 +3450,18 @@ static bool pvr_volcanic_build_stage_sh_pds(
    }
    if (!pvr_volcanic_write_scratch(cmd_buffer, sh_buf, total_sh_dw, scratch_size,
                                    (pco_range){ .start = scratch_start, .count = scratch_count }))
+      return false;
+   if (!pvr_volcanic_write_spill(
+          cmd_buffer,
+          sh_buf,
+          total_sh_dw,
+          fragment ? pipe->graphics.fs_spill_block : pipe->graphics.vs_spill_block,
+          (pco_range){
+             .start = fragment ? pipe->graphics.fs_spill_start
+                               : pipe->graphics.vs_spill_start,
+             .count = fragment ? pipe->graphics.fs_spill_count
+                               : pipe->graphics.vs_spill_count,
+          }))
       return false;
 
    struct pvr_winsys_heap *tex_state_heap = device->heaps.texture_state_heap;

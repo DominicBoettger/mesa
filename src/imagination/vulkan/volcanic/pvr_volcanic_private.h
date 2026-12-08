@@ -243,6 +243,16 @@ struct pvr_volcanic_pipeline {
          uint32_t vs_scratch_size;
          uint32_t vs_scratch_start;
          uint32_t vs_scratch_count;
+         /* Per-stage register spill (from sdata->common.spilled_temps and
+          * spill_info): bytes per instance and the shared-register range
+          * that carries addr_lo, addr_hi and the block size.
+          */
+         uint32_t fs_spill_block;
+         uint32_t fs_spill_start;
+         uint32_t fs_spill_count;
+         uint32_t vs_spill_block;
+         uint32_t vs_spill_start;
+         uint32_t vs_spill_count;
          uint32_t vs_f32_linear;
          uint32_t vs_f32_npc;
          uint32_t vs_f32_flat;
@@ -646,6 +656,12 @@ struct pvr_volcanic_cmd_buffer {
    /* Cached per-command-buffer GPU scratch BO for shaders with common.scratch > 0. */
    struct pvr_bo *scratch_bo;
    size_t scratch_bo_size;
+
+   /* Cached per-command-buffer GPU spill BO for vertex and fragment shaders
+    * with common.spilled_temps > 0.
+    */
+   struct pvr_bo *spill_bo;
+   size_t spill_bo_size;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,

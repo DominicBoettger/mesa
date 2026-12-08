@@ -2635,6 +2635,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.vs_scratch_size = sdata->common.scratch;
          pipeline->graphics.vs_scratch_start = sdata->common.scratch_info.start;
          pipeline->graphics.vs_scratch_count = sdata->common.scratch_info.count;
+         pipeline->graphics.vs_spill_block = sdata->common.spilled_temps * 4U;
+         pipeline->graphics.vs_spill_start = sdata->common.spill_info.start;
+         pipeline->graphics.vs_spill_count = sdata->common.spill_info.count;
          pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
          pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
          pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
@@ -2703,6 +2706,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_scratch_size = sdata->common.scratch;
          pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
          pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
+         pipeline->graphics.fs_spill_block = sdata->common.spilled_temps * 4U;
+         pipeline->graphics.fs_spill_start = sdata->common.spill_info.start;
+         pipeline->graphics.fs_spill_count = sdata->common.spill_info.count;
          const bool sample_rate =
             (sdata->fs.uses.sample_shading ||
              pipeline->graphics.sample_shading_enable) &&
