@@ -4057,7 +4057,11 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
             return true;
          }
       }
-      if (ref.val > 131)
+      /* ref.val counts coefficient dwords, three per component (A, B,
+       * C). The encoders address CF by component (index / 3) and check
+       * that against their own ranges.
+       */
+      if (ref.val / 3U > 131U)
          return false;
       *out = pco_vreg(PCO_VOLCANIC_BANK_CF, (uint16_t)ref.val);
       return true;
