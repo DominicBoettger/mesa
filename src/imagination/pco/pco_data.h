@@ -84,6 +84,19 @@ typedef struct _pco_vs_data {
    unsigned f16_npc; /** Number of F16 NPC varyings. */
 
    unsigned vtxouts; /** How many vertex outputs are written to. */
+
+   /** Attributes that the shader loads from memory itself because the
+    * vertex input registers cannot hold every attribute (Volcanic).
+    * Bit n of mask stands for VERT_ATTRIB_GENERIC0 + n; entry[n] is its
+    * index in the draw's fetch table. When mask is set, vertex input
+    * registers 0..3 hold the table address (low, high) and the raw vertex
+    * and instance indices that the vertex DMA uses.
+    */
+   struct {
+      uint16_t mask;
+      uint8_t count;
+      uint8_t entry[16];
+   } fetch;
 } pco_vs_data;
 
 enum pco_front_face_op {

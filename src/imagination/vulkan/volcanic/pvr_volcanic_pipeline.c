@@ -33,6 +33,7 @@
 #include "util/ralloc.h"
 #include "vk_blend.h"
 #include "util/u_math.h"
+#include "util/format/u_format.h"
 #include "vk_alloc.h"
 #include "vk_format.h"
 #include "vk_log.h"
@@ -699,6 +700,211 @@ static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
    return VK_SUCCESS;
 }
 
+/* DCE_SHADER_STATE0.input_size_m1 has five bits: a vertex shader gets at
+ * most 32 vertex input registers. Attributes that do not fit are loaded by
+ * the shader itself (pvr_volcanic_lower_vertex_fetch()); this costs the
+ * first PVR_VOLCANIC_VS_FETCH_REGS registers for the fetch table address
+ * and the raw vertex and instance indices.
+ */
+#define PVR_VOLCANIC_VS_MAX_INPUT_DWORDS 32U
+#define PVR_VOLCANIC_VS_FETCH_REGS 4U
+
+static const gl_system_value pvr_volcanic_vs_vtxin_sys_vals[] = {
+   SYSTEM_VALUE_VERTEX_ID_ZERO_BASE,
+   SYSTEM_VALUE_VERTEX_ID,
+   SYSTEM_VALUE_INSTANCE_ID,
+   SYSTEM_VALUE_BASE_VERTEX,
+   SYSTEM_VALUE_BASE_INSTANCE,
+   SYSTEM_VALUE_DRAW_ID,
+};
+
+/* Only formats whose channels are plain 32-bit floats or 32-bit integers
+ * are fetched by the shader for now. The shader receives the same raw
+ * dwords as from the vertex DMA either way; other formats keep failing
+ * pipeline creation instead of being fetched without a test.
+ */
+static bool pvr_volcanic_fetchable_format(enum pipe_format format)
+{
+   const struct util_format_description *desc =
+      format != PIPE_FORMAT_NONE ? util_format_description(format) : NULL;
+   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->nr_channels < 1 || desc->nr_channels > 4 ||
+       desc->block.bits != 32U * desc->nr_channels)
+      return false;
+   for (unsigned c = 0; c < desc->nr_channels; c++) {
+      const struct util_format_channel_description *ch = &desc->channel[c];
+      if (ch->size != 32 || ch->normalized)
+         return false;
+      if (ch->type != UTIL_FORMAT_TYPE_FLOAT &&
+          !((ch->type == UTIL_FORMAT_TYPE_SIGNED ||
+             ch->type == UTIL_FORMAT_TYPE_UNSIGNED) && ch->pure_integer))
+         return false;
+   }
+   return true;
+}
+
+/* Decides which attributes the vertex shader loads itself. Runs after
+ * pco_lower_nir(), when every attribute variable has its final register
+ * size, and counts the inputs the way pvr_volcanic_setup_vertex_data()
+ * allocates them. System values are counted from the shader's intrinsics
+ * so that nir->info stays untouched; later passes can only drop inputs.
+ * A shader that fits into the registers is not changed at all.
+ */
+static void pvr_volcanic_plan_vertex_fetch(pco_data *data, nir_shader *nir)
+{
+   BITSET_DECLARE(sys_read, SYSTEM_VALUE_MAX);
+   BITSET_ZERO(sys_read);
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            for (unsigned i = 0; i < ARRAY_SIZE(pvr_volcanic_vs_vtxin_sys_vals); i++) {
+               gl_system_value sv = pvr_volcanic_vs_vtxin_sys_vals[i];
+               if (nir_intrinsic_from_system_value(sv) == intr->intrinsic)
+                  BITSET_SET(sys_read, sv);
+            }
+         }
+      }
+   }
+
+   unsigned total = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(pvr_volcanic_vs_vtxin_sys_vals); i++) {
+      gl_system_value sv = pvr_volcanic_vs_vtxin_sys_vals[i];
+      if (BITSET_TEST(sys_read, sv) || BITSET_TEST(nir->info.system_values_read, sv))
+         total += nir_intrinsic_infos[nir_intrinsic_from_system_value(sv)].dest_components;
+   }
+
+   unsigned dwords[16] = { 0 };
+   for (unsigned loc = VERT_ATTRIB_GENERIC0; loc < VERT_ATTRIB_MAX; loc++) {
+      nir_variable *var =
+         nir_find_variable_with_location(nir, nir_var_shader_in, loc);
+      if (!var)
+         continue;
+      const unsigned comps = glsl_get_components(var->type);
+      total += comps;
+      if (loc - VERT_ATTRIB_GENERIC0 < ARRAY_SIZE(dwords) &&
+          pvr_volcanic_fetchable_format(data->vs.attrib_formats[loc]))
+         dwords[loc - VERT_ATTRIB_GENERIC0] = comps;
+   }
+
+   if (total <= PVR_VOLCANIC_VS_MAX_INPUT_DWORDS)
+      return;
+
+   /* Fetch the largest attributes first: the fewest shader loads. */
+   uint16_t mask = 0;
+   unsigned kept = total + PVR_VOLCANIC_VS_FETCH_REGS;
+   while (kept > PVR_VOLCANIC_VS_MAX_INPUT_DWORDS) {
+      int best = -1;
+      for (int n = ARRAY_SIZE(dwords) - 1; n >= 0; n--) {
+         if (!(mask & BITFIELD_BIT(n)) && dwords[n] &&
+             (best < 0 || dwords[n] > dwords[best]))
+            best = n;
+      }
+      if (best < 0)
+         return; /* Still too large: pipeline creation fails as before. */
+      mask |= BITFIELD_BIT(best);
+      kept -= dwords[best];
+   }
+
+   data->vs.fetch.mask = mask;
+   data->vs.fetch.count = 0;
+   u_foreach_bit (n, mask)
+      data->vs.fetch.entry[n] = data->vs.fetch.count++;
+}
+
+static nir_def *pvr_volcanic_fetch_add(nir_builder *b,
+                                       nir_def *addr,
+                                       nir_def *index,
+                                       nir_def *stride)
+{
+   /* addr + index * stride with the full 64-bit product. */
+   nir_def *hi = nir_iadd(b, nir_channel(b, addr, 1),
+                          nir_umul_high(b, index, stride));
+   return nir_uadd64_32(b, nir_channel(b, addr, 0), hi,
+                        nir_imul(b, index, stride));
+}
+
+/* Replaces the raw attribute loads of the attributes in vs->fetch.mask
+ * (as pco_nir_pvi() leaves them: one 32-bit load_input per component)
+ * with loads from memory. Entry e of the draw's fetch table, at
+ * table + 16 * e, holds the attribute's address for vertex and instance
+ * index 0 (low, high), its vertex stride and its instance stride, so that
+ * address = base + vertex index * vertex stride + instance index *
+ * instance stride, with the indices the vertex DMA uses.
+ */
+static bool pvr_volcanic_lower_vertex_fetch(nir_shader *nir,
+                                            const pco_vs_data *vs)
+{
+   if (!vs->fetch.mask)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *table = nir_vec2(&b,
+                             nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, 0)),
+                             nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, 1)));
+   nir_def *vertex = nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, 2));
+   nir_def *instance = nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, 3));
+
+   nir_def *values[16] = { NULL };
+   unsigned value_dwords[16] = { 0 };
+   u_foreach_bit (n, vs->fetch.mask) {
+      const enum pipe_format format =
+         vs->attrib_formats[VERT_ATTRIB_GENERIC0 + n];
+      const unsigned dwords = util_format_get_blocksize(format) / 4U;
+      nir_def *entry_addr =
+         nir_uadd64_32(&b, nir_channel(&b, table, 0), nir_channel(&b, table, 1),
+                       nir_imm_int(&b, 16 * vs->fetch.entry[n]));
+      nir_def *entry =
+         nir_load_global_2x32(&b, 4, 32, entry_addr, .align_mul = 16,
+                              .access = ACCESS_NON_WRITEABLE |
+                                        ACCESS_CAN_REORDER);
+      nir_def *addr = nir_channels(&b, entry, 0x3);
+      addr = pvr_volcanic_fetch_add(&b, addr, vertex, nir_channel(&b, entry, 2));
+      addr = pvr_volcanic_fetch_add(&b, addr, instance, nir_channel(&b, entry, 3));
+      values[n] = nir_load_global_2x32(&b, dwords, 32, addr, .align_mul = 4,
+                                       .access = ACCESS_NON_WRITEABLE |
+                                                 ACCESS_CAN_REORDER);
+      value_dwords[n] = dwords;
+   }
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_input)
+            continue;
+         const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+         if (loc < VERT_ATTRIB_GENERIC0 || loc - VERT_ATTRIB_GENERIC0 >= 16 ||
+             !(vs->fetch.mask & BITFIELD_BIT(loc - VERT_ATTRIB_GENERIC0)))
+            continue;
+         const unsigned n = loc - VERT_ATTRIB_GENERIC0;
+         const unsigned comp = nir_intrinsic_component(intr);
+         b.cursor = nir_before_instr(instr);
+         nir_def *comps[4];
+         for (unsigned c = 0; c < intr->def.num_components; c++) {
+            comps[c] = comp + c < value_dwords[n]
+                          ? nir_channel(&b, values[n], comp + c)
+                          : nir_imm_int(&b, 0);
+         }
+         nir_def_replace(&intr->def, nir_vec(&b, comps, intr->def.num_components));
+      }
+   }
+
+   nir_foreach_variable_with_modes_safe (var, nir, nir_var_shader_in) {
+      const unsigned loc = var->data.location;
+      if (loc >= VERT_ATTRIB_GENERIC0 && loc - VERT_ATTRIB_GENERIC0 < 16 &&
+          (vs->fetch.mask & BITFIELD_BIT(loc - VERT_ATTRIB_GENERIC0)))
+         exec_node_remove(&var->node);
+   }
+
+   nir_progress(true, impl, nir_metadata_control_flow);
+   return true;
+}
+
 static void pvr_volcanic_setup_vertex_data(
    pco_data *data,
    nir_shader *nir,
@@ -707,16 +913,14 @@ static void pvr_volcanic_setup_vertex_data(
    nir_shader *fs,
    bool allow_psiz)
 {
-   static const gl_system_value vs_vtxin_sys_vals[] = {
-      SYSTEM_VALUE_VERTEX_ID_ZERO_BASE,
-      SYSTEM_VALUE_VERTEX_ID,
-      SYSTEM_VALUE_INSTANCE_ID,
-      SYSTEM_VALUE_BASE_VERTEX,
-      SYSTEM_VALUE_BASE_INSTANCE,
-      SYSTEM_VALUE_DRAW_ID,
-   };
+   const gl_system_value *vs_vtxin_sys_vals = pvr_volcanic_vs_vtxin_sys_vals;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(vs_vtxin_sys_vals); i++) {
+   if (data->vs.fetch.mask) {
+      assert(!data->common.vtxins);
+      data->common.vtxins = PVR_VOLCANIC_VS_FETCH_REGS;
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(pvr_volcanic_vs_vtxin_sys_vals); i++) {
       gl_system_value sv = vs_vtxin_sys_vals[i];
       if (BITSET_TEST(nir->info.system_values_read, sv)) {
          nir_intrinsic_op op = nir_intrinsic_from_system_value(sv);
@@ -760,7 +964,14 @@ static void pvr_volcanic_setup_vertex_data(
             data->vs.attribs[loc].start;
          pipeline->graphics.vertex_attribs[a].vi_dwords =
             data->vs.attribs[loc].count;
+         pipeline->graphics.vertex_attribs[a].fetch_slot =
+            vk_loc < 16U && (data->vs.fetch.mask & BITFIELD_BIT(vk_loc))
+               ? data->vs.fetch.entry[vk_loc] + 1U
+               : 0U;
+         if (pipeline->graphics.vertex_attribs[a].fetch_slot)
+            pipeline->graphics.vertex_attribs[a].vi_dwords = 0U;
       }
+      pipeline->graphics.vs_fetch_count = data->vs.fetch.count;
    }
 
    /* Allocate UVSW output slots: VARYING_SLOT_POS first (slots 0..3). */
@@ -2143,11 +2354,15 @@ static VkResult pvr_volcanic_upload_vertex_pds(
    struct pvr_volcanic_compute_pds_prog pds_prog = { 0 };
    VkResult result;
 
-   /* DCE_SHADER_STATE0 has five bits for input_size_m1. */
-   if (vs_data->common.vtxins > 32)
+   /* DCE_SHADER_STATE0 has five bits for input_size_m1. Shaders above
+    * the limit had their 32-bit attributes moved to shader fetches
+    * (pvr_volcanic_plan_vertex_fetch()); what still does not fit fails.
+    */
+   if (vs_data->common.vtxins > PVR_VOLCANIC_VS_MAX_INPUT_DWORDS)
       return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "Volcanic VS requires %u input dwords (maximum 32)",
-                       vs_data->common.vtxins);
+                       "Volcanic VS requires %u input dwords (maximum %u)",
+                       vs_data->common.vtxins,
+                       PVR_VOLCANIC_VS_MAX_INPUT_DWORDS);
 
    const pvr_dev_addr_t usc_exec_offset = PVR_DEV_ADDR(
       (pipeline->graphics.vs_shader_bo->dev_addr.addr -
@@ -2179,6 +2394,7 @@ static VkResult pvr_volcanic_upload_vertex_pds(
    pds_info.base_instance_reg = vs_data->common.sys_vals[SYSTEM_VALUE_BASE_INSTANCE].start;
    pds_info.has_draw_id = vs_data->common.sys_vals[SYSTEM_VALUE_DRAW_ID].count != 0;
    pds_info.draw_id_reg = vs_data->common.sys_vals[SYSTEM_VALUE_DRAW_ID].start;
+   pds_info.has_fetch = pipeline->graphics.vs_fetch_count > 0U;
    pipeline->graphics.vertex_pds_info = pds_info;
 
    pvr_volcanic_emit_vertex_pds(&pds_info, &pds_prog);
@@ -2589,6 +2805,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
          nir_shader_intrinsics_pass(vs_nir, pvr_volcanic_lower_vertex_index,
                                     nir_metadata_control_flow, NULL);
+         pvr_volcanic_plan_vertex_fetch(&vs_data, vs_nir);
+         NIR_PASS(_, vs_nir, pvr_volcanic_lower_vertex_fetch, &vs_data.vs);
          pco_postprocess_nir(ctx, vs_nir, &vs_data);
          if (!allow_psiz)
             pvr_volcanic_strip_unused_psiz(vs_nir);

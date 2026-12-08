@@ -92,6 +92,12 @@ struct pvr_volcanic_vertex_pds_info {
    uint32_t base_instance_reg;
    bool has_draw_id;
    uint32_t draw_id_reg;
+   /* The shader fetches some attributes itself: vertex input registers
+    * 0..3 get fetch_table (low, high) and the raw vertex and instance
+    * indices of the vertex DMA (pvr_volcanic_lower_vertex_fetch()).
+    */
+   bool has_fetch;
+   uint64_t fetch_table;
 };
 
 struct pvr_volcanic_vertex_vbo_info {

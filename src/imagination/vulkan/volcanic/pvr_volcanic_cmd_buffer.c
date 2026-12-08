@@ -4173,7 +4173,8 @@ static void pvr_volcanic_emit_dce_draw_common(
    if (pipe && has_vs_pds &&
        (pipe->graphics.vertex_attrib_count || pipe->graphics.vertex_pds_info.has_base_vertex ||
         pipe->graphics.vertex_pds_info.has_base_instance || pipe->graphics.vertex_pds_info.has_draw_id ||
-        (instance && pipe->graphics.vertex_pds_info.has_instance_id)) &&
+        (instance && pipe->graphics.vertex_pds_info.has_instance_id) ||
+        pipe->graphics.vs_fetch_count) &&
        !(bisect_vs_vdm_sync || bisect_vs_const4_no_doutw ||
          bisect_vs_full_no_doutw)) {
       /* Gather attributes with a bound, valid vertex buffer. */
@@ -4188,8 +4189,31 @@ static void pvr_volcanic_emit_dce_draw_common(
       };
       struct pvr_volcanic_vbo_attr attrs[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
       uint32_t n_attrs = 0U;
+      /* Attributes the shader fetches itself: one 16-byte entry each with
+       * the address for index 0 and the vertex and instance strides, by
+       * the same rules as the DMA list below. A trailing zero entry is
+       * what unbound attributes point at.
+       */
+      const uint32_t fetch_count = pipe->graphics.vs_fetch_count;
+      uint32_t *fetch_map = NULL;
+      pvr_dev_addr_t fetch_addr = PVR_DEV_ADDR_INVALID;
+      if (fetch_count) {
+         fetch_map = pvr_volcanic_cmd_upload(cmd_buffer,
+                                             16U * (fetch_count + 1U),
+                                             16U,
+                                             NULL,
+                                             &fetch_addr);
+         if (!fetch_map)
+            return;
+         const uint64_t zero = fetch_addr.addr + 16ULL * fetch_count;
+         for (uint32_t e = 0U; e < fetch_count; e++) {
+            fetch_map[4U * e + 0U] = (uint32_t)zero;
+            fetch_map[4U * e + 1U] = (uint32_t)(zero >> 32);
+         }
+      }
       for (uint32_t a = 0U; a < pipe->graphics.vertex_attrib_count; a++) {
-         if (pipe->graphics.vertex_attribs[a].vi_dwords == 0U)
+         const uint32_t fetch_slot = pipe->graphics.vertex_attribs[a].fetch_slot;
+         if (pipe->graphics.vertex_attribs[a].vi_dwords == 0U && !fetch_slot)
             continue;
          const uint32_t b = pipe->graphics.vertex_attribs[a].binding;
          if (b >= PVR_VOLCANIC_MAX_VERTEX_BINDINGS)
@@ -4211,6 +4235,22 @@ static void pvr_volcanic_emit_dce_draw_common(
                          VK_VERTEX_INPUT_RATE_INSTANCE;
                break;
             }
+         }
+         if (fetch_slot) {
+            assert(fetch_slot <= fetch_count);
+            const uint32_t eff_stride = is_inst && divisor != 1 ? 0 : stride;
+            const uint64_t index = is_inst
+               ? pvr_volcanic_instance_attribute_index(first_instance, instance, divisor)
+               : (uint64_t)(int64_t)vtx_offset;
+            const uint64_t base =
+               cmd_buffer->draw.vertex_bindings[b].dev_addr.addr +
+               pipe->graphics.vertex_attribs[a].offset + index * stride;
+            uint32_t *entry = &fetch_map[4U * (fetch_slot - 1U)];
+            entry[0] = (uint32_t)base;
+            entry[1] = (uint32_t)(base >> 32);
+            entry[2] = is_inst ? 0U : eff_stride;
+            entry[3] = is_inst ? eff_stride : 0U;
+            continue;
          }
          attrs[n_attrs].vi_start =
             pipe->graphics.vertex_attribs[a].vi_start;
@@ -4275,6 +4315,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       struct pvr_volcanic_vertex_pds_info pds_info = pipe->graphics.vertex_pds_info;
       pds_info.instance_id = instance;
       pds_info.draw_id = draw_id;
+      pds_info.fetch_table = fetch_addr.addr;
       pvr_volcanic_emit_vertex_pds_vbo_multi(
          dmas,
          dma_count,

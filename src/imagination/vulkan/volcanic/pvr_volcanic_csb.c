@@ -875,7 +875,8 @@ void pvr_volcanic_emit_vertex_pds_vbo_multi(
    assert(dma_count <= 16);
    const unsigned n = dma_count;
    const bool sysvals = info->has_vertex_id || info->has_instance_id ||
-                        info->has_base_vertex || info->has_base_instance || info->has_draw_id;
+                        info->has_base_vertex || info->has_base_instance || info->has_draw_id ||
+                        info->has_fetch;
 
    /* Packet 55 §2.6 layout: data[0]=0, strides at data[1..N], QWORDs from
     * q_base = DIV_ROUND_UP(1+N, 2). */
@@ -926,6 +927,12 @@ void pvr_volcanic_emit_vertex_pds_vbo_multi(
          prog_out->data[dw++] = info->draw_id;
          prog_out->data[dw++] = 0;
       }
+      unsigned table_source = 2;
+      if (info->has_fetch) {
+         table_source = (4 + dw) / 2;
+         prog_out->data[dw++] = (uint32_t)info->fetch_table;
+         prog_out->data[dw++] = (uint32_t)(info->fetch_table >> 32);
+      }
       const struct {
          bool used;
          unsigned vi, source, component;
@@ -935,6 +942,11 @@ void pvr_volcanic_emit_vertex_pds_vbo_multi(
          { info->has_base_vertex, info->base_vertex_reg, bases, 0 },
          { info->has_base_instance, info->base_instance_reg, bases, 1 },
          { info->has_draw_id, info->draw_id_reg, draw_source, 0 },
+         /* Same raw temps as the DDMAD index (temp 0 vertex, 1 instance). */
+         { info->has_fetch, 0, table_source, 0 },
+         { info->has_fetch, 1, table_source, 1 },
+         { info->has_fetch, 2, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, 0 },
+         { info->has_fetch, 3, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, 1 },
       };
       for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
          if (!values[i].used)

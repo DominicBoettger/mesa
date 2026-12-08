@@ -184,7 +184,12 @@ struct pvr_volcanic_pipeline {
              * pvr_volcanic_setup_vertex_data() (Packet 55 §2). */
             uint32_t vi_start;
             uint32_t vi_dwords;
+            /* 1 + entry in the draw's vertex fetch table when the shader
+             * loads this attribute itself, 0 for the vertex DMA
+             * (pvr_volcanic_lower_vertex_fetch()). */
+            uint32_t fetch_slot;
          } vertex_attribs[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
+         uint32_t vs_fetch_count;
 
          bool is_translucent;
          float blend_constants[4];
