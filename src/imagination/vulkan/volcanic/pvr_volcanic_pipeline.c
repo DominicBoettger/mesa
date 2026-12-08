@@ -191,7 +191,11 @@ static void pvr_volcanic_setup_descriptors(pco_data *data,
       data->common.shareds += count;
    }
 
-   if (data->common.spilled_temps) {
+   /* Whether the shader spills is known only after register allocation,
+    * which reads the spill base from these registers; reserve them always,
+    * as the Rogue path does. Without them pco_ra takes sh0..sh2 as base.
+    */
+   {
       data->common.shareds = ALIGN_POT(data->common.shareds, 2U);
       data->common.spill_info = (pco_range){
          .start = data->common.shareds,
