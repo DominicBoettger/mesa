@@ -3086,8 +3086,8 @@ rango_direct_image_subdata(struct zink_context *ctx, struct zink_resource *res,
    zink_resource_copies_reset(res);
    return true;
 }
-typedef bool (VKAPI_PTR *rango_cache_upload_fn)(VkBuffer, VkImage,
-                                                  const void *, size_t);
+typedef bool (VKAPI_PTR *rango_cache_upload_fn)(VkBuffer, VkImage, const void *,
+                                                  size_t, uint32_t, uint32_t);
 
 static bool
 rango_cached_image_subdata(struct zink_context *ctx, struct zink_resource *res,
@@ -3118,10 +3118,11 @@ rango_cached_image_subdata(struct zink_context *ctx, struct zink_resource *res,
        box->width <= 0 || box->height <= 0 ||
        (uint64_t)box->x + box->width > pres->width0 ||
        (uint64_t)box->y + box->height > pres->height0 ||
-       (uint64_t)box->width * 4 != stride)
+       (uint64_t)box->width * 4 > stride)
       return false;
 
-   uint64_t size = (uint64_t)stride * box->height;
+   /* The Vulkan copy consumes tight rows. Preserve the original image box. */
+   uint64_t size = (uint64_t)box->width * 4 * box->height;
    if (size > 8 * 1024 * 1024)
       return false;
 
@@ -3137,7 +3138,7 @@ rango_cached_image_subdata(struct zink_context *ctx, struct zink_resource *res,
    if (!icd)
       return false;
    rango_cache_upload_fn snapshot =
-      (rango_cache_upload_fn)dlsym(icd, "rango_pvr_cache_upload_v1");
+      (rango_cache_upload_fn)dlsym(icd, "rango_pvr_cache_upload_v2");
    if (!snapshot) {
       dlclose(icd);
       return false;
@@ -3153,7 +3154,8 @@ rango_cached_image_subdata(struct zink_context *ctx, struct zink_resource *res,
       return false;
    }
    struct zink_resource *src = zink_resource(staging);
-   bool accepted = snapshot(src->obj->buffer, res->obj->image, data, size);
+   bool accepted = snapshot(src->obj->buffer, res->obj->image, data,
+                            stride, box->width, box->height);
    dlclose(icd);
    if (accepted) {
       zink_fb_clears_apply_or_discard(ctx, pres, zink_rect_from_box(box),
