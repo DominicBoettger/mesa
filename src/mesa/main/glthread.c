@@ -32,6 +32,7 @@
  * thread.
  */
 
+#include "util/rango_wait_trace.h"
 #include "main/mtypes.h"
 #include "main/glthread.h"
 #include "main/glthread_marshal.h"
@@ -106,6 +107,7 @@ static void
 glthread_unmarshal_batch(void *job, void *gdata, int thread_index)
 {
    struct glthread_batch *batch = (struct glthread_batch*)job;
+   uint32_t span = rango_wait_begin(RANGO_GLTHREAD_UNMARSHAL, &batch->fence, -1);
    struct gl_context *ctx = batch->ctx;
    unsigned pos = 0;
    unsigned used = batch->used;
@@ -156,6 +158,7 @@ glthread_unmarshal_batch(void *job, void *gdata, int thread_index)
    _mesa_glthread_signal_call(&ctx->GLThread.LastDListChangeBatchIndex, batch_index);
 
    p_atomic_inc(&ctx->GLThread.stats.num_batches);
+   rango_wait_end(span);
 }
 
 static void
@@ -406,7 +409,7 @@ _mesa_glthread_finish(struct gl_context *ctx)
    bool synced = false;
 
    if (!util_queue_fence_is_signalled(&last->fence)) {
-      util_queue_fence_wait(&last->fence);
+      rango_wait_queue_fence(RANGO_GLTHREAD_DRAIN, &last->fence);
       synced = true;
    }
 

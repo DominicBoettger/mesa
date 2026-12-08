@@ -21,6 +21,7 @@
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "util/rango_wait_trace.h"
 #include "zink_batch.h"
 #include "zink_context.h"
 #include "zink_fence.h"
@@ -219,7 +220,7 @@ fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *pfence)
       return -1;
 
    struct zink_tc_fence *mfence = (struct zink_tc_fence *)pfence;
-   util_queue_fence_wait(&mfence->ready);
+   rango_wait_queue_fence(RANGO_ZINK_NATIVE_FD_READY, &mfence->ready);
    if (!mfence->sem)
       return -1;
 
@@ -229,7 +230,9 @@ fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *pfence)
       .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
    };
    int fd = -1;
+   uint32_t span = rango_wait_begin(RANGO_ZINK_VK_GET_FD, &mfence->ready, -1);
    VkResult result = VKSCR(GetSemaphoreFdKHR)(screen->dev, &sgfi, &fd);
+   rango_wait_end(span);
    if (!zink_screen_handle_vkresult(screen, result)) {
       mesa_loge("ZINK: vkGetSemaphoreFdKHR failed (%s)", vk_Result_to_str(result));
       return -1;

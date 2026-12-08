@@ -21,6 +21,7 @@
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "util/rango_wait_trace.h"
 #include "zink_clear.h"
 #include "zink_context.h"
 #include "zink_descriptors.h"
@@ -3891,7 +3892,7 @@ static void
 sync_flush(struct zink_context *ctx, struct zink_batch_state *bs)
 {
    if (zink_screen(ctx->base.screen)->threaded_submit)
-      util_queue_fence_wait(&bs->flush_completed);
+      rango_wait_queue_fence(RANGO_ZINK_BATCH_DRAIN, &bs->flush_completed);
 }
 
 static inline VkAccessFlags
@@ -4050,7 +4051,7 @@ flush_batch(struct zink_context *ctx, bool sync)
       zink_flush_clears(ctx);
    zink_batch_no_rp_safe(ctx);
 
-   util_queue_fence_wait(&ctx->unsync_fence);
+   rango_wait_queue_fence(RANGO_ZINK_UNSYNC_DRAIN, &ctx->unsync_fence);
    util_queue_fence_reset(&ctx->flush_fence);
    zink_end_batch(ctx);
    ctx->deferred_fence = NULL;

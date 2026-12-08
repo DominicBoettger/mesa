@@ -1,3 +1,4 @@
+#include "util/rango_wait_trace.h"
 #include "zink_batch.h"
 #include "zink_context.h"
 #include "zink_descriptors.h"
@@ -645,6 +646,7 @@ submit_queue(void *data, void *gdata, int thread_index)
 {
    MESA_TRACE_FUNC();
    struct zink_batch_state *bs = data;
+   uint32_t worker_span = rango_wait_begin(RANGO_ZINK_WORKER, &bs->flush_completed, -1);
    struct zink_context *ctx = bs->ctx;
    struct zink_screen *screen = zink_screen(ctx->base.screen);
    VkSubmitInfo si[ZINK_SUBMIT_MAX] = {0};
@@ -813,7 +815,10 @@ submit_queue(void *data, void *gdata, int thread_index)
       );
    }
 
+   uint32_t lock_span = rango_wait_begin(RANGO_ZINK_QUEUE_LOCK, &bs->flush_completed, -1);
    simple_mtx_lock(screen->queue_lock);
+   rango_wait_end(lock_span);
+   uint32_t submit_span = rango_wait_begin(RANGO_ZINK_VK_SUBMIT, &bs->flush_completed, -1);
    VRAM_ALLOC_LOOP(result,
       VKSCR(QueueSubmit)(screen->queue, num_si, submit, VK_NULL_HANDLE),
       if (result != VK_SUCCESS) {
@@ -821,6 +826,7 @@ submit_queue(void *data, void *gdata, int thread_index)
          bs->is_device_lost = true;
       }
    );
+   rango_wait_end(submit_span);
    simple_mtx_unlock(screen->queue_lock);
 
    unsigned i = 0;
@@ -858,6 +864,7 @@ end:
    screen->last_active_batch_state = NULL;
    simple_mtx_unlock(&screen->free_batch_states_lock);
    simple_mtx_unlock(&screen->active_batch_states_lock);
+   rango_wait_end(worker_span);
 }
 
 /* called during flush */
@@ -954,8 +961,10 @@ zink_end_batch(struct zink_context *ctx)
       (*mfence)->deferred_ctx = NULL;
 
    if (screen->threaded_submit) {
+      uint32_t span = rango_wait_begin(RANGO_ZINK_ENQUEUE, &bs->flush_completed, -1);
       util_queue_add_job(&screen->flush_queue, bs, &bs->flush_completed,
                          submit_queue, NULL, 0);
+      rango_wait_end(span);
    } else {
       submit_queue(bs, NULL, 0);
    }

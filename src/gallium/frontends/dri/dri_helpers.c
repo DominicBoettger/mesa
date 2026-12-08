@@ -20,6 +20,7 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "util/rango_wait_trace.h"
 #include <dlfcn.h>
 #include "drm-uapi/drm_fourcc.h"
 #include "util/u_memory.h"
@@ -124,11 +125,15 @@ dri_create_fence_fd(struct dri_context *dri_ctx, int fd)
    /* Wait for glthread to finish because we can't use pipe_context from
     * multiple threads.
     */
+   uint32_t drain_span = rango_wait_begin(RANGO_DRI_GLTHREAD_FINISH, st->ctx, -1);
    _mesa_glthread_finish(st->ctx);
+   rango_wait_end(drain_span);
 
    if (fd == -1) {
       /* exporting driver created fence, flush: */
+      uint32_t flush_span = rango_wait_begin(RANGO_DRI_NATIVE_FENCE_FLUSH, ctx, -1);
       st_context_flush(st, ST_FLUSH_FENCE_FD, &fence->pipe_fence, NULL, NULL);
+      rango_wait_end(flush_span);
    } else {
       /* importing a foreign fence fd: */
       ctx->create_fence_fd(ctx, &fence->pipe_fence, fd, PIPE_FD_TYPE_NATIVE_SYNC);
