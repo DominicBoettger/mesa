@@ -620,6 +620,10 @@ rango_pvr_host_rgba8_upload_v1(VkImage handle, const void *source,
                               size_t pitch, uint32_t x, uint32_t y,
                               uint32_t width, uint32_t height);
 
+
+extern void rango_pvr_host_reject(uint32_t reason, uint64_t detail)
+   __attribute__((weak, visibility("default")));
+
 /* Private v1 bridge for the pinned Zink carrier. The caller owns GPU-use
  * synchronization and supplies the CPU-readable rows of the source.
  */
@@ -643,26 +647,40 @@ rango_pvr_host_rgba8_upload_v1(VkImage handle, const void *source,
        image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        !image->vma || !image->vma->bo || image->vma->bo->is_imported ||
        (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                                 VK_IMAGE_CREATE_PROTECTED_BIT)))
+                                 VK_IMAGE_CREATE_PROTECTED_BIT))) {
+      if (rango_pvr_host_reject)
+         rango_pvr_host_reject(32, image ? image->memlayout : 0);
       return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
 
    if (!range_fits(x, width, image->vk.extent.width) ||
-       !range_fits(y, height, image->vk.extent.height))
+       !range_fits(y, height, image->vk.extent.height)) {
+      if (rango_pvr_host_reject)
+         rango_pvr_host_reject(33, ((uint64_t)width << 32) | height);
       return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
    size_t row_bytes;
    if (__builtin_mul_overflow((size_t)width, (size_t)4, &row_bytes) ||
-       pitch < row_bytes || height - 1 > (SIZE_MAX - row_bytes) / pitch)
+       pitch < row_bytes || height - 1 > (SIZE_MAX - row_bytes) / pitch) {
+      if (rango_pvr_host_reject)
+         rango_pvr_host_reject(34, pitch);
       return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
 
    struct transfer_map dst = {0};
    VkResult result = transfer_map(image->vma->bo->ws->ops, VK_NULL_HANDLE,
                                   handle, true, &dst);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      if (rango_pvr_host_reject)
+         rango_pvr_host_reject(35, (uint32_t)result);
       return result;
+   }
 
    struct transfer_surface surface;
    const VkImageSubresourceLayers layer = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
    if (!image_surface(&dst, &layer, &surface)) {
+      if (rango_pvr_host_reject)
+         rango_pvr_host_reject(36, 0);
       result = VK_ERROR_FEATURE_NOT_PRESENT;
    } else {
       const bool packed = !x && row_bytes == pitch && row_bytes == surface.row_pitch &&
@@ -685,9 +703,12 @@ rango_pvr_host_rgba8_upload_v1(VkImage handle, const void *source,
 #endif
    }
    const VkResult unmap = transfer_unmap(&dst, true);
-   if (unmap != VK_SUCCESS)
+   if (unmap != VK_SUCCESS) {
+      if (rango_pvr_host_reject)
+         rango_pvr_host_reject(37, (uint32_t)unmap);
       return vk_device_set_lost(image->vk.base.device,
                                 "private RGBA8 upload failed to end CPU access");
+   }
    return result;
 }
 
