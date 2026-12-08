@@ -121,6 +121,29 @@ pvr_volcanic_setup_dynamic_descriptors(pco_data *data,
    }
 }
 
+/* Diagnostic (R-024 goal 2): name every graphics stage that spills
+ * registers or uses scratch. The Volcanic graphics path fills the scratch
+ * base but not the spill base, so a spilling stage stores to an address
+ * made of unset shared registers.
+ */
+static void
+pvr_volcanic_log_spill(const char *stage, const pco_data *data)
+{
+   if (!data->common.spilled_temps && !data->common.scratch)
+      return;
+
+   mesa_loge("rango-diag: graphics %s spilled_temps=%u spill_sh=%u+%u "
+             "scratch=%u scratch_sh=%u+%u temps=%u",
+             stage,
+             data->common.spilled_temps,
+             data->common.spill_info.start,
+             data->common.spill_info.count,
+             data->common.scratch,
+             data->common.scratch_info.start,
+             data->common.scratch_info.count,
+             data->common.temps);
+}
+
 static void pvr_volcanic_setup_scratch(pco_data *data)
 {
    if (data->common.scratch) {
@@ -2635,6 +2658,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.vs_scratch_size = sdata->common.scratch;
          pipeline->graphics.vs_scratch_start = sdata->common.scratch_info.start;
          pipeline->graphics.vs_scratch_count = sdata->common.scratch_info.count;
+         pvr_volcanic_log_spill("VS", sdata);
          pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
          pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
          pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
@@ -2703,6 +2727,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_scratch_size = sdata->common.scratch;
          pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
          pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
+         pvr_volcanic_log_spill("FS", sdata);
          const bool sample_rate =
             (sdata->fs.uses.sample_shading ||
              pipeline->graphics.sample_shading_enable) &&
