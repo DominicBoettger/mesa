@@ -129,7 +129,8 @@ pvr_volcanic_setup_dynamic_descriptors(pco_data *data,
 static void
 pvr_volcanic_log_spill(const char *stage, const pco_data *data)
 {
-   if (!data->common.spilled_temps && !data->common.scratch)
+   if (!data->common.spilled_temps && !data->common.scratch &&
+       !debug_get_bool_option("RANGO_DIAG_SPILL_ALL", false))
       return;
 
    mesa_loge("rango-diag: graphics %s spilled_temps=%u spill_sh=%u+%u "
