@@ -417,6 +417,8 @@ struct pvr_device_quirks {
    bool has_laguna_zls_formats : 1;
    bool has_laguna_msaa : 1;
    bool has_laguna_color_attachments : 1;
+   /* Kernel takes transfer jobs as TDM commands (LGA6). */
+   bool has_laguna_tdm : 1;
 };
 
 #define PVR_FW_VERSION_MAJOR_SHIFT     16

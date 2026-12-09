@@ -222,6 +222,10 @@ static VkResult pvr_drm_get_fw_info(struct pvr_drm_winsys *drm_ws,
 #define PVR_LAGUNA_ZLS_FORMATS 0x4c474133U
 #define PVR_LAGUNA_COLOR_ATTACHMENTS 0x4c474134U
 #define PVR_LAGUNA_MSAA 0x4c474135U
+/* Transfer jobs on a transfer context are TDM commands (CMD_TRANSFER_TDM
+ * stream). Without it the driver submits no transfer jobs.
+ */
+#define PVR_LAGUNA_TDM 0x4c474136U
 
 static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
                                         struct pvr_device_info *dev_info)
@@ -311,6 +315,8 @@ static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
    dev_info->quirks.has_laguna_color_attachments =
       dev_info->quirks.has_laguna_geom_shared_regs &&
       pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_COLOR_ATTACHMENTS);
+   dev_info->quirks.has_laguna_tdm = dev_info->quirks.has_laguna_geom_shared_regs &&
+      pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_TDM);
 
 #define PVR_QUIRK_EXPAND_SET(number)  \
    dev_info->quirks.has_brn##number = \
