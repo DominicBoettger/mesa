@@ -268,6 +268,8 @@ struct pvr_device {
       char queues;
    } diag_ring[128];
    uint32_t diag_ring_pos;
+   bool diag_dumped;
+   bool diag_ring_closed;
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
@@ -299,6 +301,7 @@ void pvr_device_memory_init(struct pvr_device *device);
 void pvr_device_memory_finish(struct pvr_device *device);
 void pvr_diag_queue_state(struct pvr_device *device, char *out, size_t size);
 void pvr_diag_dump_unmaps(struct pvr_device *device, const char *why);
+void pvr_diag_ring_add_bo(struct pvr_device *device, uint64_t va, uint64_t size);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
                                vk.base,

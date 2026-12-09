@@ -521,6 +521,7 @@ static void pvr_bo_release(struct pvr_device *device, struct pvr_bo *pvr_bo)
 
    pvr_bo_store_remove(device->bo_store, pvr_bo);
 
+   pvr_diag_ring_add_bo(device, pvr_bo->vma->dev_addr.addr, pvr_bo->vma->size);
    device->ws->ops->vma_unmap(pvr_bo->vma);
    device->ws->ops->heap_free(pvr_bo->vma);
 

@@ -390,6 +390,8 @@ void pvr_device_memory_init(struct pvr_device *device)
    list_inithead(&device->diag_views);
    device->diag_lines = 0;
    device->diag_ring_pos = 0;
+   device->diag_dumped = false;
+   device->diag_ring_closed = false;
    device->diag_destroy_pending[0] = '\0';
 }
 
@@ -448,7 +450,8 @@ void pvr_diag_queue_state(struct pvr_device *device, char *out, size_t size)
 
 /* Record an unmap in the ring. Called with memory_mtx held. what: 'f'
  * vkFreeMemory, 'r' reap at vkDestroyDevice, 'u' unbind of a range
- * mapping. queues: 'b' a queue is busy, 'i' all idle, '-' not polled.
+ * mapping, 'b' an internal BO. queues: 'b' a queue is busy, 'i' all
+ * idle, '-' not polled.
  */
 static void pvr_diag_ring_add(struct pvr_device *device,
                               uint64_t va,
@@ -468,12 +471,33 @@ static void pvr_diag_ring_add(struct pvr_device *device,
    device->diag_ring[i].queues = queues;
 }
 
+/* Record the unmap of an internal BO ('b'), unless the device is being
+ * destroyed (memory_mtx is gone then).
+ */
+void pvr_diag_ring_add_bo(struct pvr_device *device, uint64_t va, uint64_t size)
+{
+   if (device->diag_ring_closed)
+      return;
+
+   simple_mtx_lock(&device->memory_mtx);
+   pvr_diag_ring_add(device, va, size, 0, 'b', '-');
+   simple_mtx_unlock(&device->memory_mtx);
+}
+
 void pvr_diag_dump_unmaps(struct pvr_device *device, const char *why)
 {
    const uint32_t n = ARRAY_SIZE(device->diag_ring);
    const int64_t now = os_time_get_nano();
 
+   if (device->diag_ring_closed)
+      return;
+
    simple_mtx_lock(&device->memory_mtx);
+   if (device->diag_dumped) {
+      simple_mtx_unlock(&device->memory_mtx);
+      return;
+   }
+   device->diag_dumped = true;
    const uint32_t count = MIN2(device->diag_ring_pos, n);
    mesa_logw("pvr-diag: %s: the last %u of %u GPU unmaps (age ms, what, va, "
              "bytes, live views, queues)",
@@ -626,6 +650,7 @@ void pvr_device_memory_finish(struct pvr_device *device)
                 bytes);
    }
 
+   device->diag_ring_closed = true;
    simple_mtx_destroy(&device->memory_mtx);
 }
 
