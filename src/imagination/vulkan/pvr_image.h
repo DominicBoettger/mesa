@@ -16,6 +16,7 @@
 
 #include <stdint.h>
 
+#include "util/simple_mtx.h"
 #include "vk_image.h"
 
 #include "pvr_common.h"
@@ -94,6 +95,11 @@ struct pvr_image {
       VkDeviceSize size;
       /* Bound memory offset; mapped[] is valid while vma is set. */
       VkDeviceSize mem_offset;
+      /* CPU layout of the runs (pvr_image_sparse_cpu_map), made at the
+       * first CPU copy and kept until the image is unbound.
+       */
+      simple_mtx_t cpu_mtx;
+      void *cpu_map;
    } sparse;
 };
 
@@ -101,6 +107,12 @@ static inline bool pvr_image_is_sparse(const struct pvr_image *image)
 {
    return image->sparse.run_count != 0;
 }
+
+/* Returns the CPU view of a bound sparse image: its runs at their places
+ * in a PROT_NONE reservation of total_size bytes. It stays valid until
+ * the image is unbound.
+ */
+VkResult pvr_image_sparse_cpu_map(struct pvr_image *image, uint8_t **map_out);
 
 /* PVR_DEBUG=sparse: check that the blocks a texture state (levels
  * base_level up to num_levels, layers from texaddr) or a PBE state (clip

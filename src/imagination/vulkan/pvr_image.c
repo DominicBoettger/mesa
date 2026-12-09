@@ -28,6 +28,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "drm-uapi/drm_fourcc.h"
 #include "pvr_buffer.h"
@@ -537,6 +538,7 @@ static VkResult pvr_image_init_sparse(struct pvr_device *device,
    assert(r == runs && mem_offset == (uint64_t)backed * page_size);
    image->sparse.run_count = runs;
    image->sparse.size = mem_offset;
+   simple_mtx_init(&image->sparse.cpu_mtx, mtx_plain);
 
    return VK_SUCCESS;
 }
@@ -645,10 +647,62 @@ static VkResult pvr_image_bind_sparse(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+VkResult pvr_image_sparse_cpu_map(struct pvr_image *image, uint8_t **map_out)
+{
+   VkResult result = VK_SUCCESS;
+
+   if (!pvr_image_is_sparse(image) || !image->vma ||
+       image->total_size > SIZE_MAX)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+
+   simple_mtx_lock(&image->sparse.cpu_mtx);
+   if (image->sparse.cpu_map)
+      goto out;
+
+   struct pvr_winsys_bo *bo = image->sparse.mapped[0].bo;
+   const struct pvr_winsys_ops *ops = bo->ws->ops;
+   uint8_t *base = mmap(NULL,
+                        image->total_size,
+                        PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                        -1,
+                        0);
+   if (base == MAP_FAILED) {
+      result = vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+      goto out;
+   }
+
+   for (uint32_t i = 0; i < image->sparse.run_count; i++) {
+      const struct pvr_image_sparse_run *run = &image->sparse.runs[i];
+
+      result = ops->buffer_map_fixed(bo,
+                                     image->sparse.mem_offset + run->mem_offset,
+                                     run->size,
+                                     base + run->vma_offset);
+      if (result != VK_SUCCESS) {
+         munmap(base, image->total_size);
+         goto out;
+      }
+   }
+
+   image->sparse.cpu_map = base;
+
+out:
+   if (result == VK_SUCCESS)
+      *map_out = image->sparse.cpu_map;
+   simple_mtx_unlock(&image->sparse.cpu_mtx);
+   return result;
+}
+
 static void pvr_image_unbind(struct pvr_device *device, struct pvr_image *image)
 {
    if (!image->vma)
       return;
+
+   if (image->sparse.cpu_map) {
+      munmap(image->sparse.cpu_map, image->total_size);
+      image->sparse.cpu_map = NULL;
+   }
 
    if (pvr_image_is_sparse(image))
       pvr_image_unmap_sparse_runs(device,
@@ -888,6 +942,8 @@ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 {
    pvr_image_unbind(device, image);
 
+   if (pvr_image_is_sparse(image))
+      simple_mtx_destroy(&image->sparse.cpu_mtx);
    vk_free(&device->vk.alloc, image->sparse.runs);
    image->sparse.runs = NULL;
    image->sparse.mapped = NULL;
