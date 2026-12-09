@@ -525,14 +525,14 @@ struct pco_volcanic_itr {
    struct pco_volcanic_reg fsc;         /* SH or NONE */
 };
 
-/* ---- ISA_SMP (0x3e, SMP2D, always 3 dwords) ---- */
+/* ---- ISA_SMP (0x3e, always 3 dwords) ---- */
 
 struct pco_volcanic_smp {
    enum pco_volcanic_cc cc;
    enum pco_volcanic_sf sf;
    uint8_t fence_wait;
    uint8_t fence_set;
-   uint8_t dmn;  /* W1[23:22]: 0=1D, 1=2D, 2=3D */
+   uint8_t dmn;  /* W1[23:22]: coordinates - 1: 0=1D, 1=2D, 2=3D or cube */
    uint8_t lodm; /* {W0[23], W1[25]}: 0=BIAS, 1=REPLACE, 2=GRAD, 3=NORMAL */
    uint8_t chan; /* 0..3 = channels - 1, 3 for RGBA */
    uint8_t sb_mode; /* W2[20:18]: 3=NONE */
