@@ -138,10 +138,11 @@ static unsigned format_chans_per_dword(enum pipe_format format)
    return desc->nr_channels;
 }
 
-static nir_def *pack_to_format(nir_builder *b,
-                               nir_def *input,
-                               nir_alu_type src_type,
-                               enum pipe_format format)
+/* Also used for Volcanic image stores (pco_nir_tex.c). */
+nir_def *pco_nir_pack_to_format(nir_builder *b,
+                                nir_def *input,
+                                nir_alu_type src_type,
+                                enum pipe_format format)
 {
    const struct util_format_description *desc = util_format_description(format);
 
@@ -342,7 +343,7 @@ static bool lower_pfo_store(nir_builder *b,
    format = to_pbe_format(b, format, &input);
 
    nir_alu_type src_type = nir_intrinsic_src_type(intr);
-   nir_def *output = pack_to_format(b, input, src_type, format);
+   nir_def *output = pco_nir_pack_to_format(b, input, src_type, format);
 
    /* Emit and track the new store. */
    nir_intrinsic_instr *store =
