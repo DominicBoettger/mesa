@@ -726,3 +726,112 @@ void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
    pvr_drm_buffer_release(drm_bo);
    vma->bo = NULL;
 }
+
+VkResult pvr_drm_winsys_vma_map_run(struct pvr_winsys_vma *reservation,
+                                    uint64_t vma_offset,
+                                    struct pvr_winsys_bo *bo,
+                                    uint64_t bo_offset,
+                                    uint64_t size,
+                                    struct pvr_winsys_vma_run *const run_out)
+{
+   struct pvr_drm_winsys_bo *const drm_bo = to_pvr_drm_winsys_bo(bo);
+   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(bo->ws);
+   const uint64_t page_mask = (uint64_t)reservation->heap->page_size - 1;
+   VkResult result;
+
+   assert(!reservation->bo);
+   if (!size || ((vma_offset | bo_offset | size) & page_mask) ||
+       vma_offset > reservation->size ||
+       size > reservation->size - vma_offset || bo_offset > bo->size ||
+       size > bo->size - bo_offset)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+   struct drm_pvr_ioctl_vm_map_args args = {
+      .device_addr = reservation->dev_addr.addr + vma_offset,
+      .flags = 0U,
+      .handle = drm_bo->handle,
+      .offset = bo_offset,
+      .size = size,
+      .vm_context_handle = drm_ws->vm_context,
+   };
+
+   /* The same 1 GiB window restriction for older kernels as vma_map. */
+   const uint64_t pc_window = 1ULL << 30;
+   const uint64_t window_offset =
+      (args.device_addr + args.offset) & (pc_window - 1);
+   if (args.size >= pc_window - window_offset)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+   result = pvr_ioctl(drm_ws->base.render_fd,
+                      DRM_IOCTL_PVR_VM_MAP,
+                      &args,
+                      VK_ERROR_MEMORY_MAP_FAILED);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pvr_drm_buffer_acquire(drm_bo);
+
+   run_out->bo = bo;
+   run_out->dev_addr = PVR_DEV_ADDR(args.device_addr);
+   run_out->size = size;
+
+   return VK_SUCCESS;
+}
+
+VkResult pvr_drm_winsys_vma_unmap_run(struct pvr_winsys_vma *reservation,
+                                      struct pvr_winsys_vma_run *run)
+{
+   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(reservation->heap->ws);
+   struct drm_pvr_ioctl_vm_unmap_args args = {
+      .vm_context_handle = drm_ws->vm_context,
+      .device_addr = run->dev_addr.addr,
+      .size = run->size,
+   };
+
+   assert(run->bo);
+   const int err = drmIoctl(drm_ws->base.render_fd, DRM_IOCTL_PVR_VM_UNMAP, &args)
+                      ? -errno
+                      : 0;
+   VkResult result = VK_SUCCESS;
+   if (err)
+      result = vk_errorf(NULL, VK_ERROR_UNKNOWN, "Unmap failed (%s)",
+                         strerror(-err));
+
+   /* The kernel keeps its own reference while a mapping remains. */
+   pvr_drm_buffer_release(to_pvr_drm_winsys_bo(run->bo));
+   run->bo = NULL;
+
+   return result;
+}
+
+VkResult pvr_drm_winsys_buffer_map_fixed(struct pvr_winsys_bo *bo,
+                                         uint64_t bo_offset,
+                                         uint64_t size,
+                                         void *addr)
+{
+   struct pvr_drm_winsys_bo *const drm_bo = to_pvr_drm_winsys_bo(bo);
+   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(bo->ws);
+   uint64_t offset = 0;
+   int fd = drm_bo->dmabuf_fd;
+   void *map;
+   VkResult result;
+
+   assert(addr);
+   if (!size || bo_offset > bo->size || size > bo->size - bo_offset)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+   if (!bo->is_imported) {
+      fd = drm_ws->base.render_fd;
+      result = pvr_drm_get_bo_mmap_offset(drm_ws, drm_bo->handle, &offset);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return pvr_mmap(addr,
+                   size,
+                   PROT_READ | PROT_WRITE,
+                   MAP_SHARED,
+                   fd,
+                   offset + bo_offset,
+                   &map);
+}
