@@ -699,6 +699,27 @@ static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
    return VK_SUCCESS;
 }
 
+/* Record per-attribute vi[] destination for multi-VBO DDMAD (Packet 55
+ * §2). Vulkan attribute locations (0..15) map to NIR VERT_ATTRIB_GENERIC0
+ * + location.
+ */
+static void
+pvr_volcanic_assign_vertex_vi(struct pvr_volcanic_pipeline *pipeline,
+                              const pco_range attribs[static VERT_ATTRIB_MAX])
+{
+   for (uint32_t a = 0U; a < pipeline->graphics.vertex_attrib_count; a++) {
+      const uint32_t vk_loc = pipeline->graphics.vertex_attribs[a].location;
+      const uint32_t loc = VERT_ATTRIB_GENERIC0 + vk_loc;
+      if (loc >= VERT_ATTRIB_MAX) {
+         pipeline->graphics.vertex_attribs[a].vi_start = 0U;
+         pipeline->graphics.vertex_attribs[a].vi_dwords = 0U;
+         continue;
+      }
+      pipeline->graphics.vertex_attribs[a].vi_start = attribs[loc].start;
+      pipeline->graphics.vertex_attribs[a].vi_dwords = attribs[loc].count;
+   }
+}
+
 static void pvr_volcanic_setup_vertex_data(
    pco_data *data,
    nir_shader *nir,
@@ -744,24 +765,8 @@ static void pvr_volcanic_setup_vertex_data(
       data->common.vtxins += comps;
    }
 
-   /* Record per-attribute vi[] destination for multi-VBO DDMAD (Packet 55
-    * §2). Vulkan attribute locations (0..15) map to NIR VERT_ATTRIB_GENERIC0
-    * + location. */
-   if (pipeline) {
-      for (uint32_t a = 0U; a < pipeline->graphics.vertex_attrib_count; a++) {
-         const uint32_t vk_loc = pipeline->graphics.vertex_attribs[a].location;
-         const uint32_t loc = VERT_ATTRIB_GENERIC0 + vk_loc;
-         if (loc >= VERT_ATTRIB_MAX) {
-            pipeline->graphics.vertex_attribs[a].vi_start = 0U;
-            pipeline->graphics.vertex_attribs[a].vi_dwords = 0U;
-            continue;
-         }
-         pipeline->graphics.vertex_attribs[a].vi_start =
-            data->vs.attribs[loc].start;
-         pipeline->graphics.vertex_attribs[a].vi_dwords =
-            data->vs.attribs[loc].count;
-      }
-   }
+   if (pipeline)
+      pvr_volcanic_assign_vertex_vi(pipeline, data->vs.attribs);
 
    /* Allocate UVSW output slots: VARYING_SLOT_POS first (slots 0..3). */
    nir_variable *pos_var =
@@ -2379,9 +2384,10 @@ static VkResult pvr_volcanic_upload_coeff_pds(
                              &pipeline->graphics.fs_coeff_pds);
 }
 
-static VkResult pvr_volcanic_upload_graphics_shader(
-   struct pvr_device *device, const VkAllocationCallbacks *allocator, pco_shader *shader,
-   struct pvr_suballoc_bo **bo, uint8_t **binary, uint32_t *size)
+static VkResult pvr_volcanic_encode_graphics_shader(struct pvr_device *device,
+                                                   pco_shader *shader,
+                                                   const void **data,
+                                                   uint32_t *size)
 {
    if (!shader)
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
@@ -2389,15 +2395,139 @@ static VkResult pvr_volcanic_upload_graphics_shader(
    pco_process_ir(ctx, shader);
    pco_encode_ir(ctx, shader);
    *size = pco_shader_binary_size(shader);
-   const void *data = pco_shader_binary_data(shader);
-   if (pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK || !*size || !data)
+   *data = pco_shader_binary_data(shader);
+   if (pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK || !*size || !*data)
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
-   *binary = vk_alloc2(&device->vk.alloc, allocator, *size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_volcanic_upload_graphics_binary(
+   struct pvr_device *device, const VkAllocationCallbacks *allocator,
+   const void *data, uint32_t size,
+   struct pvr_suballoc_bo **bo, uint8_t **binary, uint32_t *binary_size)
+{
+   *binary = vk_alloc2(&device->vk.alloc, allocator, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (!*binary)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-   memcpy(*binary, data, *size);
-   return pvr_gpu_upload_usc(device, data, *size,
+   memcpy(*binary, data, size);
+   *binary_size = size;
+   return pvr_gpu_upload_usc(device, data, size,
                              pvr_get_slc_cache_line_size(&device->pdevice->dev_info), bo);
+}
+
+/* Sets up the vertex stage of a graphics pipeline from its USC binary and
+ * the final shader data, whether just compiled or from the pipeline cache.
+ */
+static VkResult pvr_volcanic_graphics_vs_finish(struct pvr_device *device,
+                                                const VkAllocationCallbacks *allocator,
+                                                struct pvr_volcanic_pipeline *pipeline,
+                                                const void *binary,
+                                                uint32_t binary_size,
+                                                const pco_data *sdata)
+{
+   VkResult result =
+      pvr_volcanic_upload_graphics_binary(device, allocator, binary, binary_size,
+                                          &pipeline->graphics.vs_shader_bo,
+                                          &pipeline->graphics.vs_binary_copy,
+                                          &pipeline->graphics.vs_binary_size);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pipeline->graphics.vs_usc_temps = sdata->common.temps;
+   pipeline->graphics.vs_usc_vtxins = sdata->common.vtxins;
+   pipeline->graphics.vs_usc_vtxouts = sdata->vs.vtxouts;
+   pipeline->graphics.vs_usc_shareds = sdata->common.shareds;
+   pipeline->graphics.vs_point_sampler = sdata->common.point_sampler;
+   pipeline->graphics.vs_entry_offset = sdata->common.entry_offset;
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      pipeline->graphics.vs_desc_set_used[s] =
+         sdata->common.desc_sets[s].used;
+      pipeline->graphics.vs_desc_set_sh_start[s] =
+         sdata->common.desc_sets[s].range.start;
+      pipeline->graphics.vs_desc_set_sh_count[s] =
+         sdata->common.desc_sets[s].range.count;
+      pipeline->graphics.vs_desc_set_dyn_sh_start[s] =
+         sdata->common.desc_sets[s].dynamic_range.start;
+      pipeline->graphics.vs_desc_set_dyn_sh_count[s] =
+         sdata->common.desc_sets[s].dynamic_range.count;
+   }
+   pipeline->graphics.vs_push_const_start =
+      sdata->common.push_consts.range.start;
+   pipeline->graphics.vs_push_const_count =
+      sdata->common.push_consts.range.count;
+   pipeline->graphics.vs_scratch_size = sdata->common.scratch;
+   pipeline->graphics.vs_scratch_start = sdata->common.scratch_info.start;
+   pipeline->graphics.vs_scratch_count = sdata->common.scratch_info.count;
+   pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
+   pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
+   pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
+
+   return pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
+}
+
+/* Sets up the fragment stage, as pvr_volcanic_graphics_vs_finish() does for
+ * the vertex stage. The vertex stage must be set up first.
+ */
+static VkResult pvr_volcanic_graphics_fs_finish(struct pvr_device *device,
+                                                const VkAllocationCallbacks *allocator,
+                                                struct pvr_volcanic_pipeline *pipeline,
+                                                const void *binary,
+                                                uint32_t binary_size,
+                                                const pco_data *sdata)
+{
+   VkResult result =
+      pvr_volcanic_upload_graphics_binary(device, allocator, binary, binary_size,
+                                          &pipeline->graphics.fs_shader_bo,
+                                          &pipeline->graphics.fs_binary_copy,
+                                          &pipeline->graphics.fs_binary_size);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pipeline->graphics.fs_usc_temps = sdata->common.temps;
+   pipeline->graphics.fs_usc_coeffs = sdata->common.coeffs;
+   pipeline->graphics.fs_usc_shareds = sdata->common.shareds;
+   pipeline->graphics.fs_point_sampler = sdata->common.point_sampler;
+   pipeline->graphics.fs_entry_offset = sdata->common.entry_offset;
+   pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
+   pipeline->graphics.fs_uses_z = sdata->fs.uses.z;
+   pipeline->graphics.is_translucent |= sdata->fs.uses.fbfetch;
+   /* Record per-set FS shared-register descriptor ranges and the
+    * fs.meta range for the draw-time SH upload (draw walks every
+    * used set 0..3, not just set 0). */
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      pipeline->graphics.fs_desc_set_used[s] =
+         sdata->common.desc_sets[s].used;
+      pipeline->graphics.fs_desc_set_sh_start[s] =
+         sdata->common.desc_sets[s].range.start;
+      pipeline->graphics.fs_desc_set_sh_count[s] =
+         sdata->common.desc_sets[s].range.count;
+      pipeline->graphics.fs_desc_set_dyn_sh_start[s] =
+         sdata->common.desc_sets[s].dynamic_range.start;
+      pipeline->graphics.fs_desc_set_dyn_sh_count[s] =
+         sdata->common.desc_sets[s].dynamic_range.count;
+   }
+   pipeline->graphics.fs_push_const_start =
+      sdata->common.push_consts.range.start;
+   pipeline->graphics.fs_push_const_count =
+      sdata->common.push_consts.range.count;
+   pipeline->graphics.fs_ia_sampler = sdata->common.ia_sampler;
+   pipeline->graphics.fs_blend_consts_start = sdata->fs.blend_consts.start;
+   pipeline->graphics.fs_blend_consts_count = sdata->fs.blend_consts.count;
+   pipeline->graphics.fs_blend_consts_needed = sdata->fs.blend_consts_needed;
+   pipeline->graphics.fs_meta_start = sdata->fs.meta.start;
+   pipeline->graphics.fs_meta_count = sdata->fs.meta.count;
+   pipeline->graphics.fs_scratch_size = sdata->common.scratch;
+   pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
+   pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
+   const bool sample_rate =
+      (sdata->fs.uses.sample_shading ||
+       pipeline->graphics.sample_shading_enable) &&
+      sdata->fs.rasterization_samples > 1;
+   pipeline->graphics.fs_sample_rate = sample_rate;
+   result = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate);
+   if (result == VK_SUCCESS)
+      result = pvr_volcanic_upload_coeff_pds(device, pipeline);
+   return result;
 }
 
 VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
@@ -2658,43 +2788,16 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
 
          pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
-         result = pvr_volcanic_upload_graphics_shader(device, pAllocator, vs_shader,
-            &pipeline->graphics.vs_shader_bo, &pipeline->graphics.vs_binary_copy,
-            &pipeline->graphics.vs_binary_size);
+         const void *vs_binary;
+         uint32_t vs_binary_size;
+         result = pvr_volcanic_encode_graphics_shader(device, vs_shader,
+                                                      &vs_binary, &vs_binary_size);
          if (result != VK_SUCCESS)
             goto fail;
-         const pco_data *sdata = pco_shader_data(vs_shader);
-
-         pipeline->graphics.vs_usc_temps = sdata->common.temps;
-         pipeline->graphics.vs_usc_vtxins = sdata->common.vtxins;
-         pipeline->graphics.vs_usc_vtxouts = sdata->vs.vtxouts;
-         pipeline->graphics.vs_usc_shareds = sdata->common.shareds;
-         pipeline->graphics.vs_point_sampler = sdata->common.point_sampler;
-         pipeline->graphics.vs_entry_offset = sdata->common.entry_offset;
-         for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
-            pipeline->graphics.vs_desc_set_used[s] =
-               sdata->common.desc_sets[s].used;
-            pipeline->graphics.vs_desc_set_sh_start[s] =
-               sdata->common.desc_sets[s].range.start;
-            pipeline->graphics.vs_desc_set_sh_count[s] =
-               sdata->common.desc_sets[s].range.count;
-            pipeline->graphics.vs_desc_set_dyn_sh_start[s] =
-               sdata->common.desc_sets[s].dynamic_range.start;
-            pipeline->graphics.vs_desc_set_dyn_sh_count[s] =
-               sdata->common.desc_sets[s].dynamic_range.count;
-         }
-         pipeline->graphics.vs_push_const_start =
-            sdata->common.push_consts.range.start;
-         pipeline->graphics.vs_push_const_count =
-            sdata->common.push_consts.range.count;
-         pipeline->graphics.vs_scratch_size = sdata->common.scratch;
-         pipeline->graphics.vs_scratch_start = sdata->common.scratch_info.start;
-         pipeline->graphics.vs_scratch_count = sdata->common.scratch_info.count;
-         pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
-         pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
-         pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
-
-         result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
+         const pco_data *vs_sdata = pco_shader_data(vs_shader);
+         result = pvr_volcanic_graphics_vs_finish(device, pAllocator, pipeline,
+                                                  vs_binary, vs_binary_size,
+                                                  vs_sdata);
       }
 
       if (result == VK_SUCCESS && fs_nir) {
@@ -2715,57 +2818,16 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
 
          pco_shader *fs_shader = pco_trans_nir(ctx, fs_nir, &fs_data, mem_ctx);
-         result = pvr_volcanic_upload_graphics_shader(device, pAllocator, fs_shader,
-            &pipeline->graphics.fs_shader_bo, &pipeline->graphics.fs_binary_copy,
-            &pipeline->graphics.fs_binary_size);
+         const void *fs_binary;
+         uint32_t fs_binary_size;
+         result = pvr_volcanic_encode_graphics_shader(device, fs_shader,
+                                                      &fs_binary, &fs_binary_size);
          if (result != VK_SUCCESS)
             goto fail;
-         const pco_data *sdata = pco_shader_data(fs_shader);
-
-         pipeline->graphics.fs_usc_temps = sdata->common.temps;
-         pipeline->graphics.fs_usc_coeffs = sdata->common.coeffs;
-         pipeline->graphics.fs_usc_shareds = sdata->common.shareds;
-         pipeline->graphics.fs_point_sampler = sdata->common.point_sampler;
-         pipeline->graphics.fs_entry_offset = sdata->common.entry_offset;
-         pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
-         pipeline->graphics.fs_uses_z = sdata->fs.uses.z;
-         pipeline->graphics.is_translucent |= sdata->fs.uses.fbfetch;
-         /* Record per-set FS shared-register descriptor ranges and the
-          * fs.meta range for the draw-time SH upload (draw walks every
-          * used set 0..3, not just set 0). */
-         for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
-            pipeline->graphics.fs_desc_set_used[s] =
-               sdata->common.desc_sets[s].used;
-            pipeline->graphics.fs_desc_set_sh_start[s] =
-               sdata->common.desc_sets[s].range.start;
-            pipeline->graphics.fs_desc_set_sh_count[s] =
-               sdata->common.desc_sets[s].range.count;
-            pipeline->graphics.fs_desc_set_dyn_sh_start[s] =
-               sdata->common.desc_sets[s].dynamic_range.start;
-            pipeline->graphics.fs_desc_set_dyn_sh_count[s] =
-               sdata->common.desc_sets[s].dynamic_range.count;
-         }
-         pipeline->graphics.fs_push_const_start =
-            sdata->common.push_consts.range.start;
-         pipeline->graphics.fs_push_const_count =
-            sdata->common.push_consts.range.count;
-         pipeline->graphics.fs_ia_sampler = sdata->common.ia_sampler;
-         pipeline->graphics.fs_blend_consts_start = sdata->fs.blend_consts.start;
-         pipeline->graphics.fs_blend_consts_count = sdata->fs.blend_consts.count;
-         pipeline->graphics.fs_blend_consts_needed = sdata->fs.blend_consts_needed;
-         pipeline->graphics.fs_meta_start = sdata->fs.meta.start;
-         pipeline->graphics.fs_meta_count = sdata->fs.meta.count;
-         pipeline->graphics.fs_scratch_size = sdata->common.scratch;
-         pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
-         pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
-         const bool sample_rate =
-            (sdata->fs.uses.sample_shading ||
-             pipeline->graphics.sample_shading_enable) &&
-            sdata->fs.rasterization_samples > 1;
-         pipeline->graphics.fs_sample_rate = sample_rate;
-         result = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate);
-         if (result == VK_SUCCESS)
-            result = pvr_volcanic_upload_coeff_pds(device, pipeline);
+         const pco_data *fs_sdata = pco_shader_data(fs_shader);
+         result = pvr_volcanic_graphics_fs_finish(device, pAllocator, pipeline,
+                                                  fs_binary, fs_binary_size,
+                                                  fs_sdata);
       }
 
       if (result != VK_SUCCESS)
