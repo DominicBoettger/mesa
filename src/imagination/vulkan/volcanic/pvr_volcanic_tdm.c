@@ -56,12 +56,19 @@
 #define PVR_TDM_STATE_64BPP 0x1000000U
 #define PVR_TDM_STATE_128BPP 0x2000000U
 #define PVR_TDM_DRAW_HEADER 0x44000000U
+#define PVR_TDM_FILL_HEADER 0x4c000000U
 #define PVR_TDM_OBJECT_LAST 0x10000000U
 #define PVR_TDM_TERMINATE 0x00000008U
 
+/* Words of an object after its header and rectangle: DRAW the PDS programs
+ * (w3..w7), FILL the packed colour (w3..w6).
+ */
+#define PVR_TDM_DRAW_PAYLOAD_DWORDS 5U
+#define PVR_TDM_FILL_PAYLOAD_DWORDS 4U
+
 #define PVR_TDM_STATE_DWORDS (1U + 6U + 3U)
-#define PVR_TDM_DRAW_DWORDS 8U
-#define PVR_TDM_STREAM_DWORDS (PVR_TDM_STATE_DWORDS + PVR_TDM_DRAW_DWORDS + 1U)
+#define PVR_TDM_MAX_STREAM_DWORDS \
+   (PVR_TDM_STATE_DWORDS + 3U + PVR_TDM_DRAW_PAYLOAD_DWORDS + 1U)
 
 /* Shared registers of the pixel shader: sh0 = texture state index (image
  * at +2 slots, sampler at +0), sh4 = LOD 0. As the render path's background
@@ -289,13 +296,15 @@ static bool pvr_tdm_build_pixel(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return true;
 }
 
-/* Control stream of one transfer: STATE, one DRAW over [x0, x1) x [y0, y1)
- * of the destination, terminator.
+/* Control stream of one transfer: STATE, one DRAW or FILL object over
+ * [x0, x1) x [y0, y1) of the destination, terminator.
  */
 static bool pvr_tdm_build_stream(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                  const struct pvr_volcanic_pbe_info *pbe_info,
                                  uint32_t bytes,
-                                 const uint32_t draw_pds_words[5],
+                                 uint32_t object_header,
+                                 const uint32_t *payload,
+                                 uint32_t payload_dwords,
                                  uint32_t x0,
                                  uint32_t y0,
                                  uint32_t x1,
@@ -307,7 +316,8 @@ static bool pvr_tdm_build_stream(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    pvr_volcanic_pack_pbe_state_words(pbe_info, pbe_state_words);
    pvr_volcanic_pack_pbe_reg_words(pbe_info, pbe_reg_words);
 
-   uint32_t stream[PVR_TDM_STREAM_DWORDS];
+   assert(payload_dwords <= PVR_TDM_DRAW_PAYLOAD_DWORDS);
+   uint32_t stream[PVR_TDM_MAX_STREAM_DWORDS];
    uint32_t n = 0U;
 
    stream[n] = PVR_TDM_STATE_HEADER | PVR_TDM_STATE_ONE_EMIT |
@@ -322,17 +332,17 @@ static bool pvr_tdm_build_stream(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    memcpy(&stream[n], pbe_state_words, sizeof(pbe_state_words));
    n += 3U;
 
-   stream[n++] = PVR_TDM_DRAW_HEADER | PVR_TDM_OBJECT_LAST;
+   stream[n++] = object_header | PVR_TDM_OBJECT_LAST;
    stream[n++] = ((x1 - 1U) & 0xffffU) | (x0 << 16);
    stream[n++] = ((y1 - 1U) & 0xffffU) | (y0 << 16);
-   memcpy(&stream[n], draw_pds_words, 5U * sizeof(uint32_t));
-   n += 5U;
+   memcpy(&stream[n], payload, payload_dwords * sizeof(uint32_t));
+   n += payload_dwords;
 
    stream[n++] = PVR_TDM_TERMINATE;
-   assert(n == PVR_TDM_STREAM_DWORDS);
+   assert(n <= PVR_TDM_MAX_STREAM_DWORDS);
 
    if (!pvr_volcanic_cmd_upload(cmd_buffer,
-                                sizeof(stream),
+                                n * sizeof(uint32_t),
                                 16U,
                                 stream,
                                 &kick->ctrl_stream))
@@ -370,11 +380,13 @@ static bool pvr_tdm_record_copy(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                 uint32_t y1,
                                 struct pvr_volcanic_tdm_kick *kick)
 {
-   uint32_t draw_pds_words[5];
+   uint32_t draw_pds_words[PVR_TDM_DRAW_PAYLOAD_DWORDS];
    if (!pvr_tdm_build_pixel(cmd_buffer, image_words, bytes, draw_pds_words))
       return false;
 
-   return pvr_tdm_build_stream(cmd_buffer, pbe_info, bytes, draw_pds_words,
+   return pvr_tdm_build_stream(cmd_buffer, pbe_info, bytes,
+                               PVR_TDM_DRAW_HEADER, draw_pds_words,
+                               ARRAY_SIZE(draw_pds_words),
                                x0, y0, x1, y1, kick);
 }
 
@@ -674,6 +686,77 @@ bool pvr_volcanic_tdm_record_image_to_image(
 
    return pvr_tdm_record_copy(cmd_buffer, image_words, src_bytes, &pbe_info,
                               x0, y0, x1, y1, kick);
+}
+
+bool pvr_volcanic_tdm_record_clear_color_image(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_image *image,
+   const VkClearColorValue *color,
+   const VkImageSubresourceRange *range,
+   struct pvr_volcanic_tdm_kick *kick)
+{
+   const struct pvr_device *device = cmd_buffer->device;
+
+   if (!device->pdevice->dev_info.quirks.has_laguna_tdm)
+      return false;
+
+   /* Single-plane, single-sample colour images, one 2D slice. */
+   if (range->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       image->vk.aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+       range->levelCount != 1U || range->layerCount != 1U ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       image->vk.image_type == VK_IMAGE_TYPE_3D ||
+       vk_format_get_plane_count(image->vk.format) != 1U)
+      return false;
+
+   /* FILL objects carry the colour as the pixel data the end-of-tile program
+    * emits (TQ_Fill, TQ_PackClearColour): with the raw format of the texel
+    * size on the PBE, that is the texel in the image's memory layout.
+    */
+   const uint32_t bytes = vk_format_get_blocksize(image->vk.format);
+   alignas(16) uint8_t texel[16];
+   VkFormat raw_format;
+   uint32_t texformat;
+   if (!pvr_tdm_raw_format(bytes, &raw_format, &texformat) ||
+       !pvr_volcanic_pack_clear_texel(image->vk.format, color, texel))
+      return false;
+
+   const uint32_t level = range->baseMipLevel;
+   const VkExtent3D level_extent = {
+      .width = u_minify(image->vk.extent.width, level),
+      .height = u_minify(image->vk.extent.height, level),
+      .depth = 1U,
+   };
+   if (level_extent.width > 0x10000U || level_extent.height > 0x10000U)
+      return false;
+
+   struct pvr_volcanic_pbe_info pbe_info = { 0 };
+   pvr_volcanic_pbe_info_for_image(image,
+                                   raw_format,
+                                   VK_IMAGE_ASPECT_COLOR_BIT,
+                                   level,
+                                   range->baseArrayLayer,
+                                   level_extent,
+                                   0,
+                                   0,
+                                   level_extent.width,
+                                   level_extent.height,
+                                   &pbe_info);
+
+   uint32_t fill_words[PVR_TDM_FILL_PAYLOAD_DWORDS];
+   memcpy(fill_words, texel, sizeof(fill_words));
+
+   return pvr_tdm_build_stream(cmd_buffer,
+                               &pbe_info,
+                               bytes,
+                               PVR_TDM_FILL_HEADER,
+                               fill_words,
+                               ARRAY_SIZE(fill_words),
+                               0U,
+                               0U,
+                               level_extent.width,
+                               level_extent.height,
+                               kick);
 }
 
 VkResult pvr_volcanic_tdm_submit(struct pvr_device *device,
