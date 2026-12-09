@@ -764,6 +764,22 @@ bool pvr_volcanic_tdm_record_buffer_to_image(
    const VkBufferImageCopy2 *region,
    struct pvr_volcanic_tdm_kick *kick);
 
+/* Same for an image to buffer copy of a single-layer region. */
+bool pvr_volcanic_tdm_record_image_to_buffer(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_image *image,
+   const struct pvr_buffer *buffer,
+   const VkBufferImageCopy2 *region,
+   struct pvr_volcanic_tdm_kick *kick);
+
+/* Same for an image to image copy of single-layer subresources. */
+bool pvr_volcanic_tdm_record_image_to_image(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_image *src,
+   const struct pvr_image *dst,
+   const VkImageCopy2 *region,
+   struct pvr_volcanic_tdm_kick *kick);
+
 /* Submit a recorded TDM job after the queue's previous work. */
 VkResult pvr_volcanic_tdm_submit(struct pvr_device *device,
                                  struct pvr_queue *queue,

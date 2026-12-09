@@ -60,6 +60,33 @@ pvr_volcanic_transfer_op_begin(struct pvr_volcanic_cmd_buffer *cmd_buffer)
    return op;
 }
 
+/* The single-layer part of a buffer <-> image region: a TDM job writes
+ * one array layer.
+ */
+static void buffer_image_region_layer(const struct pvr_image *image,
+                                      const VkBufferImageCopy2 *region,
+                                      uint32_t layer,
+                                      VkBufferImageCopy2 *layer_region)
+{
+   const VkFormat format =
+      vk_format_get_aspect_format(image->vk.format,
+                                  region->imageSubresource.aspectMask);
+   const uint64_t row_blocks =
+      DIV_ROUND_UP(region->bufferRowLength ? region->bufferRowLength
+                                           : region->imageExtent.width,
+                   vk_format_get_blockwidth(format));
+   const uint64_t image_rows =
+      DIV_ROUND_UP(region->bufferImageHeight ? region->bufferImageHeight
+                                             : region->imageExtent.height,
+                   vk_format_get_blockheight(format));
+
+   *layer_region = *region;
+   layer_region->bufferOffset +=
+      layer * row_blocks * image_rows * vk_format_get_blocksize(format);
+   layer_region->imageSubresource.baseArrayLayer += layer;
+   layer_region->imageSubresource.layerCount = 1U;
+}
+
 /* ------------------------------------------------------------------ */
 /* Command entrypoints                                                 */
 /* ------------------------------------------------------------------ */
@@ -87,15 +114,41 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    if (!pCopyImageInfo || pCopyImageInfo->regionCount == 0U)
       return;
+   VK_FROM_HANDLE(pvr_image, src, pCopyImageInfo->srcImage);
+   VK_FROM_HANDLE(pvr_image, dst, pCopyImageInfo->dstImage);
+   const bool tdm = cmd_buffer->device->pdevice->dev_info.quirks.has_laguna_tdm;
    for (uint32_t i = 0U; i < pCopyImageInfo->regionCount; i++) {
-      struct pvr_volcanic_transfer_op *op =
-         pvr_volcanic_transfer_op_begin(cmd_buffer);
-      if (!op)
-         return;
-      op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE;
-      op->src_image = pCopyImageInfo->srcImage;
-      op->dst_image = pCopyImageInfo->dstImage;
-      op->image_region = pCopyImageInfo->pRegions[i];
+      const VkImageCopy2 *region = &pCopyImageInfo->pRegions[i];
+      /* A TDM job writes one array layer. 3D images keep one op. */
+      const uint32_t layers =
+         tdm && src->vk.image_type != VK_IMAGE_TYPE_3D &&
+               dst->vk.image_type != VK_IMAGE_TYPE_3D
+            ? vk_image_subresource_layer_count(&src->vk,
+                                               &region->srcSubresource)
+            : 1U;
+      for (uint32_t layer = 0U; layer < layers; layer++) {
+         struct pvr_volcanic_transfer_op *op =
+            pvr_volcanic_transfer_op_begin(cmd_buffer);
+         if (!op)
+            return;
+         op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE;
+         op->src_image = pCopyImageInfo->srcImage;
+         op->dst_image = pCopyImageInfo->dstImage;
+         op->image_region = *region;
+         if (!tdm)
+            continue;
+
+         if (layers > 1U) {
+            op->image_region.srcSubresource.baseArrayLayer += layer;
+            op->image_region.srcSubresource.layerCount = 1U;
+            op->image_region.dstSubresource.baseArrayLayer += layer;
+            op->image_region.dstSubresource.layerCount = 1U;
+         }
+         op->tdm = pvr_volcanic_tdm_record_image_to_image(
+            cmd_buffer, src, dst, &op->image_region, &op->tdm_kick);
+         if (cmd_buffer->status != VK_SUCCESS)
+            return;
+      }
    }
 }
 
@@ -133,27 +186,11 @@ void PVR_PER_ARCH(CmdCopyBufferToImage2)(
          if (!tdm)
             continue;
 
-         VkBufferImageCopy2 *layer_region = &op->buffer_image_region;
-         const VkFormat format =
-            vk_format_get_aspect_format(image->vk.format,
-                                        region->imageSubresource.aspectMask);
-         const uint64_t row_blocks =
-            DIV_ROUND_UP(region->bufferRowLength ? region->bufferRowLength
-                                                 : region->imageExtent.width,
-                         vk_format_get_blockwidth(format));
-         const uint64_t image_rows =
-            DIV_ROUND_UP(region->bufferImageHeight ? region->bufferImageHeight
-                                                   : region->imageExtent.height,
-                         vk_format_get_blockheight(format));
-         layer_region->bufferOffset +=
-            layer * row_blocks * image_rows * vk_format_get_blocksize(format);
-         layer_region->imageSubresource.baseArrayLayer += layer;
-         layer_region->imageSubresource.layerCount = 1U;
-         op->tdm = pvr_volcanic_tdm_record_buffer_to_image(cmd_buffer,
-                                                           buffer,
-                                                           image,
-                                                           layer_region,
-                                                           &op->tdm_kick);
+         buffer_image_region_layer(image, region, layer,
+                                   &op->buffer_image_region);
+         op->tdm = pvr_volcanic_tdm_record_buffer_to_image(
+            cmd_buffer, buffer, image, &op->buffer_image_region,
+            &op->tdm_kick);
          if (cmd_buffer->status != VK_SUCCESS)
             return;
       }
@@ -167,15 +204,35 @@ void PVR_PER_ARCH(CmdCopyImageToBuffer2)(
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    if (!pCopyImageToBufferInfo || pCopyImageToBufferInfo->regionCount == 0U)
       return;
+   VK_FROM_HANDLE(pvr_image, image, pCopyImageToBufferInfo->srcImage);
+   VK_FROM_HANDLE(pvr_buffer, buffer, pCopyImageToBufferInfo->dstBuffer);
+   const bool tdm = cmd_buffer->device->pdevice->dev_info.quirks.has_laguna_tdm;
    for (uint32_t i = 0U; i < pCopyImageToBufferInfo->regionCount; i++) {
-      struct pvr_volcanic_transfer_op *op =
-         pvr_volcanic_transfer_op_begin(cmd_buffer);
-      if (!op)
-         return;
-      op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER;
-      op->src_image = pCopyImageToBufferInfo->srcImage;
-      op->dst_buffer = pCopyImageToBufferInfo->dstBuffer;
-      op->buffer_image_region = pCopyImageToBufferInfo->pRegions[i];
+      const VkBufferImageCopy2 *region = &pCopyImageToBufferInfo->pRegions[i];
+      const uint32_t layers =
+         tdm ? vk_image_subresource_layer_count(&image->vk,
+                                                &region->imageSubresource)
+             : 1U;
+      for (uint32_t layer = 0U; layer < layers; layer++) {
+         struct pvr_volcanic_transfer_op *op =
+            pvr_volcanic_transfer_op_begin(cmd_buffer);
+         if (!op)
+            return;
+         op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER;
+         op->src_image = pCopyImageToBufferInfo->srcImage;
+         op->dst_buffer = pCopyImageToBufferInfo->dstBuffer;
+         op->buffer_image_region = *region;
+         if (!tdm)
+            continue;
+
+         buffer_image_region_layer(image, region, layer,
+                                   &op->buffer_image_region);
+         op->tdm = pvr_volcanic_tdm_record_image_to_buffer(
+            cmd_buffer, image, buffer, &op->buffer_image_region,
+            &op->tdm_kick);
+         if (cmd_buffer->status != VK_SUCCESS)
+            return;
+      }
    }
 }
 

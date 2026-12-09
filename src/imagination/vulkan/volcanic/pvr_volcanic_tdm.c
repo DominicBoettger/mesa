@@ -357,6 +357,27 @@ static bool pvr_tdm_build_stream(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return true;
 }
 
+/* One copy job: fetch through the given source texture state at each
+ * destination pixel of [x0, x1) x [y0, y1), write through the PBE.
+ */
+static bool pvr_tdm_record_copy(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                const uint64_t image_words[4],
+                                uint32_t bytes,
+                                const struct pvr_volcanic_pbe_info *pbe_info,
+                                uint32_t x0,
+                                uint32_t y0,
+                                uint32_t x1,
+                                uint32_t y1,
+                                struct pvr_volcanic_tdm_kick *kick)
+{
+   uint32_t draw_pds_words[5];
+   if (!pvr_tdm_build_pixel(cmd_buffer, image_words, bytes, draw_pds_words))
+      return false;
+
+   return pvr_tdm_build_stream(cmd_buffer, pbe_info, bytes, draw_pds_words,
+                               x0, y0, x1, y1, kick);
+}
+
 bool pvr_volcanic_tdm_record_buffer_to_image(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    const struct pvr_buffer *buffer,
@@ -456,19 +477,203 @@ bool pvr_volcanic_tdm_record_buffer_to_image(
                                    y1,
                                    &pbe_info);
 
-   uint32_t draw_pds_words[5];
-   if (!pvr_tdm_build_pixel(cmd_buffer, image_words, bytes, draw_pds_words))
+   return pvr_tdm_record_copy(cmd_buffer, image_words, bytes, &pbe_info,
+                              x0, y0, x1, y1, kick);
+}
+
+/* Shared limits of the TDM copies: single-plane, single-sample, colour,
+ * uncompressed, a raw format for the texel size, one 2D slice.
+ */
+static bool pvr_tdm_image_supported(const struct pvr_image *image,
+                                    const VkImageSubresourceLayers *sub,
+                                    VkFormat *raw_format_out,
+                                    uint32_t *texformat_out,
+                                    uint32_t *bytes_out)
+{
+   if (sub->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || sub->layerCount != 1U ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       image->vk.image_type == VK_IMAGE_TYPE_3D ||
+       vk_format_get_plane_count(image->vk.format) != 1U ||
+       vk_format_is_compressed(image->vk.format) ||
+       vk_format_is_depth_or_stencil(image->vk.format))
       return false;
 
-   return pvr_tdm_build_stream(cmd_buffer,
-                               &pbe_info,
-                               bytes,
-                               draw_pds_words,
-                               x0,
-                               y0,
-                               x1,
-                               y1,
-                               kick);
+   *bytes_out = vk_format_get_blocksize(image->vk.format);
+   return pvr_tdm_raw_format(*bytes_out, raw_format_out, texformat_out);
+}
+
+static bool pvr_tdm_rect_in_level(const struct pvr_image *image,
+                                  uint32_t level,
+                                  VkOffset3D offset,
+                                  VkExtent3D extent)
+{
+   const uint64_t x1 = (uint64_t)offset.x + extent.width;
+   const uint64_t y1 = (uint64_t)offset.y + extent.height;
+   return offset.x >= 0 && offset.y >= 0 && offset.z == 0 &&
+          extent.depth == 1U && extent.width && extent.height &&
+          x1 <= u_minify(image->vk.extent.width, level) &&
+          y1 <= u_minify(image->vk.extent.height, level) && x1 <= 0x8000U &&
+          y1 <= 0x8000U;
+}
+
+bool pvr_volcanic_tdm_record_image_to_buffer(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_image *image,
+   const struct pvr_buffer *buffer,
+   const VkBufferImageCopy2 *region,
+   struct pvr_volcanic_tdm_kick *kick)
+{
+   const struct pvr_device *device = cmd_buffer->device;
+   const VkImageSubresourceLayers *sub = &region->imageSubresource;
+   VkFormat raw_format;
+   uint32_t texformat, bytes;
+
+   if (!device->pdevice->dev_info.quirks.has_laguna_tdm ||
+       !device->heaps.texture_state_heap ||
+       !pvr_tdm_image_supported(image, sub, &raw_format, &texformat, &bytes) ||
+       !pvr_tdm_rect_in_level(image, sub->mipLevel, region->imageOffset,
+                              region->imageExtent))
+      return false;
+
+   const uint32_t x0 = region->imageOffset.x;
+   const uint32_t y0 = region->imageOffset.y;
+   const uint32_t x1 = x0 + region->imageExtent.width;
+   const uint32_t y1 = y0 + region->imageExtent.height;
+
+   /* Destination: the buffer as a linear surface whose pixel (x, y) is the
+    * region's texel for source texel (x, y), so the TDM draws in source
+    * coordinates and the pixel shader fetches at the pixel position.
+    */
+   const uint64_t row_texels = region->bufferRowLength
+                                  ? region->bufferRowLength
+                                  : region->imageExtent.width;
+   const uint64_t origin_bytes = ((uint64_t)y0 * row_texels + x0) * bytes;
+   const uint64_t last_byte =
+      region->bufferOffset +
+      (((uint64_t)region->imageExtent.height - 1U) * row_texels +
+       region->imageExtent.width) * bytes;
+   if (row_texels > 0x8000U || last_byte > buffer->vk.size ||
+       buffer->dev_addr.addr + region->bufferOffset < origin_bytes)
+      return false;
+
+   const pvr_dev_addr_t surface_addr = PVR_DEV_ADDR(
+      buffer->dev_addr.addr + region->bufferOffset - origin_bytes);
+   if (surface_addr.addr % MIN2(bytes, 16U))
+      return false;
+
+   uint64_t image_words[4];
+   pvr_volcanic_image_subresource_tex_words(image,
+                                            texformat,
+                                            sub->mipLevel,
+                                            sub->baseArrayLayer,
+                                            image_words);
+
+   struct pvr_volcanic_pbe_info pbe_info = { 0 };
+   pvr_volcanic_pbe_info_for_buffer(surface_addr,
+                                    raw_format,
+                                    (uint32_t)row_texels,
+                                    x0,
+                                    y0,
+                                    x1,
+                                    y1,
+                                    &pbe_info);
+
+   return pvr_tdm_record_copy(cmd_buffer, image_words, bytes, &pbe_info,
+                              x0, y0, x1, y1, kick);
+}
+
+bool pvr_volcanic_tdm_record_image_to_image(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_image *src,
+   const struct pvr_image *dst,
+   const VkImageCopy2 *region,
+   struct pvr_volcanic_tdm_kick *kick)
+{
+   const struct pvr_device *device = cmd_buffer->device;
+   VkFormat src_raw, dst_raw;
+   uint32_t src_texformat, dst_texformat, src_bytes, dst_bytes;
+
+   if (!device->pdevice->dev_info.quirks.has_laguna_tdm ||
+       !device->heaps.texture_state_heap ||
+       !pvr_tdm_image_supported(src, &region->srcSubresource, &src_raw,
+                                &src_texformat, &src_bytes) ||
+       !pvr_tdm_image_supported(dst, &region->dstSubresource, &dst_raw,
+                                &dst_texformat, &dst_bytes) ||
+       src_bytes != dst_bytes ||
+       !pvr_tdm_rect_in_level(src, region->srcSubresource.mipLevel,
+                              region->srcOffset, region->extent) ||
+       !pvr_tdm_rect_in_level(dst, region->dstSubresource.mipLevel,
+                              region->dstOffset, region->extent))
+      return false;
+
+   /* The pixel shader fetches at the destination pixel position. A linear
+    * source can be based so that this is the right texel; a twiddled one
+    * needs equal offsets.
+    */
+   const int32_t dx = region->dstOffset.x - region->srcOffset.x;
+   const int32_t dy = region->dstOffset.y - region->srcOffset.y;
+   const uint32_t x0 = region->dstOffset.x;
+   const uint32_t y0 = region->dstOffset.y;
+   const uint32_t x1 = x0 + region->extent.width;
+   const uint32_t y1 = y0 + region->extent.height;
+   uint64_t image_words[4];
+
+   if (dx == 0 && dy == 0) {
+      pvr_volcanic_image_subresource_tex_words(src,
+                                               src_texformat,
+                                               region->srcSubresource.mipLevel,
+                                               region->srcSubresource.baseArrayLayer,
+                                               image_words);
+   } else if (src->memlayout == PVR_MEMLAYOUT_LINEAR) {
+      const VkImageSubresource resource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = region->srcSubresource.mipLevel,
+         .arrayLayer = region->srcSubresource.baseArrayLayer,
+      };
+      VkSubresourceLayout layout;
+      pvr_get_image_subresource_layout(src, &resource, &layout);
+      const uint64_t row_texels = layout.rowPitch / src_bytes;
+      const int64_t shift = ((int64_t)dy * (int64_t)row_texels + dx) *
+                            (int64_t)src_bytes;
+      const uint64_t base = src->dev_addr.addr + layout.offset;
+      if (row_texels > 0x8000U || (shift > 0 && base < (uint64_t)shift) ||
+          (base - shift) % MIN2(src_bytes, 16U))
+         return false;
+      const struct pvr_volcanic_tex_image_info info = {
+         .width = x1,
+         .height = y1,
+         .depth = 1U,
+         .stride = (uint32_t)row_texels,
+         .texformat = src_texformat,
+         .textype = VOLCANIC_TEXSTATE_TEXTYPE_STRIDE,
+         .num_mip_levels = 1U,
+         .texaddr = PVR_DEV_ADDR(base - shift),
+      };
+      pvr_volcanic_pack_tex_stride_image_words(&info, image_words);
+   } else {
+      return false;
+   }
+
+   struct pvr_volcanic_pbe_info pbe_info = { 0 };
+   pvr_volcanic_pbe_info_for_image(
+      dst,
+      dst_raw,
+      VK_IMAGE_ASPECT_COLOR_BIT,
+      region->dstSubresource.mipLevel,
+      region->dstSubresource.baseArrayLayer,
+      (VkExtent3D){ u_minify(dst->vk.extent.width,
+                             region->dstSubresource.mipLevel),
+                    u_minify(dst->vk.extent.height,
+                             region->dstSubresource.mipLevel),
+                    1U },
+      x0,
+      y0,
+      x1,
+      y1,
+      &pbe_info);
+
+   return pvr_tdm_record_copy(cmd_buffer, image_words, src_bytes, &pbe_info,
+                              x0, y0, x1, y1, kick);
 }
 
 VkResult pvr_volcanic_tdm_submit(struct pvr_device *device,
