@@ -9394,6 +9394,12 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
                          pco_op_info[instr->op].str,
                          instr->index,
                          shader->stage);
+               if (getenv("PCO_VOLCANIC_DIAG_FAIL")) {
+                  printf("PCOFAIL: ");
+                  pco_print_instr(shader, instr);
+                  printf("\n");
+                  fflush(stdout);
+               }
                ok = false;
                break;
             }
