@@ -552,6 +552,30 @@ struct pco_volcanic_smp {
    uint8_t smp_off[3];
 };
 
+/* ---- ISA_TAP (0x3c, texel address, 1..2 dwords) ----
+ *
+ * Computes the 64-bit address of one texel of a storage image (dst, dst+1)
+ * from its image state and integer coordinates, and an out-of-bounds
+ * predicate (p0). The shipping compiler lowers an image store to this, a
+ * format pack and a DMA texel store (op 10).
+ */
+
+struct pco_volcanic_tap {
+   enum pco_volcanic_cc cc;
+   uint8_t sf;         /* 3-bit, as ISA_DMA */
+   uint8_t fence_wait; /* 2-bit */
+   uint8_t fence_set;  /* 3-bit */
+   bool oob_pred;      /* W1[5]: write the out-of-bounds predicate to p0 */
+   bool dim_hi;        /* W0[17]: array image, or more than two dimensions */
+   bool dim_2d;        /* W1[2]: more than one dimension */
+   bool sample_idx;    /* W1[7]: a sample index follows the coordinates */
+   bool w1_21;         /* W1[21]: not set by the shipping compiler */
+   struct pco_volcanic_reg dst;       /* 9b: TEMP/VI, address lo (hi next) */
+   struct pco_volcanic_reg coord;     /* 9b: TEMP/VI/NONE, first coordinate */
+   struct pco_volcanic_reg img_base;  /* 10b: SH/TEMP/VI/SLOT/NONE, image state */
+   struct pco_volcanic_reg img_off;   /* 11b: IMM/TEMP/VI/NONE, state offset */
+};
+
 /* ---- ISA_PSB_WR (0x2a) & ISA_PSB_RD (0x2c) ---- */
 
 struct pco_volcanic_psb_wr {
@@ -675,6 +699,12 @@ bool pco_volcanic_decode_itr(const uint32_t *words,
                              struct pco_volcanic_itr *out,
                              unsigned *len_out);
 
+unsigned pco_volcanic_encode_tap(const struct pco_volcanic_tap *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_tap(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_tap *out,
+                             unsigned *len_out);
 unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
                                  uint32_t out[4]);
 bool pco_volcanic_decode_smp(const uint32_t *words,
