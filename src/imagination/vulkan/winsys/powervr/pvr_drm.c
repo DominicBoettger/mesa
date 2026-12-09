@@ -220,6 +220,7 @@ static VkResult pvr_drm_get_fw_info(struct pvr_drm_winsys *drm_ws,
 #define PVR_LAGUNA_GEOM_SHARED_REGS 0x4c474131U
 #define PVR_LAGUNA_D24S8 0x4c474132U
 #define PVR_LAGUNA_ZLS_FORMATS 0x4c474133U
+#define PVR_LAGUNA_COLOR_ATTACHMENTS 0x4c474134U
 #define PVR_LAGUNA_MSAA 0x4c474135U
 
 static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
@@ -305,6 +306,11 @@ static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
     * fragment stream. */
    dev_info->quirks.has_laguna_msaa = dev_info->quirks.has_laguna_geom_shared_regs &&
       pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_MSAA);
+   /* Optional: PBE words for colour attachments other than zero (more
+    * than one PBE emit per tile). */
+   dev_info->quirks.has_laguna_color_attachments =
+      dev_info->quirks.has_laguna_geom_shared_regs &&
+      pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_COLOR_ATTACHMENTS);
 
 #define PVR_QUIRK_EXPAND_SET(number)  \
    dev_info->quirks.has_brn##number = \
