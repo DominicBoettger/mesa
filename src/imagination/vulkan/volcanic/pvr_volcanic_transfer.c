@@ -308,14 +308,57 @@ void pvr_volcanic_record_fill_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    size &= ~3ULL;
    if (size == 0U)
       return;
-   struct pvr_volcanic_transfer_op *op = pvr_volcanic_transfer_op_begin(cmd_buffer);
-   if (!op)
+   if (!cmd_buffer->device->pdevice->dev_info.quirks.has_laguna_tdm) {
+      struct pvr_volcanic_transfer_op *op =
+         pvr_volcanic_transfer_op_begin(cmd_buffer);
+      if (!op)
+         return;
+      op->kind = PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER;
+      op->dst_buffer = dstBuffer;
+      op->fill_offset = dstOffset;
+      op->fill_size = size;
+      op->fill_data = data;
       return;
-   op->kind = PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER;
-   op->dst_buffer = dstBuffer;
-   op->fill_offset = dstOffset;
-   op->fill_size = size;
-   op->fill_data = data;
+   }
+
+   /* One TDM job per block of full rows and one for the last, shorter row;
+    * each op still describes its part for the CPU path.
+    */
+   uint64_t dwords = size / 4U;
+   VkDeviceSize offset = dstOffset;
+   while (dwords) {
+      uint32_t width, rows;
+      if (dwords >= PVR_VOLCANIC_TDM_FILL_ROW_DWORDS) {
+         width = PVR_VOLCANIC_TDM_FILL_ROW_DWORDS;
+         rows = (uint32_t)MIN2(dwords / width, PVR_VOLCANIC_TDM_FILL_MAX_ROWS);
+      } else {
+         width = (uint32_t)dwords;
+         rows = 1U;
+      }
+      const VkDeviceSize bytes = (VkDeviceSize)width * rows * 4U;
+
+      struct pvr_volcanic_transfer_op *op =
+         pvr_volcanic_transfer_op_begin(cmd_buffer);
+      if (!op)
+         return;
+      op->kind = PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER;
+      op->dst_buffer = dstBuffer;
+      op->fill_offset = offset;
+      op->fill_size = bytes;
+      op->fill_data = data;
+      op->tdm = pvr_volcanic_tdm_record_fill_buffer(cmd_buffer,
+                                                    dst,
+                                                    offset,
+                                                    width,
+                                                    rows,
+                                                    data,
+                                                    &op->tdm_kick);
+      if (cmd_buffer->status != VK_SUCCESS)
+         return;
+
+      offset += bytes;
+      dwords -= (uint64_t)width * rows;
+   }
 }
 
 void PVR_PER_ARCH(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,

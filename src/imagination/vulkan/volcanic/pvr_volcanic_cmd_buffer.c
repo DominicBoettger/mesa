@@ -2544,7 +2544,11 @@ void PVR_PER_ARCH(CmdFillBuffer)(VkCommandBuffer commandBuffer,
 
    if (!dst_buf)
       return;
-   if (!device->compute_local_mem_spill_bo ||
+   /* As stock, fills are transfers (TDM FILL objects) when the kernel takes
+    * TDM jobs.
+    */
+   if (device->pdevice->dev_info.quirks.has_laguna_tdm ||
+       !device->compute_local_mem_spill_bo ||
        (!(dst_buf->vk.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
         !cmd_buffer->compute_pipeline)) {
       pvr_volcanic_record_fill_buffer(cmd_buffer, _dstBuffer, dstOffset, size, data);

@@ -759,6 +759,54 @@ bool pvr_volcanic_tdm_record_clear_color_image(
                                kick);
 }
 
+bool pvr_volcanic_tdm_record_fill_buffer(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_buffer *buffer,
+   VkDeviceSize offset,
+   uint32_t width,
+   uint32_t rows,
+   uint32_t data,
+   struct pvr_volcanic_tdm_kick *kick)
+{
+   const struct pvr_device *device = cmd_buffer->device;
+
+   if (!device->pdevice->dev_info.quirks.has_laguna_tdm)
+      return false;
+
+   /* As stock (IMG_vkCmdFillBuffer): the range is a linear R32_UINT
+    * surface, filled by one FILL object with the data as the pixel.
+    */
+   if (!width || !rows || width > 0x10000U || rows > 0x10000U ||
+       offset % 4U ||
+       offset + (VkDeviceSize)width * rows * 4U > buffer->vk.size)
+      return false;
+
+   struct pvr_volcanic_pbe_info pbe_info = { 0 };
+   pvr_volcanic_pbe_info_for_buffer(
+      PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset),
+      VK_FORMAT_R32_UINT,
+      width,
+      0,
+      0,
+      width,
+      rows,
+      &pbe_info);
+
+   const uint32_t fill_words[PVR_TDM_FILL_PAYLOAD_DWORDS] = { data };
+
+   return pvr_tdm_build_stream(cmd_buffer,
+                               &pbe_info,
+                               4U,
+                               PVR_TDM_FILL_HEADER,
+                               fill_words,
+                               ARRAY_SIZE(fill_words),
+                               0U,
+                               0U,
+                               width,
+                               rows,
+                               kick);
+}
+
 VkResult pvr_volcanic_tdm_submit(struct pvr_device *device,
                                  struct pvr_queue *queue,
                                  const struct pvr_volcanic_tdm_kick *kick)
