@@ -753,6 +753,26 @@ bool pvr_volcanic_tdm_record_clear_color_image(
    const VkImageSubresourceRange *range,
    struct pvr_volcanic_tdm_kick *kick);
 
+/* Record the fill of rows x width dwords at offset of a buffer as a TDM job
+ * (FILL object over the range as a linear R32_UINT surface whose rows are
+ * width dwords apart). Returns false as
+ * pvr_volcanic_tdm_record_buffer_to_image.
+ */
+bool pvr_volcanic_tdm_record_fill_buffer(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_buffer *buffer,
+   VkDeviceSize offset,
+   uint32_t width,
+   uint32_t rows,
+   uint32_t data,
+   struct pvr_volcanic_tdm_kick *kick);
+
+/* Row width of buffer fills on the TDM, in dwords; a fill is split into
+ * blocks of up to 65536 such rows and one shorter row.
+ */
+#define PVR_VOLCANIC_TDM_FILL_ROW_DWORDS 8192U
+#define PVR_VOLCANIC_TDM_FILL_MAX_ROWS 0x10000U
+
 /* The texel of a clear colour in the format's memory layout, zero padded to
  * 16 bytes. False when the format cannot be packed on the CPU.
  */
