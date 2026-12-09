@@ -219,6 +219,10 @@ static VkResult pvr_drm_get_fw_info(struct pvr_drm_winsys *drm_ws,
 /* Private Laguna stream contract ("LGA1"), outside the IMG BRN list. */
 #define PVR_LAGUNA_GEOM_SHARED_REGS 0x4c474131U
 #define PVR_LAGUNA_D24S8 0x4c474132U
+/* Transfer jobs on a transfer context are TDM commands (CMD_TRANSFER_TDM
+ * stream). Without it the driver submits no transfer jobs.
+ */
+#define PVR_LAGUNA_TDM 0x4c474136U
 
 static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
                                         struct pvr_device_info *dev_info)
@@ -295,6 +299,8 @@ static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
     * pass the supported-musthave check below. */
    dev_info->quirks.has_laguna_d24s8 = dev_info->quirks.has_laguna_geom_shared_regs &&
       pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_D24S8);
+   dev_info->quirks.has_laguna_tdm = dev_info->quirks.has_laguna_geom_shared_regs &&
+      pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_TDM);
 
 #define PVR_QUIRK_EXPAND_SET(number)  \
    dev_info->quirks.has_brn##number = \

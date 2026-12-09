@@ -414,6 +414,8 @@ struct pvr_device_quirks {
    /* Negotiated by the DRM winsys on the physical device. */
    bool has_laguna_geom_shared_regs : 1;
    bool has_laguna_d24s8 : 1;
+   /* Kernel takes transfer jobs as TDM commands (LGA6). */
+   bool has_laguna_tdm : 1;
 };
 
 #define PVR_FW_VERSION_MAJOR_SHIFT     16
