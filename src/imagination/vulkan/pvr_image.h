@@ -102,6 +102,33 @@ static inline bool pvr_image_is_sparse(const struct pvr_image *image)
    return image->sparse.run_count != 0;
 }
 
+/* PVR_DEBUG=sparse: check that the blocks a texture state (levels
+ * base_level up to num_levels, layers from texaddr) or a PBE state (clip
+ * rectangle of the surface) reaches lie in backed pages of a sparse image.
+ * The address model is derived from the state alone. Violations are
+ * logged with "pvr-sparse-check".
+ */
+void pvr_image_sparse_check_texture(const struct pvr_image *image,
+                                    pvr_dev_addr_t texaddr,
+                                    VkFormat format,
+                                    bool is_3d,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t depth,
+                                    uint32_t layers,
+                                    uint32_t base_level,
+                                    uint32_t num_levels,
+                                    bool mipmaps_present);
+void pvr_image_sparse_check_pbe(const struct pvr_image *image,
+                                pvr_dev_addr_t surface_addr,
+                                VkFormat format,
+                                uint32_t size_x_log2,
+                                uint32_t size_y_log2,
+                                uint32_t minclip_x,
+                                uint32_t maxclip_x,
+                                uint32_t minclip_y,
+                                uint32_t maxclip_y);
+
 /* Gets the first plane and asserts we only have one plane. For use in areas
  * where we never want to deal with multiplanar images.
  */

@@ -38,6 +38,9 @@ static const struct debug_named_value debug_control[] = {
      "Dump descriptor set and pipeline layouts." },
    { "info", PVR_DEBUG_INFO,
      "Display information about the driver and device." },
+   { "sparse", PVR_DEBUG_SPARSE_CHECK,
+     "Report texture and PBE state that reaches an unbacked page of a "
+     "sparse NPOT image." },
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

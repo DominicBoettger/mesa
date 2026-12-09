@@ -3154,6 +3154,17 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pbe_info.swiz_chan3 = channels[3];
    }
 
+   if (color0_iview && !pbe_info.emptytile &&
+       pbe_info.memlayout == VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D)
+      pvr_image_sparse_check_pbe(pvr_image_view_get_image(color0_iview),
+                                 pbe_info.surface_addr,
+                                 sub_cmd->color_format,
+                                 pbe_info.size_x_log2,
+                                 pbe_info.size_y_log2,
+                                 pbe_info.minclip_x,
+                                 pbe_info.maxclip_x,
+                                 pbe_info.minclip_y,
+                                 pbe_info.maxclip_y);
    pvr_volcanic_pack_pbe_state_words(&pbe_info, sub_cmd->pbe_state_words);
    pvr_volcanic_pack_pbe_reg_words(&pbe_info, sub_cmd->pbe_reg_words);
 
