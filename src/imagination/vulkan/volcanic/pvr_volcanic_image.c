@@ -150,7 +150,8 @@ static void pvr_volcanic_compose_tex_swizzle(VkFormat vk_format,
 }
 
 /* Texture state that fetches one subresource (mip level, array layer) of a
- * single-sample colour image in the given texture format. Twiddled images
+ * colour image in the given texture format; of a multisampled image every
+ * sample (the TDM resolve reads them by sample index). Twiddled images
  * keep their mip chain and select the level as base level, as an image view
  * does. With a view format, the state also carries that format's swizzle
  * and sRGB decode; without one (VK_FORMAT_UNDEFINED), it reads raw.
@@ -167,6 +168,7 @@ static void pvr_volcanic_subresource_tex_words(const struct pvr_image *image,
       .depth = 1U,
       .texformat = texformat,
       .num_mip_levels = 1U,
+      .smpcnt = pvr_volcanic_smpcnt_from_samples(image->vk.samples),
    };
 
    if (view_format != VK_FORMAT_UNDEFINED) {

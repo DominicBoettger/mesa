@@ -55,6 +55,10 @@
 #define PVR_TDM_STATE_ONE_STATE 0x4U
 #define PVR_TDM_STATE_64BPP 0x1000000U
 #define PVR_TDM_STATE_128BPP 0x2000000U
+/* Samples of the job's tiles: log2 of 2, 4 or 8 (TQ_Blit's table after
+ * TQ_SetupBlitMSAA), the PBE then downscales them at the end of tile.
+ */
+#define PVR_TDM_STATE_SAMPLES_SHIFT 27U
 #define PVR_TDM_DRAW_HEADER 0x44000000U
 #define PVR_TDM_FILL_HEADER 0x4c000000U
 #define PVR_TDM_OBJECT_LAST 0x10000000U
@@ -206,6 +210,8 @@ struct pvr_tdm_pixel_src {
    bool raw;
    bool blit;
    bool linear;
+   /* Resolve: runs once per sample and reads that sample (raw). */
+   bool resolve;
    float coeffs[4]; /* blit: u = floor(x) * [0] + [1], v = floor(y) * [2] + [3] */
 };
 
@@ -274,11 +280,14 @@ static bool pvr_tdm_build_pixel(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       return false;
 
    uint32_t usc_words[40];
+   assert(!src->resolve || (src->raw && !src->blit));
    const uint32_t usc_dwords =
-      src->blit ? pvr_volcanic_build_tdm_blit_usc(src->bytes, src->raw,
-                                                  usc_words)
-                : pvr_volcanic_build_bgnd_load_usc(src->bytes, src->raw,
-                                                   usc_words);
+      src->blit      ? pvr_volcanic_build_tdm_blit_usc(src->bytes, src->raw,
+                                                       usc_words)
+      : src->resolve ? pvr_volcanic_build_tdm_resolve_usc(src->bytes,
+                                                          usc_words)
+                     : pvr_volcanic_build_bgnd_load_usc(src->bytes, src->raw,
+                                                        usc_words);
    struct pvr_suballoc_bo *usc_bo = NULL;
    result = pvr_gpu_upload_usc(device,
                                usc_words,
@@ -289,12 +298,12 @@ static bool pvr_tdm_build_pixel(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       return false;
 
    /* Pixel kick program: DOUTU data, code at dword 8, one address. As the
-    * background program of the render path.
+    * background program of the render path; a resolve runs at sample rate.
     */
    struct pvr_volcanic_compute_pds_prog pixel_pds = { 0 };
    pvr_volcanic_emit_fragment_pds(PVR_DEV_ADDR(pvr_tdm_usc_offset(device, usc_bo)),
                                   PVR_TDM_PIXEL_TEMPS,
-                                  false,
+                                  src->resolve,
                                   &pixel_pds);
    uint32_t pixel_blob[9] = { 0 };
    memcpy(pixel_blob, pixel_pds.data, 3U * sizeof(uint32_t));
@@ -332,6 +341,7 @@ static bool pvr_tdm_build_pixel(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 static bool pvr_tdm_build_stream(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                  const struct pvr_volcanic_pbe_info *pbe_info,
                                  uint32_t bytes,
+                                 uint32_t samples,
                                  uint32_t object_header,
                                  const uint32_t *payload,
                                  uint32_t payload_dwords,
@@ -356,6 +366,8 @@ static bool pvr_tdm_build_stream(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       stream[n] |= PVR_TDM_STATE_64BPP;
    else if (bytes == 16U)
       stream[n] |= PVR_TDM_STATE_128BPP;
+   assert(util_is_power_of_two_nonzero(samples) && samples <= 8U);
+   stream[n] |= util_logbase2(samples) << PVR_TDM_STATE_SAMPLES_SHIFT;
    n++;
    memcpy(&stream[n], pbe_reg_words, sizeof(pbe_reg_words));
    n += 6U;
@@ -403,6 +415,7 @@ static bool pvr_tdm_build_stream(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 static bool pvr_tdm_record_draw(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                 const struct pvr_tdm_pixel_src *src,
                                 uint32_t bytes,
+                                uint32_t samples,
                                 const struct pvr_volcanic_pbe_info *pbe_info,
                                 uint32_t x0,
                                 uint32_t y0,
@@ -414,7 +427,7 @@ static bool pvr_tdm_record_draw(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    if (!pvr_tdm_build_pixel(cmd_buffer, src, draw_pds_words))
       return false;
 
-   return pvr_tdm_build_stream(cmd_buffer, pbe_info, bytes,
+   return pvr_tdm_build_stream(cmd_buffer, pbe_info, bytes, samples,
                                PVR_TDM_DRAW_HEADER, draw_pds_words,
                                ARRAY_SIZE(draw_pds_words),
                                x0, y0, x1, y1, kick);
@@ -435,8 +448,8 @@ static bool pvr_tdm_record_copy(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       .bytes = bytes,
       .raw = true,
    };
-   return pvr_tdm_record_draw(cmd_buffer, &src, bytes, pbe_info, x0, y0, x1,
-                              y1, kick);
+   return pvr_tdm_record_draw(cmd_buffer, &src, bytes, 1U, pbe_info, x0, y0,
+                              x1, y1, kick);
 }
 
 bool pvr_volcanic_tdm_record_buffer_to_image(
@@ -906,7 +919,7 @@ static bool pvr_tdm_record_blit(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                    y1,
                                    &pbe_info);
 
-   return pvr_tdm_record_draw(cmd_buffer, &pixel, pixel.bytes, &pbe_info,
+   return pvr_tdm_record_draw(cmd_buffer, &pixel, pixel.bytes, 1U, &pbe_info,
                               x0, y0, x1, y1, kick);
 }
 
@@ -919,6 +932,90 @@ bool pvr_volcanic_tdm_record_blit(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 {
    return pvr_tdm_record_blit(cmd_buffer, src, dst, region, filter, false,
                               kick);
+}
+
+/* vkCmdResolveImage2 region of one array layer on the TDM, as stock's
+ * TQ_SetupBlitMSAA does it for a format the PBE can average: the job's tiles
+ * have the source's sample count, the pixel shader runs once per sample and
+ * writes that sample of the source raw (the tile then holds the source
+ * texels as a render of that format would), and the end of tile writes the
+ * destination with the PBE's downscale, the average of the samples.
+ * Stock resolves the other formats in the pixel shader; that, and source
+ * and destination at different offsets, stay unsupported here.
+ */
+bool pvr_volcanic_tdm_record_resolve(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                     const struct pvr_image *src,
+                                     const struct pvr_image *dst,
+                                     const VkImageResolve2 *region,
+                                     struct pvr_volcanic_tdm_kick *kick)
+{
+   const struct pvr_device *device = cmd_buffer->device;
+   const VkImageSubresourceLayers *src_sub = &region->srcSubresource;
+   const VkImageSubresourceLayers *dst_sub = &region->dstSubresource;
+   const VkFormat format = src->vk.format;
+   VkFormat raw_format;
+   uint32_t texformat;
+   const uint32_t bytes = vk_format_get_blocksize(format);
+
+   if (!device->pdevice->dev_info.quirks.has_laguna_tdm ||
+       !device->heaps.texture_state_heap ||
+       src->vk.samples < VK_SAMPLE_COUNT_2_BIT ||
+       src->vk.samples > VK_SAMPLE_COUNT_8_BIT ||
+       dst->vk.samples != VK_SAMPLE_COUNT_1_BIT || dst->vk.format != format ||
+       src->vk.image_type != VK_IMAGE_TYPE_2D ||
+       dst->vk.image_type != VK_IMAGE_TYPE_2D ||
+       src_sub->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       dst_sub->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       src_sub->layerCount != 1U || dst_sub->layerCount != 1U ||
+       src_sub->mipLevel != 0U ||
+       vk_format_get_plane_count(format) != 1U ||
+       vk_format_is_compressed(format) ||
+       vk_format_is_depth_or_stencil(format) ||
+       !pvr_arch_format_is_pbe_downscalable(&device->pdevice->dev_info,
+                                            format) ||
+       !pvr_tdm_raw_format(bytes, &raw_format, &texformat) ||
+       region->srcOffset.x != region->dstOffset.x ||
+       region->srcOffset.y != region->dstOffset.y ||
+       !pvr_tdm_rect_in_level(src, 0U, region->srcOffset, region->extent) ||
+       !pvr_tdm_rect_in_level(dst, dst_sub->mipLevel, region->dstOffset,
+                              region->extent))
+      return false;
+
+   const uint32_t x0 = region->dstOffset.x;
+   const uint32_t y0 = region->dstOffset.y;
+   const uint32_t x1 = x0 + region->extent.width;
+   const uint32_t y1 = y0 + region->extent.height;
+
+   uint64_t image_words[4];
+   pvr_volcanic_image_subresource_tex_words(src, texformat, 0U,
+                                            src_sub->baseArrayLayer,
+                                            image_words);
+   const struct pvr_tdm_pixel_src pixel = {
+      .image_words = image_words,
+      .bytes = bytes,
+      .raw = true,
+      .resolve = true,
+   };
+
+   struct pvr_volcanic_pbe_info pbe_info = { 0 };
+   pvr_volcanic_pbe_info_for_image(
+      dst,
+      format,
+      VK_IMAGE_ASPECT_COLOR_BIT,
+      dst_sub->mipLevel,
+      dst_sub->baseArrayLayer,
+      (VkExtent3D){ u_minify(dst->vk.extent.width, dst_sub->mipLevel),
+                    u_minify(dst->vk.extent.height, dst_sub->mipLevel),
+                    1U },
+      x0,
+      y0,
+      x1,
+      y1,
+      &pbe_info);
+   pbe_info.downscale = true;
+
+   return pvr_tdm_record_draw(cmd_buffer, &pixel, bytes, src->vk.samples,
+                              &pbe_info, x0, y0, x1, y1, kick);
 }
 
 bool pvr_volcanic_tdm_record_clear_color_image(
@@ -982,6 +1079,7 @@ bool pvr_volcanic_tdm_record_clear_color_image(
    return pvr_tdm_build_stream(cmd_buffer,
                                &pbe_info,
                                bytes,
+                               1U,
                                PVR_TDM_FILL_HEADER,
                                fill_words,
                                ARRAY_SIZE(fill_words),
@@ -1030,6 +1128,7 @@ bool pvr_volcanic_tdm_record_fill_buffer(
    return pvr_tdm_build_stream(cmd_buffer,
                                &pbe_info,
                                4U,
+                               1U,
                                PVR_TDM_FILL_HEADER,
                                fill_words,
                                ARRAY_SIZE(fill_words),

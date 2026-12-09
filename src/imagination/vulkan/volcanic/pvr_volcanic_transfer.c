@@ -433,6 +433,56 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
    }
 }
 
+/* Stock resolves through RGXTQPrepare -> TQ_Blit -> TQ_SetupBlitMSAA, a TDM
+ * job per region. Here a region of a format the PBE can average, with equal
+ * source and destination offsets, is one TDM job per array layer; the rest
+ * has no path yet.
+ */
+void PVR_PER_ARCH(CmdResolveImage2)(VkCommandBuffer commandBuffer,
+                                    const VkResolveImageInfo2 *pResolveImageInfo)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pResolveImageInfo || pResolveImageInfo->regionCount == 0U)
+      return;
+   VK_FROM_HANDLE(pvr_image, src, pResolveImageInfo->srcImage);
+   VK_FROM_HANDLE(pvr_image, dst, pResolveImageInfo->dstImage);
+   for (uint32_t i = 0U; i < pResolveImageInfo->regionCount; i++) {
+      const VkImageResolve2 *region = &pResolveImageInfo->pRegions[i];
+      const uint32_t layers =
+         vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+      for (uint32_t layer = 0U; layer < layers; layer++) {
+         VkImageResolve2 one = *region;
+         one.srcSubresource.baseArrayLayer += layer;
+         one.srcSubresource.layerCount = 1U;
+         one.dstSubresource.baseArrayLayer += layer;
+         one.dstSubresource.layerCount = 1U;
+
+         struct pvr_volcanic_tdm_kick kick;
+         if (!pvr_volcanic_tdm_record_resolve(cmd_buffer, src, dst, &one,
+                                              &kick)) {
+            if (cmd_buffer->status != VK_SUCCESS)
+               return;
+            pvr_finishme("Volcanic CmdResolveImage2 without the TDM "
+                         "downscale (format %u, %u samples, offsets)",
+                         (unsigned)src->vk.format,
+                         (unsigned)src->vk.samples);
+            continue;
+         }
+
+         struct pvr_volcanic_transfer_op *op =
+            pvr_volcanic_transfer_op_begin(cmd_buffer);
+         if (!op)
+            return;
+         op->kind = PVR_VOLCANIC_TRANSFER_OP_RESOLVE_IMAGE;
+         op->src_image = pResolveImageInfo->srcImage;
+         op->dst_image = pResolveImageInfo->dstImage;
+         op->resolve_region = one;
+         op->tdm = true;
+         op->tdm_kick = kick;
+      }
+   }
+}
+
 /* ------------------------------------------------------------------ */
 /* Execution                                                           */
 /* ------------------------------------------------------------------ */
@@ -1268,6 +1318,9 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
       break;
    case PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE:
       return exec_blit(&op->blit_region, op->blit_filter, src, dst);
+   case PVR_VOLCANIC_TRANSFER_OP_RESOLVE_IMAGE:
+      /* Recorded only as a TDM job (an image source always takes it). */
+      UNREACHABLE("resolve without its TDM job");
    }
    return VK_SUCCESS;
 }
@@ -1306,6 +1359,10 @@ rango_transfer_detail(const struct pvr_volcanic_transfer_op *op)
       height = image->vk.extent.height;
       break;
    }
+   case PVR_VOLCANIC_TRANSFER_OP_RESOLVE_IMAGE:
+      width = op->resolve_region.extent.width;
+      height = op->resolve_region.extent.height;
+      break;
    }
    return ((uint64_t)width << 32) | height;
 }

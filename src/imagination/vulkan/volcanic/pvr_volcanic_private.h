@@ -469,6 +469,8 @@ enum pvr_volcanic_transfer_op_kind {
    PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER,
    PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER,
    PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE,
+   /* TDM only: no CPU path. */
+   PVR_VOLCANIC_TRANSFER_OP_RESOLVE_IMAGE,
 };
 
 
@@ -506,6 +508,7 @@ struct pvr_volcanic_transfer_op {
    void *update_data;
    VkImageBlit2 blit_region;
    VkFilter blit_filter;
+   VkImageResolve2 resolve_region;
 };
 
 struct pvr_volcanic_sub_cmd {
@@ -764,6 +767,14 @@ bool pvr_volcanic_tdm_record_blit(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                   VkFilter filter,
                                   struct pvr_volcanic_tdm_kick *kick);
 
+/* vkCmdResolveImage2 region of one array layer, resolved by the PBE's
+ * downscale. Returns false as pvr_volcanic_tdm_record_buffer_to_image.
+ */
+bool pvr_volcanic_tdm_record_resolve(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                     const struct pvr_image *src,
+                                     const struct pvr_image *dst,
+                                     const VkImageResolve2 *region,
+                                     struct pvr_volcanic_tdm_kick *kick);
 bool pvr_volcanic_tdm_record_clear_color_image(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    const struct pvr_image *image,
