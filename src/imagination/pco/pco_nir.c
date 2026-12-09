@@ -1777,12 +1777,19 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
    NIR_PASS(_, nir, pco_nir_lower_atomics, data, max_instances);
+   /* Volcanic's sample instruction has no projector: the stock compiler
+    * never sets one, and the bit Rogue's layout would suggest is the array
+    * flag on Volcanic. Divide by the projector in the shader instead.
+    */
+   const bool lower_txp =
+      ctx->dev_info && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
    NIR_PASS(_,
             nir,
             nir_lower_tex,
             &(nir_lower_tex_options){
                .lower_txd_cube_map = true,
                .lower_tg4_offsets = true,
+               .lower_txp = lower_txp ? ~0U : 0U,
             });
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
 
