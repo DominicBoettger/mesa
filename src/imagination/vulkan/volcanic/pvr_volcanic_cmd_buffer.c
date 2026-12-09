@@ -3107,8 +3107,21 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pbe_info.gamma = vk_format_is_srgb(format);
       pbe_info.gamma_reg = pbe_info.gamma ? 1U : 0U;
       pbe_info.linestride = layout.rowPitch / vk_format_get_blocksize(format);
-      pbe_info.size_x_log2 = util_logbase2_ceil(extent.width);
-      pbe_info.size_y_log2 = util_logbase2_ceil(extent.height);
+      if (img->memlayout == PVR_MEMLAYOUT_LINEAR) {
+         pbe_info.size_x_log2 = util_logbase2_ceil(extent.width);
+         pbe_info.size_y_log2 = util_logbase2_ceil(extent.height);
+      } else {
+         /* A twiddled level is laid out as the image's power-of-two extent
+          * shifted right by the level, which can exceed the power of two of
+          * the level's own extent.
+          */
+         const struct pvr_image_plane *plane = &img->planes[0];
+         const uint32_t level = color0_iview->vk.base_mip_level;
+         pbe_info.size_x_log2 =
+            util_logbase2(u_minify(plane->physical_extent.width, level));
+         pbe_info.size_y_log2 =
+            util_logbase2(u_minify(plane->physical_extent.height, level));
+      }
       pbe_info.memlayout = img->memlayout == PVR_MEMLAYOUT_LINEAR
                               ? VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE
                               : VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D;
