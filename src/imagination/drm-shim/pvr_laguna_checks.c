@@ -56,6 +56,7 @@
 #include "drm-uapi/pvr_drm.h"
 #include "util/bitscan.h"
 #include "util/macros.h"
+#include "util/u_math.h"
 #include "pvr_laguna_checks.h"
 
 #define LAGUNA_GEOM_STREAM_BYTES (44U + 3U * 4U)
@@ -173,7 +174,7 @@ enum { ZLS_F32Z, ZLS_D24S8, ZLS_U16, ZLS_EXT };
  * the shared D24S8 of the D24S8 quirk.
  */
 static int validate_zls(const uint8_t *s, const uint64_t words[3], uint32_t screen_max,
-                        bool has_zls_formats_quirk)
+                        uint32_t samples, bool has_zls_formats_quirk)
 {
    const uint64_t ctl = rd64(s, OFF_ZLSCTL);
    const uint64_t zbase = rd64(s, OFF_ZLS_BASE), sbase = rd64(s, OFF_SLS_BASE);
@@ -237,12 +238,13 @@ static int validate_zls(const uint8_t *s, const uint64_t words[3], uint32_t scre
    if (xmin > xmax || ymin > ymax || xmax > (screen_max & UINT16_MAX) || ymax > (screen_max >> 16) ||
        xmax >= pixels || ilog2_u32(ymax + 1) > height_log)
       return refuse(EINVAL, "ZLS: render rectangle outside the screen or the image");
-   if ((uint64_t)pixels * bytes_px * MAX2((uint64_t)1 << height_log, (uint64_t)ymax + 1) > stride)
+   /* The samples are part of the layer stride only (1x ZLS words). */
+   if ((uint64_t)pixels * bytes_px * MAX2((uint64_t)1 << height_log, (uint64_t)ymax + 1) * samples > stride)
       return refuse(EINVAL, "ZLS: the plane is larger than the layer stride");
    return 0;
 }
 
-static int check_geom_job(const struct drm_pvr_job *job)
+static int check_geom_job(const struct drm_pvr_job *job, const struct pvr_laguna_quirks *q)
 {
    const struct hwrt_entry *rt = hwrt_lookup(job->hwrt.set_handle);
 
@@ -250,15 +252,14 @@ static int check_geom_job(const struct drm_pvr_job *job)
       return refuse_what("geometry job", EOPNOTSUPP, "flags other than FIRST|LAST (split geometry)");
    if (!rt)
       return refuse_what("geometry job", EINVAL, "no HWRT dataset");
-   if (rt->layers != 1 || rt->samples > 1)
-      return refuse_what("geometry job", EOPNOTSUPP, "HWRT dataset with more than one layer or more than one sample (CP4A reload is 1 layer at 1x)");
+   if (rt->layers != 1 || (rt->samples > 1 && !q->multisample))
+      return refuse_what("geometry job", EOPNOTSUPP, "HWRT dataset with more than one layer, or more than one sample without LGA5");
    if (job->cmd_stream_len != LAGUNA_GEOM_STREAM_BYTES)
       return refuse_what("geometry job", EINVAL, "stream length is not 56 bytes");
    return 0;
 }
 
-static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
-                          bool has_zls_formats_quirk, bool has_color_attachments_quirk)
+static int check_frag_job(const struct drm_pvr_job *job, const struct pvr_laguna_quirks *q)
 {
    const struct hwrt_entry *rt = hwrt_lookup(job->hwrt.set_handle);
    const uint8_t *s = (const uint8_t *)(uintptr_t)job->cmd_stream;
@@ -272,9 +273,9 @@ static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
       return refuse(EINVAL, "no HWRT dataset");
 
    /* pvr_laguna_render_job_init() */
-   if (rt->layers != 1 || rt->samples > 1)
-      return refuse(EOPNOTSUPP, "HWRT dataset with more than one layer or more than one sample (CP4A reload is 1 layer at 1x)");
-   const bool d24s8 = has_d24s8_quirk && len == LAGUNA_D24S8_STREAM_BYTES;
+   if (rt->layers != 1 || (rt->samples > 1 && !q->multisample))
+      return refuse(EOPNOTSUPP, "HWRT dataset with more than one layer, or more than one sample without LGA5");
+   const bool d24s8 = q->d24s8 && len == LAGUNA_D24S8_STREAM_BYTES;
    if (len != (d24s8 ? LAGUNA_D24S8_STREAM_BYTES : LAGUNA_FRAG_STREAM_BYTES))
       return refuse(EINVAL, "stream length is neither 380 bytes nor 380 plus the D24S8 extension");
 
@@ -302,7 +303,7 @@ static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
    /* Without LGA4 the ICD's partial-render reload covers colour
     * attachment zero only, so exactly that one is taken.
     */
-   if (!has_color_attachments_quirk && (!pbe0 || pbe_rest))
+   if (!q->color_attachments && (!pbe0 || pbe_rest))
       return refuse(EOPNOTSUPP, "not exactly one colour attachment without LGA4 (PBE words of attachment 0 only)");
 
    if (rd64(s, OFF_OCLQRY) || rd32(s, OFF_VIEW_IDX))
@@ -310,7 +311,7 @@ static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
 
    if (d24s8) {
       const uint32_t screen_max = ((rt->height - 1) << 16) | (rt->width - 1);
-      int err = validate_zls(s, words, screen_max, has_zls_formats_quirk);
+      int err = validate_zls(s, words, screen_max, rt->samples, q->zls_formats);
       if (err)
          return err;
    } else if (rd64(s, OFF_ZLSCTL) || rd64(s, OFF_ZLS_BASE) || rd64(s, OFF_SLS_BASE) ||
@@ -328,6 +329,10 @@ static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
       return refuse(EOPNOTSUPP, "background or partial-render background PDS words (CP4A writes both; the SPM one needs code, data and shared registers)");
    }
 
+   /* With LGA5 the stream's ISP AA mode is the dataset's log2 samples. */
+   if (q->multisample && rd32(s, OFF_ISP_AA) != util_logbase2(rt->samples))
+      return refuse(EINVAL, "ISP AA mode is not log2 of the HWRT dataset's samples (LGA5)");
+
    const uint32_t width = rd32(s, OFF_XTP_PIPE_ENABLE);
    const uint32_t isp_ctl = rd32(s, OFF_ISP_CTL);
    const uint32_t tiles = isp_ctl >> 16, mode = isp_ctl & 0xffff;
@@ -340,15 +345,13 @@ static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
    return 0;
 }
 
-int pvr_laguna_check_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
-                         bool has_zls_formats_quirk, bool has_color_attachments_quirk)
+int pvr_laguna_check_job(const struct drm_pvr_job *job, const struct pvr_laguna_quirks *q)
 {
    switch (job->type) {
    case DRM_PVR_JOB_TYPE_GEOMETRY:
-      return check_geom_job(job);
+      return check_geom_job(job, q);
    case DRM_PVR_JOB_TYPE_FRAGMENT:
-      return check_frag_job(job, has_d24s8_quirk, has_zls_formats_quirk,
-                            has_color_attachments_quirk);
+      return check_frag_job(job, q);
    default:
       return 0;
    }

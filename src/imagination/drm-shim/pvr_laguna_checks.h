@@ -15,8 +15,15 @@
  */
 int pvr_laguna_hwrt_create(const struct drm_pvr_ioctl_create_hwrt_dataset_args *args, uint32_t *handle_out);
 
+/* The optional Laguna UAPI quirks the shim reports (LGA2..LGA5). */
+struct pvr_laguna_quirks {
+   bool d24s8;             /* LGA2 0x4c474132 */
+   bool zls_formats;       /* LGA3 0x4c474133 */
+   bool color_attachments; /* LGA4 0x4c474134 */
+   bool multisample;       /* LGA5 0x4c474135 */
+};
+
 /* 0, or the negative errno the Laguna kernel returns for this render job. */
-int pvr_laguna_check_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
-                         bool has_zls_formats_quirk, bool has_color_attachments_quirk);
+int pvr_laguna_check_job(const struct drm_pvr_job *job, const struct pvr_laguna_quirks *q);
 
 #endif
