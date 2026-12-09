@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include "drm-shim/drm_shim.h"
 #include "drm-uapi/pvr_drm.h"
 #include "hwdef/rogue_hw_utils.h"
+#include "pvr_laguna_checks.h"
 #include "util/macros.h"
 #include "util/u_debug.h"
 
@@ -21,6 +23,12 @@ static struct pvr_device_info device_info;
 static bool musthave_quirks = false;
 static unsigned num_quirks = 0;
 static uint32_t *quirks = NULL;
+
+/* The shim poses as Laguna: refuse what that kernel refuses. */
+#define PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS 0x4c474131U
+#define PVR_LAGUNA_QUIRK_D24S8 0x4c474132U
+static bool laguna = false;
+static bool laguna_d24s8 = false;
 
 static unsigned num_enhancements = 0;
 static uint32_t *enhancements = NULL;
@@ -492,6 +500,51 @@ pvr_ioctl_get_bo_mmap_offset(int fd, UNUSED unsigned long request, void *arg)
    return 0;
 }
 
+/* Like the kernel: -1 and errno. */
+static int ioctl_error(int err)
+{
+   errno = -err;
+   return -1;
+}
+
+static int
+pvr_ioctl_create_hwrt_dataset(UNUSED int fd, UNUSED unsigned long request, void *arg)
+{
+   struct drm_pvr_ioctl_create_hwrt_dataset_args *args = arg;
+   uint32_t handle = 0;
+   int err;
+
+   if (!laguna)
+      return 0;
+
+   err = pvr_laguna_hwrt_create(args, &handle);
+   if (err)
+      return ioctl_error(err);
+   args->handle = handle;
+   return 0;
+}
+
+static int
+pvr_ioctl_submit_jobs(UNUSED int fd, UNUSED unsigned long request, void *arg)
+{
+   const struct drm_pvr_ioctl_submit_jobs_args *args = arg;
+   const uint8_t *jobs = (const uint8_t *)(uintptr_t)args->jobs.array;
+
+   if (!laguna)
+      return 0;
+
+   /* One refused job fails the whole submit, as in pvr_submit_jobs(). */
+   for (uint32_t i = 0; i < args->jobs.count; i++) {
+      struct drm_pvr_job job = { 0 };
+
+      memcpy(&job, jobs + (size_t)i * args->jobs.stride, MIN2(args->jobs.stride, sizeof(job)));
+      int err = pvr_laguna_check_job(&job, laguna_d24s8);
+      if (err)
+         return ioctl_error(err);
+   }
+   return 0;
+}
+
 #define PVR_IOC_NR(_name) (_IOC_NR(DRM_IOCTL_PVR_##_name) - DRM_COMMAND_BASE)
 
 static ioctl_fn_t driver_ioctls[] = {
@@ -506,9 +559,9 @@ static ioctl_fn_t driver_ioctls[] = {
    [PVR_IOC_NR(DESTROY_CONTEXT)] = pvr_ioctl_noop,
    [PVR_IOC_NR(CREATE_FREE_LIST)] = pvr_ioctl_noop,
    [PVR_IOC_NR(DESTROY_FREE_LIST)] = pvr_ioctl_noop,
-   [PVR_IOC_NR(CREATE_HWRT_DATASET)] = pvr_ioctl_noop,
+   [PVR_IOC_NR(CREATE_HWRT_DATASET)] = pvr_ioctl_create_hwrt_dataset,
    [PVR_IOC_NR(DESTROY_HWRT_DATASET)] = pvr_ioctl_noop,
-   [PVR_IOC_NR(SUBMIT_JOBS)] = pvr_ioctl_noop,
+   [PVR_IOC_NR(SUBMIT_JOBS)] = pvr_ioctl_submit_jobs,
 };
 
 static unsigned count_elems(const char *str, const char *delims)
@@ -589,6 +642,11 @@ static void init_overrides(void)
          memcpy(quirks, volcanic_default_quirks, sizeof(volcanic_default_quirks));
       else
          num_quirks = 0;
+   }
+
+   for (unsigned u = 0; u < num_quirks; u++) {
+      laguna |= quirks[u] == PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS;
+      laguna_d24s8 |= quirks[u] == PVR_LAGUNA_QUIRK_D24S8;
    }
 
    const char *enhancement_list =
