@@ -179,6 +179,12 @@ struct pvr_device {
 
    struct pvr_bo_store *bo_store;
 
+   /* Every pvr_bo of the device, so that vkDestroyDevice can release the
+    * ones still referenced (see pvr_bo_store_destroy()).
+    */
+   simple_mtx_t live_bos_mtx;
+   struct list_head live_bos;
+
    struct pvr_bo *robustness_buffer;
 
    struct vk_sync *presignaled_sync;
