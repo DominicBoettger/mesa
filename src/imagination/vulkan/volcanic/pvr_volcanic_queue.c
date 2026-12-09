@@ -16,6 +16,7 @@
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/volcanic_hw_utils.h"
 #include "pvr_bo.h"
+#include "pvr_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_debug.h"
 #include "pvr_device.h"
@@ -263,10 +264,28 @@ VkResult pvr_volcanic_transfer_ctx_create(
 
    ctx->device = device;
 
+   /* The TDM saves and restores its state per core in this buffer; the
+    * driver submits single-core TDM jobs.
+    */
+   if (device->pdevice->dev_info.quirks.has_laguna_tdm) {
+      result = pvr_bo_alloc(device,
+                            device->heaps.general_heap,
+                            PVR_VOLCANIC_TDM_CTX_STORE_SIZE,
+                            PVR_VOLCANIC_TDM_CTX_STORE_ALIGNMENT,
+                            0,
+                            &ctx->tdm_ctx_store_bo);
+      if (result != VK_SUCCESS) {
+         vk_free(&device->vk.alloc, ctx);
+         return result;
+      }
+   }
+
    result = device->ws->ops->transfer_ctx_create(device->ws,
                                                  &create_info,
                                                  &ctx->ws_ctx);
    if (result != VK_SUCCESS) {
+      if (ctx->tdm_ctx_store_bo)
+         pvr_bo_free(device, ctx->tdm_ctx_store_bo);
       vk_free(&device->vk.alloc, ctx);
       return result;
    }
@@ -282,6 +301,8 @@ void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx)
 
    if (ctx->ws_ctx)
       ctx->device->ws->ops->transfer_ctx_destroy(ctx->ws_ctx);
+   if (ctx->tdm_ctx_store_bo)
+      pvr_bo_free(ctx->device, ctx->tdm_ctx_store_bo);
 
    vk_free(&ctx->device->vk.alloc, ctx);
 }
@@ -1325,23 +1346,55 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
    return result;
 }
 
+/* A TDM job reads the source buffer through the GPU; a source whose data a
+ * private upload keeps in CPU memory goes the CPU path.
+ */
+static bool
+pvr_volcanic_transfer_op_uses_tdm(const struct pvr_volcanic_transfer_op *op)
+{
+   if (!op->tdm)
+      return false;
+   VK_FROM_HANDLE(pvr_buffer, buffer, op->src_buffer);
+   return !buffer || !buffer->cached_upload;
+}
+
 static VkResult pvr_volcanic_submit_transfer_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd)
 {
-   /* The previous GPU job or merged semaphore wait owns this dependency.
-    * vk_sync_wait handles DRM syncobjs that implement only wait_many.
-    */
-   if (queue->volcanic_wait_sync) {
-      RANGO_PHASE(wait, TRANSFER_WAIT, sub_cmd, -1, 0);
-      VkResult result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
-                                     VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-      rango_submit_end(&wait);
+   util_dynarray_foreach (&sub_cmd->transfer_ops,
+                          struct pvr_volcanic_transfer_op,
+                          op) {
+      VkResult result;
+
+      /* TDM jobs wait for the queue's previous work on the GPU. */
+      if (pvr_volcanic_transfer_op_uses_tdm(op)) {
+         RANGO_PHASE(tdm, TRANSFER_TDM_SUBMIT, sub_cmd, op->kind, 0);
+         result = pvr_volcanic_tdm_submit(device, queue, &op->tdm_kick);
+         rango_submit_end(&tdm);
+         if (result != VK_SUCCESS)
+            return result;
+         continue;
+      }
+
+      /* The previous GPU job or merged semaphore wait owns this dependency.
+       * vk_sync_wait handles DRM syncobjs that implement only wait_many.
+       */
+      if (queue->volcanic_wait_sync) {
+         RANGO_PHASE(wait, TRANSFER_WAIT, sub_cmd, -1, 0);
+         result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
+                               VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+         rango_submit_end(&wait);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+
+      result = pvr_volcanic_execute_transfer_op(device, sub_cmd, op);
       if (result != VK_SUCCESS)
          return result;
    }
-   return pvr_volcanic_execute_transfer_sub_cmd(device, sub_cmd);
+   return VK_SUCCESS;
 }
 
 static VkResult
