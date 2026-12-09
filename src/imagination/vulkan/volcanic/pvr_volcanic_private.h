@@ -116,6 +116,9 @@ struct pvr_volcanic_pipeline {
          uint8_t *binary_copy;
          uint32_t binary_size;
          char *nir_str;
+
+         /* Holds the cached shader while the pipeline lives. */
+         struct vk_pipeline_cache_object *cache_object;
       } compute;
       struct {
          uint32_t stage_mask;

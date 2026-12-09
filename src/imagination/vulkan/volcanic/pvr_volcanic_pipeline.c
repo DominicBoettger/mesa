@@ -1967,6 +1967,174 @@ static void pvr_volcanic_cache_hash_layout(struct mesa_blake3 *ctx,
    }
 }
 
+/* Compute pipelines in the pipeline cache: the USC binary and its shader
+ * data, as pvr_volcanic_compute_finish() takes them, plus what compilation
+ * derives from NIR. The CDM bisect modes act in pvr_volcanic_compute_finish(),
+ * after the cache, and their variables are in the key anyway.
+ */
+struct pvr_volcanic_cs_cache_derived {
+   uint32_t workgroup_size[PVR_WORKGROUP_DIMENSIONS];
+   uint32_t shared_size;
+   uint32_t nir_instr_count;
+};
+
+struct pvr_volcanic_cs_cache_entry {
+   struct vk_pipeline_cache_object base;
+   blake3_hash key;
+   struct pvr_volcanic_cs_cache_derived derived;
+   struct pvr_volcanic_cache_stage cs;
+};
+
+static const struct vk_pipeline_cache_object_ops pvr_volcanic_cs_cache_ops;
+
+static struct pvr_volcanic_cs_cache_entry *
+pvr_volcanic_cs_cache_entry_create(struct vk_device *device,
+                                   const void *key_data,
+                                   size_t key_size)
+{
+   struct pvr_volcanic_cs_cache_entry *entry;
+
+   assert(key_size == sizeof(entry->key));
+   entry = vk_zalloc(&device->alloc, sizeof(*entry), 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!entry)
+      return NULL;
+
+   memcpy(entry->key, key_data, sizeof(entry->key));
+   vk_pipeline_cache_object_init(device, &entry->base,
+                                 &pvr_volcanic_cs_cache_ops,
+                                 entry->key, sizeof(entry->key));
+   return entry;
+}
+
+static void pvr_volcanic_cs_cache_destroy(struct vk_device *device,
+                                          struct vk_pipeline_cache_object *object)
+{
+   struct pvr_volcanic_cs_cache_entry *entry =
+      container_of(object, struct pvr_volcanic_cs_cache_entry, base);
+
+   pvr_volcanic_cache_stage_fini(device, &entry->cs);
+   vk_free(&device->alloc, entry);
+}
+
+static bool pvr_volcanic_cs_cache_serialize(struct vk_pipeline_cache_object *object,
+                                            struct blob *blob)
+{
+   struct pvr_volcanic_cs_cache_entry *entry =
+      container_of(object, struct pvr_volcanic_cs_cache_entry, base);
+
+   blob_write_bytes(blob, &entry->derived, sizeof(entry->derived));
+   pvr_volcanic_cache_write_stage(blob, &entry->cs);
+   return !blob->out_of_memory;
+}
+
+static struct vk_pipeline_cache_object *
+pvr_volcanic_cs_cache_deserialize(struct vk_pipeline_cache *cache,
+                                  const void *key_data,
+                                  size_t key_size,
+                                  struct blob_reader *blob)
+{
+   struct vk_device *device = cache->base.device;
+   struct pvr_volcanic_cs_cache_entry *entry =
+      pvr_volcanic_cs_cache_entry_create(device, key_data, key_size);
+   if (!entry)
+      return NULL;
+
+   blob_copy_bytes(blob, &entry->derived, sizeof(entry->derived));
+   if (blob->overrun ||
+       !pvr_volcanic_cache_read_stage(device, blob, &entry->cs)) {
+      pvr_volcanic_cs_cache_destroy(device, &entry->base);
+      return NULL;
+   }
+   return &entry->base;
+}
+
+static const struct vk_pipeline_cache_object_ops pvr_volcanic_cs_cache_ops = {
+   .serialize = pvr_volcanic_cs_cache_serialize,
+   .deserialize = pvr_volcanic_cs_cache_deserialize,
+   .destroy = pvr_volcanic_cs_cache_destroy,
+};
+
+/* The key covers everything compute compilation reads: the shader stage
+ * with its robustness state (and robustBufferAccess, which the compile reads
+ * from the device), the pipeline layout and the flags. Device state that
+ * compilation reads (minimum vertex inputs, bisect mode, the scheduling
+ * switches) comes from PVR_* variables, which the environment hash covers;
+ * the device and driver build are in the cache's UUID.
+ */
+static void pvr_volcanic_cs_cache_key(const struct pvr_device *device,
+                                      const struct pvr_volcanic_pipeline *pipeline,
+                                      const VkComputePipelineCreateInfo *info,
+                                      blake3_hash key)
+{
+   static const char tag[] = "pvr-volcanic-compute-v1";
+   unsigned char stage_blake3[BLAKE3_OUT_LEN];
+   struct vk_pipeline_robustness_state rs;
+   struct mesa_blake3 ctx;
+
+   util_call_once(&pvr_volcanic_compiler_env_once,
+                  pvr_volcanic_hash_compiler_env);
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, pvr_volcanic_compiler_env_blake3,
+                       sizeof(pvr_volcanic_compiler_env_blake3));
+   _mesa_blake3_update(&ctx, &pipeline->pipeline_flags,
+                       sizeof(pipeline->pipeline_flags));
+   const VkBool32 robust_buffer_access =
+      device->vk.enabled_features.robustBufferAccess;
+   _mesa_blake3_update(&ctx, &robust_buffer_access, sizeof(robust_buffer_access));
+
+   vk_pipeline_robustness_state_fill(&device->vk.robustness_state, &rs,
+                                     info->pNext, info->stage.pNext);
+   vk_pipeline_hash_shader_stage(pipeline->pipeline_flags, &info->stage, &rs,
+                                 stage_blake3);
+   _mesa_blake3_update(&ctx, stage_blake3, sizeof(stage_blake3));
+
+   pvr_volcanic_cache_hash_layout(&ctx, pipeline->layout);
+   _mesa_blake3_final(&ctx, key);
+}
+
+/* Restores what compilation derives from NIR; the rest of the pipeline
+ * state comes from pvr_volcanic_compute_finish(), as after a compile.
+ */
+static void
+pvr_volcanic_cs_from_derived(struct pvr_volcanic_pipeline *pipeline,
+                             const struct pvr_volcanic_cs_cache_derived *d)
+{
+   memcpy(pipeline->compute.workgroup_size, d->workgroup_size,
+          sizeof(pipeline->compute.workgroup_size));
+   pipeline->compute.shared_size = d->shared_size;
+   pipeline->compute.nir_instr_count = d->nir_instr_count;
+}
+
+static struct pvr_volcanic_cs_cache_entry *
+pvr_volcanic_cs_cache_entry_from_compile(struct pvr_device *device,
+                                         const blake3_hash key,
+                                         const struct pvr_volcanic_pipeline *pipeline,
+                                         const void *binary,
+                                         uint32_t binary_size,
+                                         const pco_data *cs_data)
+{
+   struct pvr_volcanic_cs_cache_entry *entry =
+      pvr_volcanic_cs_cache_entry_create(&device->vk, key, sizeof(blake3_hash));
+   if (!entry)
+      return NULL;
+
+   memcpy(entry->derived.workgroup_size, pipeline->compute.workgroup_size,
+          sizeof(entry->derived.workgroup_size));
+   entry->derived.shared_size = pipeline->compute.shared_size;
+   entry->derived.nir_instr_count = pipeline->compute.nir_instr_count;
+
+   if (!pvr_volcanic_cache_stage_init(&device->vk, &entry->cs,
+                                      MESA_SHADER_COMPUTE, binary,
+                                      binary_size, cs_data)) {
+      pvr_volcanic_cs_cache_destroy(&device->vk, &entry->base);
+      return NULL;
+   }
+   return entry;
+}
+
 /* Sets a compute pipeline up from its USC binary and the final shader data,
  * whether just compiled or from the pipeline cache. The CDM bisect modes
  * replace the binary here, after the cache.
@@ -2237,9 +2405,10 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   VK_FROM_HANDLE(vk_pipeline_cache, pipeline_cache, pipelineCache);
    VkResult batch_result = VK_SUCCESS;
-
-   (void)pipelineCache;
+   struct vk_pipeline_cache *cache =
+      pipeline_cache ? pipeline_cache : device->vk.mem_cache;
 
    for (uint32_t i = 0; i < createInfoCount; i++) {
       const VkComputePipelineCreateInfo *info = &pCreateInfos[i];
@@ -2268,6 +2437,41 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
 
       pco_get_target_info(dev_info, &pipeline->target_info);
       pipeline->binary_encoded = false;
+
+      /* Pipelines that capture their NIR are always compiled. */
+      const bool capture_ir =
+         (info->flags &
+          VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0 ||
+         (pipeline->pipeline_flags &
+          VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0;
+      const bool use_cache = cache && !capture_ir;
+      blake3_hash cache_key;
+      if (use_cache) {
+         pvr_volcanic_cs_cache_key(device, pipeline, info, cache_key);
+
+         bool cache_hit;
+         struct vk_pipeline_cache_object *object =
+            vk_pipeline_cache_lookup_object(cache, cache_key, sizeof(cache_key),
+                                            &pvr_volcanic_cs_cache_ops,
+                                            &cache_hit);
+         if (object) {
+            const struct pvr_volcanic_cs_cache_entry *entry =
+               container_of(object, struct pvr_volcanic_cs_cache_entry, base);
+            pipeline->compute.cache_object = object;
+            pvr_volcanic_cs_from_derived(pipeline, &entry->derived);
+            pipeline->compute.subgroup_size = pipeline->target_info.subgroup_size;
+            pipeline->compute.max_instances =
+               volcanic_get_max_instances_per_task(dev_info);
+            result = pvr_volcanic_compute_finish(device, pAllocator, pipeline,
+                                                 entry->cs.binary,
+                                                 entry->cs.binary_size,
+                                                 &entry->cs.data);
+            if (result != VK_SUCCESS)
+               goto fail;
+            pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
+            continue;
+         }
+      }
 
       mem_ctx = ralloc_context(NULL);
       if (!mem_ctx) {
@@ -2307,10 +2511,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          volcanic_get_max_instances_per_task(dev_info);
       pipeline->compute.shared_size = nir->info.shared_size;
 
-      if (info->flags &
-             VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR ||
-          pipeline->pipeline_flags &
-             VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) {
+      if (capture_ir) {
          pipeline->compute.nir_str = nir_shader_as_str(nir, NULL);
          if (!pipeline->compute.nir_str) {
             result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -2324,6 +2525,19 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                                            pco_shader_data(shader));
       if (result != VK_SUCCESS)
          goto fail;
+
+      /* A failed insertion only costs the next creation a compile. */
+      if (use_cache) {
+         struct pvr_volcanic_cs_cache_entry *entry =
+            pvr_volcanic_cs_cache_entry_from_compile(device, cache_key, pipeline,
+                                                     pco_shader_binary_data(shader),
+                                                     pco_shader_binary_size(shader),
+                                                     pco_shader_data(shader));
+         if (entry) {
+            pipeline->compute.cache_object =
+               vk_pipeline_cache_add_object(cache, &entry->base);
+         }
+      }
 
       ralloc_free(mem_ctx);
 
@@ -3383,6 +3597,8 @@ void PVR_PER_ARCH(DestroyPipeline)(VkDevice _device,
       pvr_bo_suballoc_free(pipeline->compute.shader_bo);
       vk_free2(&device->vk.alloc, pAllocator, pipeline->compute.binary_copy);
       ralloc_free(pipeline->compute.nir_str);
+      if (pipeline->compute.cache_object)
+         vk_pipeline_cache_object_unref(&device->vk, pipeline->compute.cache_object);
    } else if (pipeline->type == PVR_PIPELINE_TYPE_GRAPHICS) {
       pvr_bo_suballoc_free(pipeline->graphics.vs_pds_primary.pvr_bo);
       pvr_bo_suballoc_free(pipeline->graphics.fs_pds_primary.pvr_bo);
