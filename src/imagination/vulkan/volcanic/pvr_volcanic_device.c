@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 
 #include "hwdef/volcanic_hw_utils.h"
@@ -23,6 +24,7 @@
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
+#include "util/log.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_cmd_enqueue_entrypoints.h"
@@ -808,6 +810,14 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_diag_queue_state(device,
                         device->diag_destroy_pending,
                         sizeof(device->diag_destroy_pending));
+   /* Work still queued here outlives the device: its memory is unmapped
+    * below while jobs may still read it. Log it with the unmaps so far.
+    */
+   if (strstr(device->diag_destroy_pending, "busy")) {
+      mesa_logw("pvr-diag: vkDestroyDevice with unfinished work (%s)",
+                device->diag_destroy_pending);
+      pvr_diag_dump_unmaps(device, "vkDestroyDevice with unfinished work");
+   }
    pvr_volcanic_queues_destroy(device);
    pvr_device_memory_finish(device);
 
