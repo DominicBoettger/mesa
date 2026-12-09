@@ -469,6 +469,40 @@ static bool copy_origin(const struct transfer_surface *s,
           range_fits(origin->z, extent.depth, s->extent.depth);
 }
 
+/* Copies n bytes; constant sizes let the compiler inline the copy. */
+static inline void copy_texel(uint8_t *dst, const uint8_t *src, unsigned n)
+{
+   switch (n) {
+   case 1: memcpy(dst, src, 1); break;
+   case 2: memcpy(dst, src, 2); break;
+   case 4: memcpy(dst, src, 4); break;
+   case 8: memcpy(dst, src, 8); break;
+   case 16: memcpy(dst, src, 16); break;
+   default: memcpy(dst, src, n); break;
+   }
+}
+
+/* Byte offsets of count blocks from origin along one axis, relative to
+ * block (0, 0) of the slice. Every layout here is separable: the linear
+ * offset is a sum over the axes, and a twiddled index ORs disjoint bits of
+ * x, y and z, so the address of (x, y) is the slice base plus an x term
+ * plus a y term. Deriving the terms from surface_ptr() keeps one
+ * definition of each layout.
+ */
+static void axis_offsets(const struct transfer_surface *s,
+                         bool y_axis,
+                         uint32_t origin,
+                         uint32_t count,
+                         uint64_t *out)
+{
+   const uint8_t *base = surface_ptr(s, 0, 0, 0, 0);
+   for (uint32_t i = 0; i < count; i++) {
+      out[i] = surface_ptr(s, 0, 0, y_axis ? origin + i : 0,
+                           y_axis ? 0 : origin + i) -
+               base;
+   }
+}
+
 static void copy_slice(const struct transfer_surface *src,
                        const struct transfer_surface *dst,
                        VkOffset3D so,
@@ -477,18 +511,52 @@ static void copy_slice(const struct transfer_surface *src,
                        uint32_t dl,
                        VkExtent3D extent)
 {
-   const uint32_t step = src->twiddled || dst->twiddled ||
-                               src->copy_bytes != src->bytes ||
-                               dst->copy_bytes != dst->bytes
-                            ? 1
-                            : extent.width;
-   for (uint32_t y = 0; y < extent.height; y++) {
-      for (uint32_t x = 0; x < extent.width; x += step) {
-         memcpy(surface_ptr(dst, dl, doff.z, doff.y + y, doff.x + x),
-                surface_ptr(src, sl, so.z, so.y + y, so.x + x),
-                (size_t)step * src->copy_bytes);
+   const unsigned n = src->copy_bytes;
+
+   if (!src->twiddled && !dst->twiddled && src->copy_bytes == src->bytes &&
+       dst->copy_bytes == dst->bytes) {
+      for (uint32_t y = 0; y < extent.height; y++) {
+         memcpy(surface_ptr(dst, dl, doff.z, doff.y + y, doff.x),
+                surface_ptr(src, sl, so.z, so.y + y, so.x),
+                (size_t)extent.width * n);
       }
+      return;
    }
+
+   /* Twiddled or one component of a packed depth/stencil texel: copy block
+    * by block, addressed through per-axis offset tables instead of a full
+    * address computation per block.
+    */
+   const size_t count = 2 * ((size_t)extent.width + extent.height);
+   uint64_t *table = malloc(count * sizeof(*table));
+   if (!table) {
+      for (uint32_t y = 0; y < extent.height; y++) {
+         for (uint32_t x = 0; x < extent.width; x++) {
+            memcpy(surface_ptr(dst, dl, doff.z, doff.y + y, doff.x + x),
+                   surface_ptr(src, sl, so.z, so.y + y, so.x + x),
+                   n);
+         }
+      }
+      return;
+   }
+
+   uint64_t *sx = table, *dx = sx + extent.width;
+   uint64_t *sy = dx + extent.width, *dy = sy + extent.height;
+   axis_offsets(src, false, so.x, extent.width, sx);
+   axis_offsets(dst, false, doff.x, extent.width, dx);
+   axis_offsets(src, true, so.y, extent.height, sy);
+   axis_offsets(dst, true, doff.y, extent.height, dy);
+
+   const uint8_t *sbase = surface_ptr(src, sl, so.z, 0, 0);
+   uint8_t *dbase = surface_ptr(dst, dl, doff.z, 0, 0);
+   for (uint32_t y = 0; y < extent.height; y++) {
+      const uint8_t *srow = sbase + sy[y];
+      uint8_t *drow = dbase + dy[y];
+      for (uint32_t x = 0; x < extent.width; x++)
+         copy_texel(drow + dx[x], srow + sx[x], n);
+   }
+
+   free(table);
 }
 
 static VkResult exec_image_copy(const VkImageCopy2 *r,
