@@ -260,6 +260,17 @@ struct pvr_device_memory {
    bool host_mapped;
    struct pvr_winsys_bo *bo;
 
+   /* The whole object mapped once into the general heap, at the first bind
+    * (see pvr_bind_memory()). Buffers and images bound to it get views of
+    * this mapping instead of a VM_MAP each.
+    */
+   simple_mtx_t vma_mtx;
+   struct pvr_winsys_vma *vma;
+   /* The whole object cannot be mapped in one piece (for example it does
+    * not fit in one 1 GiB page catalogue window); binds map their range.
+    */
+   bool vma_unavailable;
+
    /* Link in pvr_device::memory_objects. */
    struct list_head link;
    /* Allocated with the device's allocator (pAllocator was NULL). */
