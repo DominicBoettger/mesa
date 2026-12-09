@@ -1323,6 +1323,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
       return result;
 
    pvr_volcanic_signal_failed_submit(queue->device, submit);
+   pvr_diag_dump_unmaps(queue->device, "submit refused, device lost");
 
    return vk_queue_set_lost(vk_queue, "a job of this submit was refused");
 }

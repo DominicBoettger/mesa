@@ -258,6 +258,16 @@ struct pvr_device {
    struct list_head diag_views;
    uint32_t diag_lines;
    char diag_destroy_pending[64];
+   /* The last GPU unmaps, printed when a submit finds the device lost. */
+   struct {
+      int64_t time_ns;
+      uint64_t va;
+      uint64_t size;
+      uint32_t views;
+      char what;
+      char queues;
+   } diag_ring[128];
+   uint32_t diag_ring_pos;
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
@@ -288,6 +298,7 @@ struct pvr_device_memory {
 void pvr_device_memory_init(struct pvr_device *device);
 void pvr_device_memory_finish(struct pvr_device *device);
 void pvr_diag_queue_state(struct pvr_device *device, char *out, size_t size);
+void pvr_diag_dump_unmaps(struct pvr_device *device, const char *why);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
                                vk.base,

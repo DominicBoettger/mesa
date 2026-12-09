@@ -65,6 +65,7 @@
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/u_math.h"
 #include "vk_device_memory.h"
 #include "vk_extensions.h"
@@ -388,6 +389,7 @@ void pvr_device_memory_init(struct pvr_device *device)
    list_inithead(&device->memory_objects);
    list_inithead(&device->diag_views);
    device->diag_lines = 0;
+   device->diag_ring_pos = 0;
    device->diag_destroy_pending[0] = '\0';
 }
 
@@ -444,6 +446,54 @@ void pvr_diag_queue_state(struct pvr_device *device, char *out, size_t size)
    }
 }
 
+/* Record an unmap in the ring. Called with memory_mtx held. what: 'f'
+ * vkFreeMemory, 'r' reap at vkDestroyDevice, 'u' unbind of a range
+ * mapping. queues: 'b' a queue is busy, 'i' all idle, '-' not polled.
+ */
+static void pvr_diag_ring_add(struct pvr_device *device,
+                              uint64_t va,
+                              uint64_t size,
+                              uint32_t views,
+                              char what,
+                              char queues)
+{
+   const uint32_t n = ARRAY_SIZE(device->diag_ring);
+   const uint32_t i = device->diag_ring_pos++ % n;
+
+   device->diag_ring[i].time_ns = os_time_get_nano();
+   device->diag_ring[i].va = va;
+   device->diag_ring[i].size = size;
+   device->diag_ring[i].views = views;
+   device->diag_ring[i].what = what;
+   device->diag_ring[i].queues = queues;
+}
+
+void pvr_diag_dump_unmaps(struct pvr_device *device, const char *why)
+{
+   const uint32_t n = ARRAY_SIZE(device->diag_ring);
+   const int64_t now = os_time_get_nano();
+
+   simple_mtx_lock(&device->memory_mtx);
+   const uint32_t count = MIN2(device->diag_ring_pos, n);
+   mesa_logw("pvr-diag: %s: the last %u of %u GPU unmaps (age ms, what, va, "
+             "bytes, live views, queues)",
+             why,
+             count,
+             device->diag_ring_pos);
+   for (uint32_t k = 0; k < count; k++) {
+      const uint32_t i = (device->diag_ring_pos - count + k) % n;
+      mesa_logw("pvr-diag: unmap -%" PRId64 " %c 0x%" PRIx64 " %" PRIu64
+                " %u %c",
+                (now - device->diag_ring[i].time_ns) / 1000000,
+                device->diag_ring[i].what,
+                device->diag_ring[i].va,
+                device->diag_ring[i].size,
+                device->diag_ring[i].views,
+                device->diag_ring[i].queues);
+   }
+   simple_mtx_unlock(&device->memory_mtx);
+}
+
 static void pvr_diag_log_unmap(struct pvr_device *device,
                                struct pvr_device_memory *mem,
                                const char *what)
@@ -454,8 +504,22 @@ static void pvr_diag_log_unmap(struct pvr_device *device,
    if (!mem->vma)
       return;
 
+   /* At the reap the queues are gone: use their state from the start of
+    * vkDestroyDevice.
+    */
+   if (strcmp(what, "reap") == 0)
+      snprintf(queues, sizeof(queues), "%s", device->diag_destroy_pending);
+   else
+      pvr_diag_queue_state(device, queues, sizeof(queues));
+
    simple_mtx_lock(&device->memory_mtx);
    views = pvr_diag_count_views(device, mem);
+   pvr_diag_ring_add(device,
+                     mem->vma->dev_addr.addr,
+                     mem->vma->size,
+                     views,
+                     strcmp(what, "reap") == 0 ? 'r' : 'f',
+                     strstr(queues, "busy") ? 'b' : 'i');
    simple_mtx_unlock(&device->memory_mtx);
 
    /* A free with no view left is the normal case. */
@@ -465,12 +529,6 @@ static void pvr_diag_log_unmap(struct pvr_device *device,
    if (device->diag_lines >= PVR_DIAG_MAX_LINES)
       return;
    device->diag_lines++;
-
-   if (strcmp(what, "reap") == 0) {
-      snprintf(queues, sizeof(queues), "%s", device->diag_destroy_pending);
-   } else {
-      pvr_diag_queue_state(device, queues, sizeof(queues));
-   }
 
    mesa_logw("pvr-diag: %s unmaps va 0x%" PRIx64 "-0x%" PRIx64
              " (%" PRIu64 " bytes) views=%u queues=%s",
@@ -844,6 +902,10 @@ void pvr_unbind_memory(struct pvr_device *device, struct pvr_winsys_vma *vma)
       vk_free(&device->vk.alloc, view);
       return;
    }
+
+   simple_mtx_lock(&device->memory_mtx);
+   pvr_diag_ring_add(device, vma->dev_addr.addr, vma->size, 0, 'u', '-');
+   simple_mtx_unlock(&device->memory_mtx);
 
    device->ws->ops->vma_unmap(vma);
    device->ws->ops->heap_free(vma);
