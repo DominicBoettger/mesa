@@ -791,6 +791,14 @@ void pvr_GetImageSubresourceLayout2(VkDevice device,
                                     &pSubresource->imageSubresource,
                                     &pLayout->subresourceLayout);
    pLayout->subresourceLayout.offset += image->modifier_offset;
+
+   /* A VK_HOST_IMAGE_COPY_MEMCPY_BIT copy moves one subresource as it is
+    * stored in the image.
+    */
+   VkSubresourceHostMemcpySize *memcpy_size =
+      vk_find_struct(pLayout->pNext, SUBRESOURCE_HOST_MEMCPY_SIZE);
+   if (memcpy_size)
+      memcpy_size->size = pLayout->subresourceLayout.size;
 }
 
 void pvr_GetDeviceImageSubresourceLayout(
