@@ -4869,13 +4869,18 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                              pRenderingInfo->pDepthAttachment->imageView;
       const bool has_stencil = pRenderingInfo->pStencilAttachment &&
                                pRenderingInfo->pStencilAttachment->imageView;
+      /* X8D24 has no stencil aspect but packs like a shared D24S8. */
+      const bool has_x8d24 =
+         has_depth && !has_stencil &&
+         pvr_image_view_from_handle(pRenderingInfo->pDepthAttachment->imageView)
+               ->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32;
       sub_cmd->spm_color_store =
          pRenderingInfo->colorAttachmentCount == 1 && ccount == 1 &&
          pRenderingInfo->pColorAttachments[0].resolveMode == VK_RESOLVE_MODE_NONE &&
          !pRenderingInfo->viewMask &&
          ((!resuming && !suspending && !has_depth && !has_stencil) ||
           (cmd_buffer->device->pdevice->dev_info.quirks.has_laguna_d24s8 &&
-           has_depth && has_stencil));
+           ((has_depth && has_stencil) || has_x8d24)));
       sub_cmd->clear_value_count = ccount;
       unsigned pout_dwords = 0U;
       const struct pvr_image_view *color0_iview = NULL;

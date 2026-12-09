@@ -572,15 +572,24 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
 /* CP4A SetupZLSState reads physical allocation dimensions for WORD0,
  * the render rectangle for WORD1, and linear row pitch in pixels for WORD2.
  * This stream describes a shared, uncompressed, single-sample D24S8 image.
+ *
+ * X8D24 has the same 32-bit texel with the depth in the same 24 bits, so
+ * it takes the same stream. The stencil enables then move the unused X8
+ * byte along with the depth: it is loaded whenever the depth is stored
+ * and stored back unchanged. That keeps the one ZLS shape this kernel and
+ * the device have run, whose stores always carry both aspects.
  */
 static bool
 pack_d24s8(const struct pvr_volcanic_sub_cmd *sub,
            struct pvr_volcanic_kmd_frag_stream_info *frag)
 {
    const struct pvr_image_view *view = sub->depth_view;
+   const bool x8d24 = view && !sub->stencil_view &&
+                      view->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32;
    if (!sub->spm_color_store || !view ||
-       view != sub->stencil_view || sub->ds_multiview_or_resolve ||
-       view->vk.format != VK_FORMAT_D24_UNORM_S8_UINT ||
+       (!x8d24 && (view != sub->stencil_view ||
+                   view->vk.format != VK_FORMAT_D24_UNORM_S8_UINT)) ||
+       sub->ds_multiview_or_resolve ||
        view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D || view->vk.base_mip_level ||
        view->vk.layer_count != 1 || sub->rt_dataset->layers != 1 ||
        sub->samples != VK_SAMPLE_COUNT_1_BIT)
