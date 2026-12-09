@@ -2031,8 +2031,10 @@ static const struct vbit_pos smp_smpoff_bits[3] = { {2,16}, {2,24}, {2,27} };
 unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
                                  uint32_t out[4])
 {
-   /* 2D SMP supports NORMAL (3), REPLACE (1), and BIAS (0) LOD modes. */
-   assert(in->dmn == 1U &&
+   /* SMP supports 1D, 2D and 3D (0..2) and the NORMAL (3), REPLACE (1) and
+    * BIAS (0) LOD modes.
+    */
+   assert(in->dmn <= 2U &&
           (in->lodm == 3U || in->lodm == 1U || in->lodm == 0U));
 
    uint32_t im, sm, co, ds, lo;
@@ -8926,11 +8928,27 @@ imadd64_unfolded:
    }
 
    case PCO_OP_SMP: {
-      /* Volcanic ISA_SMP 2D: supports NORMAL (3), REPLACE (1), and BIAS (0)
+      /* Volcanic ISA_SMP: supports NORMAL (3), REPLACE (1), and BIAS (0)
        * LOD modes with optional nncoords / pplod / int_coords / lod_imm_zero.
+       *
+       * The dimension field holds the coordinate count minus one, as in the
+       * stock compiler: 1D, 2D and 3D take one, two and three coordinates,
+       * and a cube map is sampled as 3D with its three direction
+       * coordinates against a CUBE texture state.
        */
-      if (pco_instr_get_dim(instr) != PCO_DIM_2D) {
-         mesa_loge("pco-volcanic: BRN68994: only 2D SMP is supported");
+      uint8_t dmn;
+      switch (pco_instr_get_dim(instr)) {
+      case PCO_DIM_1D:
+         dmn = 0U;
+         break;
+      case PCO_DIM_2D:
+         dmn = 1U;
+         break;
+      case PCO_DIM_3D:
+         dmn = 2U;
+         break;
+      default:
+         mesa_loge("pco-volcanic: unsupported SMP dimension");
          return false;
       }
       if (pco_instr_get_sb_mode(instr) != PCO_SB_MODE_NONE)
@@ -9015,7 +9033,7 @@ imadd64_unfolded:
          .sf = PCO_VOLCANIC_SF_1,
          .fence_wait = 0U,
          .fence_set = 2U,
-         .dmn = 1U,
+         .dmn = dmn,
          .lodm = lodm,
          .chan = chan,
          .sb_mode = 3U,
