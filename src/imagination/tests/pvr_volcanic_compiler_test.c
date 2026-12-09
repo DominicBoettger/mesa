@@ -3315,6 +3315,21 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       assert(smp_rt[0] == smp_out[0] && smp_rt[1] == smp_out[1] &&
              smp_rt[2] == smp_out[2]);
 
+      /* 1D and 3D (also cube) samples differ from 2D only in W1[23:22],
+       * which holds the coordinate count minus one (stock DMN table 0, 1, 2).
+       */
+      for (uint8_t dmn = 0U; dmn <= 2U; dmn++) {
+         struct pco_volcanic_smp smp_dim = smp_in;
+         smp_dim.dmn = dmn;
+         uint32_t dim_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_dim, dim_out) == 3U);
+         assert(dim_out[0] == smp_out[0] && dim_out[2] == smp_out[2]);
+         assert(dim_out[1] == ((smp_out[1] & ~(3U << 22)) | ((uint32_t)dmn << 22)));
+         struct pco_volcanic_smp dim_dec;
+         assert(pco_volcanic_decode_smp(dim_out, 3U, &dim_dec, &dlen) &&
+                dlen == 3U && dim_dec.dmn == dmn);
+      }
+
       /* Packet 54: explicit-LOD REPLACE with scalar SH lod (sh4), raw 1-dw,
        * img_off[0]=1 (+0x20), plus nncoords+pplod and int_coords+lod_imm_zero.
        */
