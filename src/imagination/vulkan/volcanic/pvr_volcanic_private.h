@@ -841,6 +841,8 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
                                           uint32_t out[static 32]);
 uint32_t pvr_volcanic_build_tdm_blit_usc(unsigned bytes, bool raw,
                                          uint32_t out[static 40]);
+uint32_t pvr_volcanic_build_tdm_resolve_usc(unsigned bytes,
+                                            uint32_t out[static 32]);
 
 void pvr_volcanic_image_subresource_tex_words(const struct pvr_image *image,
                                               uint32_t texformat,

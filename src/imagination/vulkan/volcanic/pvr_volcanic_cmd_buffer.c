@@ -2840,11 +2840,64 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
 /* Pixel position of a background load or TDM pixel shader: sr27 = x, sr29 =
  * y into r0/r1 (sf=W0). Stock's TDM copy shader (TQ shader 0 of rgx.sh)
  * starts with the same instruction.
+ *
+ * A program that runs once per sample (stock's 4X SPM load program, and its
+ * TDM resolve that the PBE downscales) first forms the sample's lookup word
+ * in r2, a BIT with the 16-bit LUT 0xcccc over sc31 and sr16, and packs the
+ * position from sr28 and sr30 instead; the sample then reads r2 with its
+ * sample-index flag.
  */
-static uint32_t pvr_volcanic_emit_pixel_position(uint32_t *out, uint32_t n)
+static uint32_t pvr_volcanic_emit_pixel_position(uint32_t *out, uint32_t n,
+                                                 bool per_sample,
+                                                 uint32_t max)
 {
-   out[n++] = 0x4301e1e0U;
-   out[n++] = 0xd091a13aU;
+   if (!per_sample) {
+      assert(n + 2U <= max);
+      out[n++] = 0x4301e1e0U;
+      out[n++] = 0xd091a13aU;
+      return n;
+   }
+
+   uint32_t w[4];
+   unsigned len = pco_volcanic_encode_bit(&(struct pco_volcanic_bit){
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .sf = 2U,
+      .tst_op0 = 2U,
+      .src_sel = 2U,
+      .lut = 0xccccU,
+      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2U),
+      .dst1 = pco_vreg_none(),
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 31U),
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, 16U),
+      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+   }, w);
+   assert(len == 3U && n + len <= max);
+   memcpy(&out[n], w, len * sizeof(uint32_t));
+   n += len;
+
+   /* The per-pixel words above with sr28/sr30 as sources. The INT encoder
+    * does not model W1 bits 1 and 28 of this pack; both are set.
+    */
+   len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
+      .op = 11,
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .res_fmt = 3,
+      .dst_fmt = 4,
+      .dest_mask = true,
+      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+      .dst1 = pco_vreg(PCO_VOLCANIC_BANK_BIT_PRED_DST, 0U),
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, 28U),
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, 30U),
+      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+      .src0_fmt = 4,
+      .src1_fmt = 4,
+   }, w);
+   assert(len == 2U && n + len <= max);
+   w[1] |= (1U << 28) | (1U << 1);
+   memcpy(&out[n], w, len * sizeof(uint32_t));
+   n += len;
    return n;
 }
 
@@ -2854,6 +2907,7 @@ static uint32_t pvr_volcanic_emit_pixel_position(uint32_t *out, uint32_t n)
  */
 static uint32_t pvr_volcanic_emit_sample_output(unsigned bytes,
                                                 bool raw,
+                                                bool per_sample,
                                                 uint32_t *out,
                                                 uint32_t n,
                                                 uint32_t max)
@@ -2876,6 +2930,7 @@ static uint32_t pvr_volcanic_emit_sample_output(unsigned bytes,
       .chan = raw ? outputs - 1 : 3,
       .sb_mode = 3U,
       .fcnorm = !raw,
+      .sample_index = per_sample,
       .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
@@ -2957,8 +3012,19 @@ static uint32_t pvr_volcanic_emit_sample_output(unsigned bytes,
 uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
                                           uint32_t out[static 32])
 {
-   const uint32_t n = pvr_volcanic_emit_pixel_position(out, 0U);
-   return pvr_volcanic_emit_sample_output(bytes, raw, out, n, 32U);
+   const uint32_t n = pvr_volcanic_emit_pixel_position(out, 0U, false, 32U);
+   return pvr_volcanic_emit_sample_output(bytes, raw, false, out, n, 32U);
+}
+
+/* TDM resolve pixel shader (TQ_SetupBlitMSAA's PBE downscale): runs once per
+ * sample and reads that sample of the multisampled source raw at the pixel
+ * position; the end of tile averages the samples.
+ */
+uint32_t pvr_volcanic_build_tdm_resolve_usc(unsigned bytes,
+                                            uint32_t out[static 32])
+{
+   const uint32_t n = pvr_volcanic_emit_pixel_position(out, 0U, true, 32U);
+   return pvr_volcanic_emit_sample_output(bytes, true, true, out, n, 32U);
 }
 
 /* TDM blit pixel shader: normalized source coordinates from the pixel
@@ -2970,7 +3036,7 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
 uint32_t pvr_volcanic_build_tdm_blit_usc(unsigned bytes, bool raw,
                                          uint32_t out[static 40])
 {
-   uint32_t n = pvr_volcanic_emit_pixel_position(out, 0U);
+   uint32_t n = pvr_volcanic_emit_pixel_position(out, 0U, false, 40U);
    uint32_t w[4];
 
    for (unsigned axis = 0U; axis < 2U; axis++) {
@@ -2999,7 +3065,7 @@ uint32_t pvr_volcanic_build_tdm_blit_usc(unsigned bytes, bool raw,
       n += len;
    }
 
-   return pvr_volcanic_emit_sample_output(bytes, raw, out, n, 40U);
+   return pvr_volcanic_emit_sample_output(bytes, raw, false, out, n, 40U);
 }
 
 static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
