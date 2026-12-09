@@ -94,7 +94,9 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
          return;
       op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE;
       op->src_image = pCopyImageInfo->srcImage;
+      pvr_diag_note_image(&cmd_buffer->diag_refs, pvr_image_from_handle(pCopyImageInfo->srcImage), 's', 0);
       op->dst_image = pCopyImageInfo->dstImage;
+      pvr_diag_note_image(&cmd_buffer->diag_refs, pvr_image_from_handle(pCopyImageInfo->dstImage), 'd', 0);
       op->image_region = pCopyImageInfo->pRegions[i];
    }
 }
@@ -119,6 +121,7 @@ void PVR_PER_ARCH(CmdCopyBufferToImage2)(
       op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE;
       op->src_buffer = pCopyBufferToImageInfo->srcBuffer;
       op->dst_image = pCopyBufferToImageInfo->dstImage;
+      pvr_diag_note_image(&cmd_buffer->diag_refs, pvr_image_from_handle(pCopyBufferToImageInfo->dstImage), 'd', 0);
       op->buffer_image_region = pCopyBufferToImageInfo->pRegions[i];
    }
 }
@@ -137,6 +140,7 @@ void PVR_PER_ARCH(CmdCopyImageToBuffer2)(
          return;
       op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER;
       op->src_image = pCopyImageToBufferInfo->srcImage;
+      pvr_diag_note_image(&cmd_buffer->diag_refs, pvr_image_from_handle(pCopyImageToBufferInfo->srcImage), 's', 0);
       op->dst_buffer = pCopyImageToBufferInfo->dstBuffer;
       op->buffer_image_region = pCopyImageToBufferInfo->pRegions[i];
    }
@@ -160,6 +164,7 @@ void PVR_PER_ARCH(CmdClearColorImage)(VkCommandBuffer commandBuffer,
          return;
       op->kind = PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE;
       op->dst_image = image;
+      pvr_diag_note_image(&cmd_buffer->diag_refs, pvr_image_from_handle(image), 'd', 0);
       op->clear_color = *pClearColor;
       op->clear_range = pRanges[i];
    }
@@ -226,7 +231,9 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
          return;
       op->kind = PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE;
       op->src_image = pBlitImageInfo->srcImage;
+      pvr_diag_note_image(&cmd_buffer->diag_refs, pvr_image_from_handle(pBlitImageInfo->srcImage), 's', 0);
       op->dst_image = pBlitImageInfo->dstImage;
+      pvr_diag_note_image(&cmd_buffer->diag_refs, pvr_image_from_handle(pBlitImageInfo->dstImage), 'd', 0);
       op->blit_region = pBlitImageInfo->pRegions[i];
       op->blit_filter = pBlitImageInfo->filter;
    }

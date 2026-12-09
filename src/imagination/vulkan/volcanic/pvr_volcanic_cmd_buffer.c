@@ -33,6 +33,7 @@
 #include "util/bitscan.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/simple_mtx.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -530,6 +531,8 @@ void pvr_volcanic_cmd_buffer_reset_state(
    memset(cmd_buffer->draw.gfx_desc_sets, 0, sizeof(cmd_buffer->draw.gfx_desc_sets));
    memset(&cmd_buffer->xfb, 0, sizeof(cmd_buffer->xfb));
    util_dynarray_fini(&cmd_buffer->xfb_counter_writes);
+   util_dynarray_fini(&cmd_buffer->diag_refs);
+   cmd_buffer->diag_record_ns = 0;
    cmd_buffer->draw.index_buffer = NULL;
    cmd_buffer->draw.index_buffer_va = PVR_DEV_ADDR_INVALID;
    cmd_buffer->draw.index_buffer_size = 0U;
@@ -872,6 +875,7 @@ VkResult PVR_PER_ARCH(BeginCommandBuffer)(
 
    vk_command_buffer_begin(&cmd_buffer->vk, pBeginInfo);
    cmd_buffer->usage_flags = pBeginInfo->flags;
+   cmd_buffer->diag_record_ns = os_time_get_nano();
 
    return VK_SUCCESS;
 }
@@ -924,6 +928,9 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(
          cmd_buffer->compute_desc_sets[set_idx] = set;
       if (bind_gfx)
          cmd_buffer->draw.gfx_desc_sets[set_idx] = set;
+      if (set)
+         pvr_diag_note_set(&cmd_buffer->diag_refs, &set->diag_refs,
+                           bind_compute && !bind_gfx ? 'c' : 'g');
       if (set && set->layout && set->layout->dynamic_buffer_count) {
          unsigned count = set->layout->dynamic_buffer_count;
          assert(count <= PVR_MAX_DYNAMIC_BUFFERS);
@@ -4756,6 +4763,11 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
          sub->color_clear_mask |= BITFIELD_BIT(i);
          sub->clear_values[i] = state->clear;
       }
+      if (state->view)
+         pvr_diag_note_image(&cmd->diag_refs,
+                             pvr_image_view_get_image(state->view),
+                             (sub->color_load_mask & BITFIELD_BIT(i)) ? 'l' : 'w',
+                             0);
       state->used = true;
       if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE)
          sub->color_store_mask |= BITFIELD_BIT(i);
@@ -4768,6 +4780,11 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
       const struct pvr_volcanic_render_pass_attachment *ds = &pass->attachments[index];
       struct pvr_volcanic_attachment_state *attachment = &cmd->attachments[index];
       const bool reload = attachment->last_ds != NULL;
+      if (attachment->view)
+         pvr_diag_note_image(&cmd->diag_refs,
+                             pvr_image_view_get_image(attachment->view),
+                             'z',
+                             0);
       record_ds_attachment(sub, attachment->view, VK_IMAGE_ASPECT_DEPTH_BIT,
                            reload ? VK_ATTACHMENT_LOAD_OP_LOAD : ds->load_op,
                            ds->store_op);
@@ -4909,6 +4926,18 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             &pRenderingInfo->pColorAttachments[i];
          if (att->imageView != VK_NULL_HANDLE) {
             VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
+            pvr_diag_note_image(&cmd_buffer->diag_refs,
+                                pvr_image_view_get_image(iv),
+                                resuming || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD
+                                   ? 'l' : 'w',
+                                0);
+            if (att->resolveMode != VK_RESOLVE_MODE_NONE &&
+                att->resolveImageView != VK_NULL_HANDLE)
+               pvr_diag_note_image(&cmd_buffer->diag_refs,
+                                   pvr_image_view_get_image(
+                                      pvr_image_view_from_handle(att->resolveImageView)),
+                                   'r',
+                                   0);
             pvr_volcanic_account_pout_dwords(&pout_dwords, iv->vk.format);
             if (!attachment)
                attachment = iv;
@@ -4933,6 +4962,11 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          if (!ds[i] || !ds[i]->imageView)
             continue;
          sub_cmd->ds_multiview_or_resolve |= ds[i]->resolveMode != VK_RESOLVE_MODE_NONE;
+         pvr_diag_note_image(&cmd_buffer->diag_refs,
+                             pvr_image_view_get_image(
+                                pvr_image_view_from_handle(ds[i]->imageView)),
+                             'z',
+                             0);
          record_ds_attachment(sub_cmd, pvr_image_view_from_handle(ds[i]->imageView),
                               i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT,
                               resuming ? VK_ATTACHMENT_LOAD_OP_LOAD : ds[i]->loadOp,

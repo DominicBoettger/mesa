@@ -70,6 +70,9 @@ struct pvr_image {
 
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+
+   /* Diagnostics (R-048, 6.44): serial of the memory bound (0: none). */
+   uint64_t diag_mem_serial;
 };
 
 /* Gets the first plane and asserts we only have one plane. For use in areas

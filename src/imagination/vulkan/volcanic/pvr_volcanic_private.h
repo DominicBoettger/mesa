@@ -646,6 +646,12 @@ struct pvr_volcanic_cmd_buffer {
    /* Cached per-command-buffer GPU scratch BO for shaders with common.scratch > 0. */
    struct pvr_bo *scratch_bo;
    size_t scratch_bo_size;
+
+   /* Diagnostics (R-048, 6.44): the images this command buffer refers to
+    * (struct pvr_diag_ref), checked at submit, and when recording began.
+    */
+   struct util_dynarray diag_refs;
+   int64_t diag_record_ns;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,

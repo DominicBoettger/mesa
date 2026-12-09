@@ -330,6 +330,7 @@ static void pvr_free_descriptor_set(struct pvr_device *device,
                                     struct pvr_descriptor_set *set)
 {
    list_del(&set->link);
+   util_dynarray_fini(&set->diag_refs);
    vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
    if (set->size > 0)
       pvr_pool_free(pool, &set->dev_addr, set->size);

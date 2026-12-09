@@ -425,6 +425,7 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                                   image->alignment,
                                   &image->vma,
                                   &image->dev_addr);
+      image->diag_mem_serial = result == VK_SUCCESS ? mem->diag_serial : 0;
       if (result != VK_SUCCESS) {
          while (i--) {
             VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);

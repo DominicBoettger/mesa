@@ -69,6 +69,7 @@
 #include "util/os_misc.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
+#include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_device_memory.h"
 #include "vk_extensions.h"
@@ -316,6 +317,7 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    }
 
    mem->device_alloc = pAllocator == NULL;
+   mem->diag_serial = p_atomic_inc_return(&device->diag_mem_serial_next);
    simple_mtx_lock(&device->memory_mtx);
    list_addtail(&mem->link, &device->memory_objects);
    simple_mtx_unlock(&device->memory_mtx);
@@ -636,6 +638,150 @@ static void pvr_diag_log_unmap(struct pvr_device *device,
              queues);
 }
 
+/* Diagnostics (R-048, 6.44): remember a freed memory object, so that a
+ * later submit that still refers to an image bound to it can be logged.
+ * Nothing waits and nothing is refused: the job is submitted as before.
+ */
+static void pvr_diag_note_free(struct pvr_device *device,
+                               struct pvr_device_memory *mem)
+{
+   simple_mtx_lock(&device->memory_mtx);
+   uint32_t i = device->diag_freed_pos++ % ARRAY_SIZE(device->diag_freed);
+   device->diag_freed[i].serial = mem->diag_serial;
+   device->diag_freed[i].va = mem->vma ? mem->vma->dev_addr.addr : 0;
+   device->diag_freed[i].size = mem->bo->size;
+   device->diag_freed[i].time_ns = os_time_get_nano();
+   if (device->diag_freed_count < ARRAY_SIZE(device->diag_freed))
+      device->diag_freed_count++;
+   simple_mtx_unlock(&device->memory_mtx);
+}
+
+void pvr_diag_note_image(struct util_dynarray *refs,
+                         const struct pvr_image *image,
+                         char kind,
+                         char bind)
+{
+   if (!image || !image->diag_mem_serial)
+      return;
+
+   /* Most renders and descriptors repeat the last few images. */
+   uint32_t n = util_dynarray_num_elements(refs, struct pvr_diag_ref);
+   struct pvr_diag_ref *r = util_dynarray_begin(refs);
+   for (uint32_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+      if (r[i].serial == image->diag_mem_serial &&
+          r[i].va == image->dev_addr.addr && r[i].kind == kind &&
+          r[i].bind == bind)
+         return;
+   }
+   if (n >= 4096)
+      return;
+
+   struct pvr_diag_ref ref = {
+      .serial = image->diag_mem_serial,
+      .va = image->dev_addr.addr,
+      .kind = kind,
+      .bind = bind,
+   };
+   util_dynarray_append(refs, ref);
+}
+
+/* A descriptor set keeps one entry per image descriptor (by offset). */
+void pvr_diag_note_desc(struct util_dynarray *refs,
+                        uint32_t offset,
+                        const struct pvr_image *image)
+{
+   util_dynarray_foreach (refs, struct pvr_diag_ref, r) {
+      if (r->offset != offset)
+         continue;
+      r->serial = image ? image->diag_mem_serial : 0;
+      r->va = image ? image->dev_addr.addr : 0;
+      return;
+   }
+   if (!image || !image->diag_mem_serial ||
+       util_dynarray_num_elements(refs, struct pvr_diag_ref) >= 4096)
+      return;
+
+   struct pvr_diag_ref ref = {
+      .serial = image->diag_mem_serial,
+      .va = image->dev_addr.addr,
+      .offset = offset,
+      .kind = 't',
+   };
+   util_dynarray_append(refs, ref);
+}
+
+void pvr_diag_note_set(struct util_dynarray *refs,
+                       const struct util_dynarray *set_refs,
+                       char bind)
+{
+   util_dynarray_foreach (set_refs, struct pvr_diag_ref, r) {
+      if (!r->serial ||
+          util_dynarray_num_elements(refs, struct pvr_diag_ref) >= 4096)
+         continue;
+      struct pvr_diag_ref ref = *r;
+      ref.bind = bind;
+      util_dynarray_append(refs, ref);
+   }
+}
+
+static const char *pvr_diag_kind_name(char kind)
+{
+   switch (kind) {
+   case 'w': return "render-target";
+   case 'l': return "render-target-loaded";
+   case 'z': return "depth-stencil";
+   case 'r': return "resolve";
+   case 't': return "descriptor";
+   case 's': return "transfer-src";
+   case 'd': return "transfer-dst";
+   default: return "image";
+   }
+}
+
+/* Called at submit for each command buffer. A reference whose memory
+ * object was freed is logged once (its serial is then cleared in the
+ * command buffer's list); the job is submitted unchanged.
+ */
+void pvr_diag_check_refs(struct pvr_device *device,
+                         struct util_dynarray *refs,
+                         int64_t record_ns)
+{
+   if (!device->diag_freed_count || !refs->size)
+      return;
+
+   const int64_t now = os_time_get_nano();
+
+   simple_mtx_lock(&device->memory_mtx);
+   util_dynarray_foreach (refs, struct pvr_diag_ref, r) {
+      if (!r->serial)
+         continue;
+      for (uint32_t i = 0; i < device->diag_freed_count; i++) {
+         if (device->diag_freed[i].serial != r->serial)
+            continue;
+         if (device->diag_stale_lines < 256) {
+            device->diag_stale_lines++;
+            mesa_logw("pvr-diag: device %u stale %s%s%s va 0x%" PRIx64
+                      " memory %" PRIu64 " (0x%" PRIx64 ", %" PRIu64
+                      " bytes) freed %" PRId64 " ms ago, recorded %" PRId64
+                      " ms ago",
+                      device->diag_serial,
+                      pvr_diag_kind_name(r->kind),
+                      r->bind ? " bind=" : "",
+                      r->bind == 'c' ? "compute" : r->bind ? "graphics" : "",
+                      r->va,
+                      r->serial,
+                      device->diag_freed[i].va,
+                      device->diag_freed[i].size,
+                      (now - device->diag_freed[i].time_ns) / 1000000,
+                      record_ns ? (now - record_ns) / 1000000 : -1);
+         }
+         r->serial = 0;
+         break;
+      }
+   }
+   simple_mtx_unlock(&device->memory_mtx);
+}
+
 /* Remove the whole-object GPU mapping made at the first bind. */
 static void pvr_device_memory_unmap_all(struct pvr_device *device,
                                         struct pvr_device_memory *mem)
@@ -671,6 +817,7 @@ static void pvr_device_memory_release(struct pvr_device *device,
       device->ws->ops->buffer_unmap(mem->bo, false);
 
    pvr_diag_log_unmap(device, mem, diag_what);
+   pvr_diag_note_free(device, mem);
    pvr_device_memory_unmap_all(device, mem);
 
    /* Drops only this memory object's reference: an imported dma-buf stays

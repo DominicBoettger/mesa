@@ -111,6 +111,9 @@ static void pvr_volcanic_write_image(
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
    if (!dst)
       return;
+   pvr_diag_note_desc(&set->diag_refs,
+                      (uint32_t)(dst - (uint8_t *)set->mapping),
+                      iview ? pvr_image_view_get_image(iview) : NULL);
    if (!iview) {
       if (binding->stride > 0U)
          memset(dst, 0, binding->stride);
@@ -154,6 +157,9 @@ static void pvr_volcanic_write_combined(
          memset(dst, 0, binding->stride);
       return;
    }
+   pvr_diag_note_desc(&set->diag_refs,
+                      (uint32_t)(dst - (uint8_t *)set->mapping),
+                      iview ? pvr_image_view_get_image(iview) : NULL);
    if (iview)
       memcpy(dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE], img_sz);
    else

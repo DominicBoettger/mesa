@@ -270,6 +270,20 @@ struct pvr_device {
    uint32_t diag_ring_pos;
    uint32_t diag_serial;
    uint32_t diag_low_lines;
+   /* Diagnostics (R-048, 6.44): the serial the next VkDeviceMemory gets,
+    * the last freed memory objects (under memory_mtx) and the number of
+    * stale-reference lines logged (see pvr_diag_check_refs()).
+    */
+   uint64_t diag_mem_serial_next;
+   struct {
+      uint64_t serial;
+      uint64_t va;
+      uint64_t size;
+      int64_t time_ns;
+   } diag_freed[512];
+   uint32_t diag_freed_pos;
+   uint32_t diag_freed_count;
+   uint32_t diag_stale_lines;
    bool diag_dumped;
    bool diag_ring_closed;
 
@@ -297,7 +311,36 @@ struct pvr_device_memory {
    struct list_head link;
    /* Allocated with the device's allocator (pAllocator was NULL). */
    bool device_alloc;
+   /* Diagnostics (R-048, 6.44): this object's serial in its device. */
+   uint64_t diag_serial;
 };
+
+/* Diagnostics (R-048, 6.44): an image a command buffer or descriptor set
+ * refers to, by the serial of the memory it was bound to.
+ */
+struct pvr_diag_ref {
+   uint64_t serial;
+   uint64_t va;
+   uint32_t offset; /* descriptor sets: byte offset of the descriptor */
+   char kind;
+   char bind;
+};
+
+struct pvr_image;
+struct util_dynarray;
+void pvr_diag_note_image(struct util_dynarray *refs,
+                         const struct pvr_image *image,
+                         char kind,
+                         char bind);
+void pvr_diag_note_desc(struct util_dynarray *refs,
+                        uint32_t offset,
+                        const struct pvr_image *image);
+void pvr_diag_note_set(struct util_dynarray *refs,
+                       const struct util_dynarray *set_refs,
+                       char bind);
+void pvr_diag_check_refs(struct pvr_device *device,
+                         struct util_dynarray *refs,
+                         int64_t record_ns);
 
 void pvr_device_memory_init(struct pvr_device *device);
 void pvr_device_memory_finish(struct pvr_device *device);

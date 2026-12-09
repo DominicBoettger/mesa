@@ -15,6 +15,7 @@
 #define PVR_DESCRIPTOR_SET_H
 
 #include "util/list.h"
+#include "util/u_dynarray.h"
 #include "util/vma.h"
 
 #include "vk_descriptor_set_layout.h"
@@ -81,6 +82,9 @@ struct pvr_descriptor_set {
    unsigned size; /** Descriptor set size. */
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */
    void *mapping; /** Descriptor set CPU mapping. */
+
+   /* Diagnostics (R-048, 6.44): struct pvr_diag_ref per image descriptor. */
+   struct util_dynarray diag_refs;
 
    struct pvr_buffer_descriptor dynamic_buffers[];
 };

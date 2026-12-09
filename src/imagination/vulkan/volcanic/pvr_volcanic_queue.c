@@ -1196,6 +1196,10 @@ pvr_volcanic_driver_queue_submit_jobs(struct vk_queue *vk_queue,
                       struct pvr_volcanic_cmd_buffer,
                       vk);
 
+      /* Diagnostics (R-048, 6.44): log, do not refuse. */
+      pvr_diag_check_refs(device, &cmd_buffer->diag_refs,
+                          cmd_buffer->diag_record_ns);
+
       uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS] = { 0 };
       list_for_each_entry (struct pvr_volcanic_sub_cmd,
                            sub_cmd,
