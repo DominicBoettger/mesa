@@ -256,6 +256,14 @@ static void test_target_metadata(const struct pvr_device_info *rogue_info,
    ralloc_free(rogue_ctx);
 }
 
+static void validate_volcanic_binary_stream(const uint32_t *words,
+                                            unsigned num_dwords,
+                                            unsigned *inst_count_out,
+                                            bool *saw_dma_ld_out,
+                                            bool *saw_dma_st_out,
+                                            bool *saw_dma_atom_out,
+                                            bool *saw_sr14_out);
+
 static void test_volcanic_128wide_ballot(pco_ctx *volcanic_ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -359,24 +367,16 @@ static void test_volcanic_128wide_ballot(pco_ctx *volcanic_ctx)
    pco_process_ir(volcanic_ctx, shader);
    pco_encode_ir(volcanic_ctx, shader);
 
-   assert(pco_shader_encode_status(shader) ==
-          PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA);
-   assert(pco_shader_binary_size(shader) == 0U);
-   struct pvr_stats stats = pco_get_pvr_stats(shader);
-   assert(stats.rogue.code_size == 0U);
-   assert(stats.rogue.inst_group_count > 0U);
+   /* The ballot bit counts lower to cbs, which Volcanic encodes. */
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+   const uint32_t *words = pco_shader_binary_data(shader);
+   unsigned dw = pco_shader_binary_size(shader) / sizeof(*words);
+   assert(dw > 0U);
+   validate_volcanic_binary_stream(words, dw, NULL, NULL, NULL, NULL, NULL);
 
    ralloc_free(b.shader);
    ralloc_free(mem_ctx);
 }
-
-static void validate_volcanic_binary_stream(const uint32_t *words,
-                                            unsigned num_dwords,
-                                            unsigned *inst_count_out,
-                                            bool *saw_dma_ld_out,
-                                            bool *saw_dma_st_out,
-                                            bool *saw_dma_atom_out,
-                                            bool *saw_sr14_out);
 
 static void test_volcanic_signed_dot8(pco_ctx *ctx)
 {
@@ -418,6 +418,87 @@ static void test_volcanic_signed_dot8(pco_ctx *ctx)
       off += len;
    }
    assert(dots == 3);
+   ralloc_free(b.shader);
+}
+
+/* Bit count: a BIT_LUT16 with the counter stage enabled, the count in
+ * the second destination. The golden words were derived from the stock
+ * encoder's bit layout, independently of this encoder's tables.
+ */
+static void test_volcanic_bit_count(pco_ctx *ctx)
+{
+   const struct pco_volcanic_bit cbs = {
+      .use_lut32 = false,
+      .cc = PCO_VOLCANIC_CC_ALWAYS,
+      .sf = PCO_VOLCANIC_SF_NONE,
+      .tst_op0 = 2,
+      .src_sel = 1,
+      .cnt_en = true,
+      .cnt_op = 0,
+      .dst0 = pco_vreg_none(),
+      .dst1 = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, 1),
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 5),
+      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+   };
+   static const uint32_t golden[4] = {
+      0x02111278U, 0x20361400U, 0x04008000U, 0x00000220U,
+   };
+   uint32_t enc[4], w[4];
+   enum pco_volcanic_family fam;
+   unsigned len, dlen;
+   len = pco_volcanic_encode_bit(&cbs, enc);
+   assert(len > 0);
+   assert(pco_volcanic_unpack_words(enc, len, &fam, w, &dlen) && dlen == len);
+   assert(fam == PCO_VOLCANIC_FAM_BIT_LUT16);
+   for (unsigned i = 0; i < 4; i++)
+      assert((w[i] & PCO_VOLCANIC_PAYLOAD_MASK) == golden[i]);
+
+   struct pco_volcanic_bit dec;
+   assert(pco_volcanic_decode_bit(enc, len, &dec, &dlen) && dlen == len);
+   assert(!dec.use_lut32 && dec.cnt_en && dec.cnt_op == 0 &&
+          dec.tst_op0 == 2 && dec.src_sel == 1 && dec.lut == 0);
+   assert(dec.dst0.bank == PCO_VOLCANIC_BANK_NONE);
+   assert(dec.dst1.bank == PCO_VOLCANIC_BANK_INTERNAL && dec.dst1.index == 1);
+   assert(dec.src1.bank == PCO_VOLCANIC_BANK_TEMP && dec.src1.index == 5);
+
+   /* End to end: bitCount() of a loaded word in compute. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "volcanic_bit_count");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *base = nir_iadd_imm(&b, nir_ishl_imm(&b, lane, 2), 4096);
+   nir_def *addr = nir_vec2(&b, base, nir_imm_int(&b, 0));
+   nir_def *val = nir_load_global_2x32(&b, 1, 32, addr, .align_mul = 4);
+   nir_store_global_2x32(&b, nir_bit_count(&b, val), addr,
+                         .write_mask = 1, .align_mul = 4);
+
+   pco_data data = { 0 };
+   pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+   const uint32_t *words = pco_shader_binary_data(shader);
+   unsigned dw = pco_shader_binary_size(shader) / sizeof(*words);
+   validate_volcanic_binary_stream(words, dw, NULL, NULL, NULL, NULL, NULL);
+   unsigned counts = 0;
+   for (unsigned off = 0; off < dw;) {
+      unsigned plen = pco_volcanic_packet_len(words + off, dw - off);
+      struct pco_volcanic_bit bit;
+      if (pco_volcanic_classify_w0(words[off]) == PCO_VOLCANIC_FAM_BIT_LUT16 &&
+          pco_volcanic_decode_bit(words + off, dw - off, &bit, NULL) &&
+          bit.cnt_en) {
+         assert(bit.cnt_op == 0 && bit.tst_op0 == 2 && bit.src_sel == 1);
+         assert(bit.dst0.bank == PCO_VOLCANIC_BANK_NONE);
+         assert(bit.dst1.bank == PCO_VOLCANIC_BANK_INTERNAL);
+         assert(bit.src0.bank == PCO_VOLCANIC_BANK_SC && bit.src0.index == 0);
+         counts++;
+      }
+      off += plen;
+   }
+   assert(counts == 1);
    ralloc_free(b.shader);
 }
 
@@ -4572,13 +4653,13 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
       }
    }
 
-   /* 3. Fail-closed check: [OPEN] BIT cnt_op (bit_count -> PCO_OP_CBS) must
-    *    cleanly return PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA with 0 bytes.
+   /* 3. bit_count -> PCO_OP_CBS encodes as BIT with the counter stage
+    *    (test_volcanic_bit_count checks the words).
     */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      pco_ctx_nir_options(volcanic_ctx),
-                                                     "volcanic_fail_closed_cbs");
+                                                     "volcanic_cbs");
       b.shader->info.internal = false;
       b.shader->info.workgroup_size[0] = 128;
       b.shader->info.workgroup_size[1] = 1;
@@ -4591,8 +4672,8 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
 
       pco_data data = { 0 };
       pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
-      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA);
-      assert(pco_shader_binary_size(shader) == 0U);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      assert(pco_shader_binary_size(shader) > 0U);
       ralloc_free(b.shader);
    }
 
@@ -6642,6 +6723,7 @@ int main(void)
    assert(rogue_ctx && volcanic_ctx);
 
    test_volcanic_signed_dot8(volcanic_ctx);
+   test_volcanic_bit_count(volcanic_ctx);
    test_volcanic_128wide_ballot(volcanic_ctx);
    test_volcanic_128wide_shuffle_rotate(volcanic_ctx);
    test_volcanic_128wide_vote_and_reductions(volcanic_ctx);

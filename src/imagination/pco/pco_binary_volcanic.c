@@ -8082,6 +8082,45 @@ imadd64_unfolded:
       break;
    }
 
+   case PCO_OP_CBS: {
+      /* Bit count as the stock compiler emits it: a BIT instruction with
+       * the counter stage enabled (cnt_en, cnt_op 0 counts the set bits;
+       * 1..3 are the find-bit forms), the operand in src1 (tst_op0 2,
+       * src_sel 1), sc0 in src0, src2 and src3, and a zero LUT. The count
+       * comes out of the second destination, which only takes internal and
+       * slot registers, so it is moved to the real destination afterwards.
+       */
+      struct pco_volcanic_reg dst, src;
+      if (!vmap_ref(vc, instr->dest[0], &dst) ||
+          !vmap_ref(vc, instr->src[0], &src))
+         return false;
+      if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &src))
+         return false;
+
+      const struct pco_volcanic_reg count =
+         vemit_pick_scratch_int(src, pco_vreg_none());
+      struct pco_volcanic_bit b = {
+         .use_lut32 = false,
+         .cc = cc,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .tst_op0 = 2,
+         .src_sel = 1,
+         .cnt_en = true,
+         .cnt_op = 0,
+         .lut = 0,
+         .dst0 = pco_vreg_none(),
+         .dst1 = count,
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src1 = src,
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      };
+      if (!vemit_bit(vc, b) ||
+          !vemit_reg_copy(vc, cc, dst, count, false, false, false))
+         return false;
+      break;
+   }
+
    case PCO_OP_UBFE:
    case PCO_OP_IBFE: {
       struct pco_volcanic_reg dst, s0, s1, s2;
