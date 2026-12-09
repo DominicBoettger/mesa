@@ -379,7 +379,7 @@ pvr_volcanic_alloc_upload_aligned(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return (uint8_t *)pvr_bo_suballoc_get_map_addr(chunk->bo) + aligned_offset;
 }
 
-static bool
+bool
 pvr_volcanic_tex_state_index(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                              const struct pvr_winsys_heap *heap,
                              pvr_dev_addr_t addr,
@@ -404,7 +404,7 @@ pvr_volcanic_tex_state_index(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return true;
 }
 
-static void *
+void *
 pvr_volcanic_cmd_upload_in_heap(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                 struct pvr_winsys_heap *heap,
                                 size_t size,
@@ -456,7 +456,7 @@ pvr_volcanic_cmd_upload_in_heap(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return map;
 }
 
-static void *
+void *
 pvr_volcanic_cmd_upload(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                         size_t size,
                         uint32_t alignment,
@@ -2729,8 +2729,8 @@ static uint32_t pvr_volcanic_ta_cullmode(VkCullModeFlags cull_mode,
    return ccw ? VOLCANIC_TA_CULLMODE_CULL_CCW : VOLCANIC_TA_CULLMODE_CULL_CW;
 }
 
-static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
-                                                  uint32_t out[static 16])
+uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
+                                           uint32_t out[static 16])
 {
    uint32_t n = 0U;
    uint32_t w[4];
@@ -2833,8 +2833,8 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
    return n;
 }
 
-static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
-                                                 uint32_t out[static 32])
+uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
+                                          uint32_t out[static 32])
 {
    uint32_t n = 0U;
    uint32_t w[4];
