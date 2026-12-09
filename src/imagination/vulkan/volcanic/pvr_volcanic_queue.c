@@ -23,6 +23,8 @@
 #include "pvr_image.h"
 #include "pvr_macros.h"
 #include "util/u_math.h"
+#include "util/u_atomic.h"
+#include "vk_enum_to_str.h"
 #include "pvr_physical_device.h"
 #include "pvr_queue.h"
 #include "pvr_rt_dataset.h"
@@ -683,6 +685,44 @@ pack_ds_in_tile(const struct pvr_volcanic_sub_cmd *sub,
    return true;
 }
 
+static const char *ds_aspect_str(VkImageAspectFlags aspects)
+{
+   switch (aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+   case VK_IMAGE_ASPECT_DEPTH_BIT: return "z";
+   case VK_IMAGE_ASPECT_STENCIL_BIT: return "s";
+   case VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT: return "zs";
+   default: return "-";
+   }
+}
+
+/* A release build logs nothing for a lost device unless a debug messenger
+ * is installed. Name the first depth/stencil shape the Laguna stream
+ * cannot carry, once per device, so such a loss says what it was.
+ */
+static void
+log_ds_refusal(struct pvr_device *device, const struct pvr_volcanic_sub_cmd *sub)
+{
+   if (p_atomic_xchg(&device->volcanic_ds_refusal_logged, 1U))
+      return;
+
+   const struct pvr_image_view *view = sub->depth_view ? sub->depth_view : sub->stencil_view;
+   const struct pvr_image *image = view ? pvr_image_view_get_image(view) : NULL;
+   mesa_logw("pvr: Laguna cannot pack this depth/stencil attachment, device lost: "
+             "format=%s samples=%u colour_attachments=%u spm_colour=%u aspects=%s "
+             "load=%s store=%s resolve_or_multiview=%u view_type=%d layers=%u "
+             "base_mip=%u linear=%u shared_view=%u",
+             view ? vk_Format_to_str(view->vk.format) : "none",
+             (unsigned)sub->samples, sub->clear_value_count,
+             (unsigned)sub->spm_color_store, ds_aspect_str(sub->ds_aspects),
+             ds_aspect_str(sub->ds_load), ds_aspect_str(sub->ds_store),
+             (unsigned)sub->ds_multiview_or_resolve,
+             view ? (int)view->vk.view_type : -1,
+             view ? view->vk.layer_count : 0U,
+             view ? view->vk.base_mip_level : 0U,
+             image ? (unsigned)(image->memlayout == PVR_MEMLAYOUT_LINEAR) : 0U,
+             (unsigned)(sub->depth_view == sub->stencil_view));
+}
+
 static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -795,8 +835,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    if (dev_info->quirks.has_laguna_d24s8 && sub_cmd->ds_aspects &&
        !pack_d24s8(sub_cmd, &frag_info) &&
-       !pack_ds_in_tile(sub_cmd, &frag_info))
+       !pack_ds_in_tile(sub_cmd, &frag_info)) {
+      log_ds_refusal(device, sub_cmd);
       return vk_device_set_lost(&device->vk, "Unsupported Laguna depth/stencil attachment layout");
+   }
    submit_info.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
       dev_info,
       &frag_info,

@@ -208,6 +208,11 @@ struct pvr_device {
       struct pvr_volcanic_border_table *volcanic_border_table;
    };
 
+   /* Volcanic on Rango: set once the first depth/stencil attachment that
+    * cannot be packed has been logged.
+    */
+   uint32_t volcanic_ds_refusal_logged;
+
    /* Render target state for geometry-only kicks outside a render pass. */
    struct {
       struct pvr_rt_dataset *rt_dataset;
