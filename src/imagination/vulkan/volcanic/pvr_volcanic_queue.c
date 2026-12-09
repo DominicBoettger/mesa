@@ -569,38 +569,106 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
    return VK_SUCCESS;
 }
 
+/* The depth/stencil formats the Laguna ZLS stream carries, as CP4A
+ * SetupZLSState packs them (its IMG_PIXFMT switch and the format table
+ * DAT_00145d98: bytes per pixel, depth and stencil bits). Every format is
+ * one linear plane, D32S8 too (8 bytes per pixel). The stencil base is
+ * the image when the format has stencil, the depth base when it has
+ * depth; the other base is zero.
+ */
+struct pvr_volcanic_zls_format {
+   VkFormat vk_format;
+   uint8_t zformat;      /* ISP_ZLSCTL.zformat */
+   uint8_t bytes_px;     /* WORD2 counts pixels of this size */
+   uint8_t depth_bits;   /* 16 or 24: integer clear depth; else binary32 */
+   bool has_depth;
+   bool has_stencil;
+};
+
+static const struct pvr_volcanic_zls_format pvr_volcanic_zls_formats[] = {
+   { VK_FORMAT_D16_UNORM, 2, 2, 16, true, false },
+   { VK_FORMAT_X8_D24_UNORM_PACK32, 1, 4, 24, true, false },
+   { VK_FORMAT_D24_UNORM_S8_UINT, 1, 4, 24, true, true },
+   { VK_FORMAT_D32_SFLOAT, 0, 4, 32, true, false },
+   { VK_FORMAT_S8_UINT, 0, 1, 0, false, true },
+   { VK_FORMAT_D32_SFLOAT_S8_UINT, 3, 8, 32, true, true },
+};
+
+static const struct pvr_volcanic_zls_format *
+zls_format(VkFormat vk_format, bool all_formats)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(pvr_volcanic_zls_formats); i++) {
+      const struct pvr_volcanic_zls_format *f = &pvr_volcanic_zls_formats[i];
+      if (f->vk_format != vk_format)
+         continue;
+      /* Without the kernel's ZLS formats extension only the D24S8 word
+       * (zformat 1) is accepted. */
+      return all_formats || f->zformat == 1 ? f : NULL;
+   }
+   return NULL;
+}
+
+/* SetupZLSState: NaN and negatives map to zero, values above one to one,
+ * then the clamped binary32 value is scaled and rounded for the integer
+ * formats. The float formats take the clear depth as binary32. The
+ * products are exact in binary64.
+ */
+static uint32_t
+zls_clear_depth(const struct pvr_volcanic_zls_format *f, float depth)
+{
+   if (f->depth_bits > 24)
+      return fui(depth);
+   if (!(depth > 0.0f))
+      return 0;
+   const double scale = f->depth_bits == 16 ? 65535.0 : 16777215.0;
+   return (uint32_t)((double)MIN2(depth, 1.0f) * scale + 0.5);
+}
+
 /* CP4A SetupZLSState reads physical allocation dimensions for WORD0,
- * the render rectangle for WORD1, and linear row pitch in pixels for WORD2.
- * This stream describes a shared, uncompressed, single-sample D24S8 image.
+ * the render rectangle for WORD1, and the linear row pitch in pixels of
+ * the format for WORD2. This stream describes a shared, uncompressed,
+ * single-sample, linear image.
  *
- * X8D24 has the same 32-bit texel with the depth in the same 24 bits, so
- * it takes the same stream. The stencil enables then move the unused X8
- * byte along with the depth: it is loaded whenever the depth is stored
- * and stored back unchanged. That keeps the one ZLS shape this kernel and
- * the device have run, whose stores always carry both aspects.
+ * Without the ZLS formats extension the kernel takes only the D24S8
+ * word with both aspects' enables and one base. X8D24 then takes the
+ * D24S8 stream as before: its stencil enables move the unused X8 byte
+ * along with the depth, loaded whenever the depth is stored and stored
+ * back unchanged. With the extension every format is packed as stock
+ * packs it, enables and bases only for the aspects the format has.
  */
 static bool
-pack_d24s8(const struct pvr_volcanic_sub_cmd *sub,
-           struct pvr_volcanic_kmd_frag_stream_info *frag)
+pack_ds_zls(const struct pvr_device_info *dev_info,
+            const struct pvr_volcanic_sub_cmd *sub,
+            struct pvr_volcanic_kmd_frag_stream_info *frag)
 {
-   const struct pvr_image_view *view = sub->depth_view;
-   const bool x8d24 = view && !sub->stencil_view &&
-                      view->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32;
+   const bool all_formats = dev_info->quirks.has_laguna_zls_formats;
+   const struct pvr_image_view *view =
+      sub->depth_view ? sub->depth_view : sub->stencil_view;
    if (!sub->spm_color_store || !view ||
-       (!x8d24 && (view != sub->stencil_view ||
-                   view->vk.format != VK_FORMAT_D24_UNORM_S8_UINT)) ||
+       (sub->depth_view && sub->stencil_view && sub->depth_view != sub->stencil_view) ||
        sub->ds_multiview_or_resolve ||
        view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D || view->vk.base_mip_level ||
        view->vk.layer_count != 1 || sub->rt_dataset->layers != 1 ||
        sub->samples != VK_SAMPLE_COUNT_1_BIT)
       return false;
 
+   const struct pvr_volcanic_zls_format *f = zls_format(view->vk.format, all_formats);
+   if (!f)
+      return false;
+   /* The D24S8 stream (no extension): X8D24 alone, or D24S8 through one
+    * view for both aspects, the two shapes the device has run. */
+   if (!all_formats && f->has_stencil && view != sub->stencil_view)
+      return false;
+   if (!all_formats && !f->has_stencil && sub->stencil_view)
+      return false;
+   const bool stencil_word = f->has_stencil || !all_formats;
+
    const struct pvr_image *image = pvr_image_view_get_image(view);
    const struct pvr_image_plane *plane = pvr_single_plane_const(image);
    if (image->vk.format != view->vk.format || image->memlayout != PVR_MEMLAYOUT_LINEAR)
       return false;
    const VkImageSubresource resource = {
-      .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .aspectMask = f->has_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT,
       .arrayLayer = view->vk.base_array_layer,
    };
    VkSubresourceLayout layout;
@@ -618,27 +686,34 @@ pack_d24s8(const struct pvr_volcanic_sub_cmd *sub,
        !area->extent.width || !area->extent.height ||
        x_end > MIN2(view->vk.extent.width, UINT16_MAX) ||
        y_end > MIN2(view->vk.extent.height, UINT16_MAX) ||
-       !layout.rowPitch || layout.rowPitch % 4 || layout.rowPitch / 4 > UINT16_MAX ||
+       !layout.rowPitch || layout.rowPitch % f->bytes_px ||
+       layout.rowPitch / f->bytes_px > UINT16_MAX ||
        !layout.arrayPitch || layout.arrayPitch > UINT32_MAX)
       return false;
 
-   /* D24S8 interleaves both aspects in one image. CP4A SetupZLSState
-    * (0xa3bc4..0xa3bf4, 0xa3f48ff) never stores one aspect alone: once
-    * either is stored it stores both, and loads each aspect the pass does
-    * not clear, so the store writes back what was there. On Rango a depth
-    * store without the stencil store faulted on a write outside the image.
+   /* A format with both aspects interleaves them in one texel, so a store
+    * writes both. CP4A SetupZLSState (0xa3bc4..0xa3bf4, 0xa3f48ff) never
+    * stores one aspect alone: once either is stored it stores both, and it
+    * loads each aspect the pass does not clear, so the store writes back
+    * what was there. On Rango a depth store without the stencil store
+    * faulted on a write outside the image. A format with one aspect stores
+    * it alone; a stored aspect the pass does not clear is still loaded, so
+    * the pixels of partly covered tiles keep their contents.
     */
-   VkImageAspectFlags load = sub->ds_load;
+   const VkImageAspectFlags aspects =
+      (f->has_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+      (stencil_word ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+   VkImageAspectFlags load = sub->ds_load & aspects;
    VkImageAspectFlags store = 0;
    if (sub->ds_store) {
-      store = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      store = aspects;
       if (!sub->depth_clear)
-         load |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         load |= aspects & VK_IMAGE_ASPECT_DEPTH_BIT;
       if (!sub->stencil_clear)
-         load |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         load |= aspects & VK_IMAGE_ASPECT_STENCIL_BIT;
    }
    const struct pvr_volcanic_zls_v2_info info = {
-      .zformat = 1,
+      .zformat = f->zformat,
       .zloaden = load & VK_IMAGE_ASPECT_DEPTH_BIT,
       .sloaden = load & VK_IMAGE_ASPECT_STENCIL_BIT,
       .zstoreen = store & VK_IMAGE_ASPECT_DEPTH_BIT,
@@ -648,28 +723,26 @@ pack_d24s8(const struct pvr_volcanic_sub_cmd *sub,
       .size_y_log2 = util_logbase2(plane->physical_extent.height),
       .min_x = area->offset.x, .max_x = x_end,
       .min_y = area->offset.y, .max_y = y_end,
-      .stride_pixels = layout.rowPitch / 4,
+      .stride_pixels = layout.rowPitch / f->bytes_px,
    };
    uint32_t ctl;
    pvr_volcanic_pack_cr_zls_v2(&info, &ctl, frag->zls_words);
-   /* SetupZLSState 0xa3d64..0xa3da4: NaN and negatives map to zero;
-    * the clamped binary32 input is promoted before rounding to D24.
-    * This store is independent of ZSTORE. Multiplication is exact in
-    * binary64 (two 24-bit significands).
-    */
-   const float depth = sub->depth_clear_value;
-   frag->isp_bgobjdepth = sub->depth_clear && depth > 0.0f
-                             ? (uint32_t)((double)MIN2(depth, 1.0f) * 16777215.0 + 0.5)
-                             : 0;
+   /* This store is independent of ZSTORE. */
+   frag->isp_bgobjdepth =
+      sub->depth_clear && f->has_depth ? zls_clear_depth(f, sub->depth_clear_value) : 0;
    /* CP4A copies the stencil clear byte independently of ENABLEBGTAG.
     * Only the stencil CLEAR load op supplies this value. */
    frag->isp_bgobjvals |= sub->stencil_clear_value;
    frag->has_zls_words = true;
    frag->isp_zlsctl = ctl;
-   frag->isp_zload_store_base.addr = base;
-   frag->isp_stencil_load_store_base = frag->isp_zload_store_base;
-   frag->zls_stride = layout.arrayPitch;
-   frag->sls_stride = layout.arrayPitch;
+   if (f->has_depth) {
+      frag->isp_zload_store_base.addr = base;
+      frag->zls_stride = layout.arrayPitch;
+   }
+   if (stencil_word) {
+      frag->isp_stencil_load_store_base.addr = base;
+      frag->sls_stride = layout.arrayPitch;
+   }
    return true;
 }
 
@@ -843,7 +916,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                        sub_cmd->num_shared_regs);
 
    if (dev_info->quirks.has_laguna_d24s8 && sub_cmd->ds_aspects &&
-       !pack_d24s8(sub_cmd, &frag_info) &&
+       !pack_ds_zls(dev_info, sub_cmd, &frag_info) &&
        !pack_ds_in_tile(sub_cmd, &frag_info)) {
       log_ds_refusal(device, sub_cmd);
       return vk_device_set_lost(&device->vk, "Unsupported Laguna depth/stencil attachment layout");
