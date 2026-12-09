@@ -2132,6 +2132,128 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
 }
 
 /* =========================================================================
+ * 10c. ISA_TAP (0x3c, texel address, 1..2 dwords)
+ *
+ * Layout from the shipping USC compiler (rango dp11 libusc.so): converter
+ * ConvertGTAToUseasm fills ISA instruction type 16, which encode_ISA_INST
+ * (jump-table case at 0x232728) writes. Slot bases per bank are the
+ * compiler's ISA_TAP_ENC_*_offsetFromCanonicalMapping tables, widths its
+ * ISA_TAP_*_sizeFromCanonicalBankMapping tables. Each list below gives the
+ * word and bit of field bit 0, 1, 2, ...
+ * ========================================================================= */
+
+static const struct vslot_range tap_dst_ranges[] = {
+   { PCO_VOLCANIC_BANK_TEMP, 0x000, 255 },
+   { PCO_VOLCANIC_BANK_VI,   0x100, 127 },
+};
+
+static const struct vslot_range tap_coord_ranges[] = {
+   { PCO_VOLCANIC_BANK_TEMP, 0x000, 255 },
+   { PCO_VOLCANIC_BANK_VI,   0x100, 127 },
+   { PCO_VOLCANIC_BANK_NONE, 0x180,   0 },
+};
+
+static const struct vslot_range tap_img_base_ranges[] = {
+   { PCO_VOLCANIC_BANK_SH,   0x000, 511 },
+   { PCO_VOLCANIC_BANK_TEMP, 0x200, 255 },
+   { PCO_VOLCANIC_BANK_VI,   0x300, 127 },
+   { PCO_VOLCANIC_BANK_SLOT, 0x380,  15 },
+   { PCO_VOLCANIC_BANK_NONE, 0x3c0,   0 },
+};
+
+static const struct vslot_range tap_img_off_ranges[] = {
+   { PCO_VOLCANIC_BANK_IMM,  0x000, 1023 },
+   { PCO_VOLCANIC_BANK_TEMP, 0x400,  255 },
+   { PCO_VOLCANIC_BANK_NONE, 0x500,    0 },
+   { PCO_VOLCANIC_BANK_VI,   0x600,  127 },
+};
+
+static const struct vbit_pos tap_cc_bits[2]    = { {1,18}, {1,19} };
+static const struct vbit_pos tap_sf_bits[3]    = { {0,13}, {0,16}, {1,22} };
+static const struct vbit_pos tap_fset_bits[3]  = { {0,11}, {0,9}, {0,20} };
+static const struct vbit_pos tap_fwait_bits[2] = { {0,10}, {0,12} };
+static const struct vbit_pos tap_dst_bits[9] = {
+   {0,26}, {0,28}, {0,23}, {0,25}, {1,4}, {1,14}, {1,8}, {1,20}, {0,14} };
+static const struct vbit_pos tap_coord_bits[9] = {
+   {0,22}, {0,21}, {0,19}, {0,15}, {0,27}, {1,0}, {1,3}, {1,13}, {0,29} };
+static const struct vbit_pos tap_img_base_bits[10] = {
+   {0,8}, {0,7}, {0,18}, {0,24}, {1,1}, {1,10}, {1,16}, {1,9}, {1,23}, {1,17} };
+static const struct vbit_pos tap_img_off_bits[11] = {
+   {1,24}, {0,30}, {1,6}, {1,11}, {1,12}, {1,15},
+   {1,25}, {1,26}, {1,27}, {1,28}, {1,29} };
+
+unsigned pco_volcanic_encode_tap(const struct pco_volcanic_tap *in,
+                                 uint32_t out[4])
+{
+   uint32_t ds, co, ib, io;
+   if (in->sf > 7U || in->fence_set > 7U || in->fence_wait > 3U ||
+       !vslot_encode(tap_dst_ranges, ARRAY_SIZE(tap_dst_ranges), in->dst, &ds) ||
+       !vslot_encode(tap_coord_ranges, ARRAY_SIZE(tap_coord_ranges), in->coord, &co) ||
+       !vslot_encode(tap_img_base_ranges, ARRAY_SIZE(tap_img_base_ranges),
+                     in->img_base, &ib) ||
+       !vslot_encode(tap_img_off_ranges, ARRAY_SIZE(tap_img_off_ranges),
+                     in->img_off, &io))
+      return 0;
+
+   /* The compiler's CC table for TAP is the identity, so no swap. */
+   uint32_t w[4] = { 0x3cU, 0, 0, 0 };
+   vbits_put(w, tap_cc_bits, 2, (uint32_t)in->cc & 3U);
+   vbits_put(w, tap_sf_bits, 3, in->sf);
+   vbits_put(w, tap_fset_bits, 3, in->fence_set);
+   vbits_put(w, tap_fwait_bits, 2, in->fence_wait);
+   vbits_put(w, tap_dst_bits, 9, ds);
+   vbits_put(w, tap_coord_bits, 9, co);
+   vbits_put(w, tap_img_base_bits, 10, ib);
+   vbits_put(w, tap_img_off_bits, 11, io);
+   vbit_set(w, 1, 5, in->oob_pred ? 1U : 0U);
+   vbit_set(w, 0, 17, in->dim_hi ? 1U : 0U);
+   vbit_set(w, 1, 2, in->dim_2d ? 1U : 0U);
+   vbit_set(w, 1, 7, in->sample_idx ? 1U : 0U);
+   vbit_set(w, 1, 21, in->w1_21 ? 1U : 0U);
+
+   return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_TAP, w, 1, out);
+}
+
+bool pco_volcanic_decode_tap(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_tap *out,
+                             unsigned *len_out)
+{
+   enum pco_volcanic_family fam;
+   uint32_t w[4];
+   unsigned len;
+   if (!pco_volcanic_unpack_words(words, max_avail, &fam, w, &len))
+      return false;
+   if (fam != PCO_VOLCANIC_FAM_TAP)
+      return false;
+
+   memset(out, 0, sizeof(*out));
+   out->cc = (enum pco_volcanic_cc)vbits_get(w, tap_cc_bits, 2);
+   out->sf = (uint8_t)vbits_get(w, tap_sf_bits, 3);
+   out->fence_set = (uint8_t)vbits_get(w, tap_fset_bits, 3);
+   out->fence_wait = (uint8_t)vbits_get(w, tap_fwait_bits, 2);
+   out->oob_pred = vbit_get(w, 1, 5) != 0;
+   out->dim_hi = vbit_get(w, 0, 17) != 0;
+   out->dim_2d = vbit_get(w, 1, 2) != 0;
+   out->sample_idx = vbit_get(w, 1, 7) != 0;
+   out->w1_21 = vbit_get(w, 1, 21) != 0;
+
+   if (!vslot_decode(tap_dst_ranges, ARRAY_SIZE(tap_dst_ranges),
+                     vbits_get(w, tap_dst_bits, 9), &out->dst) ||
+       !vslot_decode(tap_coord_ranges, ARRAY_SIZE(tap_coord_ranges),
+                     vbits_get(w, tap_coord_bits, 9), &out->coord) ||
+       !vslot_decode(tap_img_base_ranges, ARRAY_SIZE(tap_img_base_ranges),
+                     vbits_get(w, tap_img_base_bits, 10), &out->img_base) ||
+       !vslot_decode(tap_img_off_ranges, ARRAY_SIZE(tap_img_off_ranges),
+                     vbits_get(w, tap_img_off_bits, 11), &out->img_off))
+      return false;
+
+   if (len_out)
+      *len_out = len;
+   return true;
+}
+
+/* =========================================================================
  * 11. ISA_PSB_WR (0x2a) & ISA_PSB_RD (0x2c)
  * ========================================================================= */
 

@@ -2084,6 +2084,105 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
       *inst_count_out = insts;
 }
 
+/* ISA_TAP (texel address). The expected words were computed from the
+ * bit-flow trace of the shipping compiler's encoder (R-047), independently
+ * of the tables in pco_binary_volcanic.c.
+ */
+static bool tap_reg_eq(struct pco_volcanic_reg a, struct pco_volcanic_reg b)
+{
+   return a.bank == b.bank && a.index == b.index;
+}
+
+static bool tap_eq(const struct pco_volcanic_tap *a, const struct pco_volcanic_tap *b)
+{
+   return a->cc == b->cc && a->sf == b->sf && a->fence_set == b->fence_set &&
+          a->fence_wait == b->fence_wait && a->oob_pred == b->oob_pred &&
+          a->dim_hi == b->dim_hi && a->dim_2d == b->dim_2d &&
+          a->sample_idx == b->sample_idx && a->w1_21 == b->w1_21 &&
+          tap_reg_eq(a->dst, b->dst) && tap_reg_eq(a->coord, b->coord) &&
+          tap_reg_eq(a->img_base, b->img_base) && tap_reg_eq(a->img_off, b->img_off);
+}
+
+static void test_volcanic_tap_roundtrip(void)
+{
+   uint32_t w[4];
+   struct pco_volcanic_tap d;
+   unsigned len;
+
+   /* GTA as the shipping compiler emits it for a 2D store: address to
+    * r10/r11, coordinates in r4/r5, image state at sh8, offset #0, the
+    * out-of-bounds predicate to p0. W1 equals the default and is elided.
+    */
+   const struct pco_volcanic_tap a = {
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .oob_pred = true,
+      .dim_2d = true,
+      .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 10),
+      .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4),
+      .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 8),
+      .img_off = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+   };
+   assert(pco_volcanic_encode_tap(&a, w) == 1);
+   assert(w[0] == 0x9308003cU);
+   assert(pco_volcanic_decode_tap(w, 1, &d, &len) && len == 1);
+   assert(tap_eq(&a, &d));
+
+   /* Every field away from its default, every bank class once. */
+   const struct pco_volcanic_tap b = {
+      .cc = PCO_VOLCANIC_CC_P0,
+      .sf = 5,
+      .fence_set = 6,
+      .fence_wait = 2,
+      .dim_hi = true,
+      .sample_idx = true,
+      .w1_21 = true,
+      .dst = pco_vreg(PCO_VOLCANIC_BANK_VI, 3),
+      .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 200),
+      .img_base = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 5),
+      .img_off = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 7),
+   };
+   assert(pco_volcanic_encode_tap(&b, w) == 2);
+   assert(w[0] == 0x5416f33cU && w[1] == 0xa1ee22c8U);
+   assert(pco_volcanic_decode_tap(w, 2, &d, &len) && len == 2);
+   assert(tap_eq(&b, &d));
+
+   /* Round trip at the end of every slot range. */
+   const struct pco_volcanic_reg dsts[] = {
+      pco_vreg(PCO_VOLCANIC_BANK_TEMP, 255), pco_vreg(PCO_VOLCANIC_BANK_VI, 127) };
+   const struct pco_volcanic_reg coords[] = {
+      pco_vreg(PCO_VOLCANIC_BANK_TEMP, 255), pco_vreg(PCO_VOLCANIC_BANK_VI, 127),
+      pco_vreg(PCO_VOLCANIC_BANK_NONE, 0) };
+   const struct pco_volcanic_reg bases[] = {
+      pco_vreg(PCO_VOLCANIC_BANK_SH, 511), pco_vreg(PCO_VOLCANIC_BANK_TEMP, 255),
+      pco_vreg(PCO_VOLCANIC_BANK_VI, 127), pco_vreg(PCO_VOLCANIC_BANK_SLOT, 15),
+      pco_vreg(PCO_VOLCANIC_BANK_NONE, 0) };
+   const struct pco_volcanic_reg offs[] = {
+      pco_vreg(PCO_VOLCANIC_BANK_IMM, 1023), pco_vreg(PCO_VOLCANIC_BANK_TEMP, 255),
+      pco_vreg(PCO_VOLCANIC_BANK_NONE, 0), pco_vreg(PCO_VOLCANIC_BANK_VI, 127) };
+   for (unsigned i = 0; i < ARRAY_SIZE(bases); i++) {
+      struct pco_volcanic_tap c = b;
+      c.dst = dsts[i % ARRAY_SIZE(dsts)];
+      c.coord = coords[i % ARRAY_SIZE(coords)];
+      c.img_base = bases[i];
+      c.img_off = offs[i % ARRAY_SIZE(offs)];
+      len = pco_volcanic_encode_tap(&c, w);
+      assert(len == 2);
+      assert(pco_volcanic_decode_tap(w, len, &d, NULL));
+      assert(tap_eq(&c, &d));
+   }
+
+   /* Banks a field cannot hold are refused, not truncated. */
+   struct pco_volcanic_tap e = a;
+   e.dst = pco_vreg(PCO_VOLCANIC_BANK_SH, 0);
+   assert(pco_volcanic_encode_tap(&e, w) == 0);
+   e = a;
+   e.img_off = pco_vreg(PCO_VOLCANIC_BANK_SH, 0);
+   assert(pco_volcanic_encode_tap(&e, w) == 0);
+   e = a;
+   e.coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 256);
+   assert(pco_volcanic_encode_tap(&e, w) == 0);
+}
+
 static void test_volcanic_isa_roundtrip_vectors(void)
 {
    /* 1. SC table verification. */
@@ -6660,6 +6759,7 @@ int main(void)
 
    test_target_metadata(&rogue_info, &volcanic_info, &runtime_info);
    test_volcanic_isa_roundtrip_vectors();
+   test_volcanic_tap_roundtrip();
 
    pco_ctx *rogue_ctx = pco_ctx_create(&rogue_info, &runtime_info, NULL);
    pco_ctx *volcanic_ctx = pco_ctx_create(&volcanic_info, &runtime_info, NULL);
