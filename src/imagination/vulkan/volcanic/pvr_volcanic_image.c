@@ -150,17 +150,30 @@ static void pvr_volcanic_compose_tex_swizzle(VkFormat vk_format,
 }
 
 /* Texture state that fetches one subresource (mip level, array layer) of a
- * single-sample colour image in the given texture format, without
- * swizzle: the source of the TDM transfers. Twiddled images keep their mip
- * chain and select the level as base level, as an image view does.
+ * single-sample colour image in the given texture format. Twiddled images
+ * keep their mip chain and select the level as base level, as an image view
+ * does. With a view format, the state also carries that format's swizzle
+ * and sRGB decode; without one (VK_FORMAT_UNDEFINED), it reads raw.
  */
-void pvr_volcanic_image_subresource_tex_words(const struct pvr_image *image,
-                                              uint32_t texformat,
-                                              uint32_t level,
-                                              uint32_t layer,
-                                              uint64_t words_out[static 4])
+static void pvr_volcanic_subresource_tex_words(const struct pvr_image *image,
+                                               uint32_t texformat,
+                                               VkFormat view_format,
+                                               uint32_t level,
+                                               uint32_t layer,
+                                               uint64_t words_out[static 4])
 {
    const struct pvr_image_plane *plane = &image->planes[0];
+   struct pvr_volcanic_tex_image_info info = {
+      .depth = 1U,
+      .texformat = texformat,
+      .num_mip_levels = 1U,
+   };
+
+   if (view_format != VK_FORMAT_UNDEFINED) {
+      info.srgb_or_aux_flag = vk_format_is_srgb(view_format);
+      info.has_swizzle = true;
+      pvr_volcanic_compose_tex_swizzle(view_format, NULL, info.swiz);
+   }
 
    if (image->memlayout == PVR_MEMLAYOUT_LINEAR) {
       const VkImageSubresource resource = {
@@ -170,36 +183,53 @@ void pvr_volcanic_image_subresource_tex_words(const struct pvr_image *image,
       };
       VkSubresourceLayout layout;
       pvr_get_image_subresource_layout(image, &resource, &layout);
-      const struct pvr_volcanic_tex_image_info info = {
-         .width = u_minify(image->vk.extent.width, level),
-         .height = u_minify(image->vk.extent.height, level),
-         .depth = 1U,
-         .stride = (uint32_t)(layout.rowPitch /
-                              vk_format_get_blocksize(image->vk.format)),
-         .texformat = texformat,
-         .textype = VOLCANIC_TEXSTATE_TEXTYPE_STRIDE,
-         .num_mip_levels = 1U,
-         .texaddr = PVR_DEV_ADDR_OFFSET(image->dev_addr, layout.offset),
-      };
+      info.width = u_minify(image->vk.extent.width, level);
+      info.height = u_minify(image->vk.extent.height, level);
+      info.stride =
+         (uint32_t)(layout.rowPitch / vk_format_get_blocksize(image->vk.format));
+      info.textype = VOLCANIC_TEXSTATE_TEXTYPE_STRIDE;
+      info.texaddr = PVR_DEV_ADDR_OFFSET(image->dev_addr, layout.offset);
       pvr_volcanic_pack_tex_stride_image_words(&info, words_out);
       return;
    }
 
-   const struct pvr_volcanic_tex_image_info info = {
-      .width = MAX2(image->vk.extent.width, 1U),
-      .height = MAX2(image->vk.extent.height, 1U),
-      .depth = 1U,
-      .texformat = texformat,
-      .textype = image->vk.image_type == VK_IMAGE_TYPE_1D
-                    ? VOLCANIC_TEXSTATE_TEXTYPE_1D
-                    : VOLCANIC_TEXSTATE_TEXTYPE_2D,
-      .num_mip_levels = MIN2(image->vk.mip_levels, 15U),
-      .baselevel = MIN2(level, 15U),
-      .mipmaps_present = image->vk.mip_levels > 1U,
-      .texaddr = PVR_DEV_ADDR_OFFSET(image->dev_addr,
-                                     layer * plane->layer_size),
-   };
+   info.width = MAX2(image->vk.extent.width, 1U);
+   info.height = MAX2(image->vk.extent.height, 1U);
+   info.textype = image->vk.image_type == VK_IMAGE_TYPE_1D
+                     ? VOLCANIC_TEXSTATE_TEXTYPE_1D
+                     : VOLCANIC_TEXSTATE_TEXTYPE_2D;
+   info.num_mip_levels = MIN2(image->vk.mip_levels, 15U);
+   info.baselevel = MIN2(level, 15U);
+   info.mipmaps_present = image->vk.mip_levels > 1U;
+   info.texaddr =
+      PVR_DEV_ADDR_OFFSET(image->dev_addr, layer * plane->layer_size);
    pvr_volcanic_pack_tex_image_words(&info, words_out);
+}
+
+/* Raw subresource state: the source of the TDM copies. */
+void pvr_volcanic_image_subresource_tex_words(const struct pvr_image *image,
+                                              uint32_t texformat,
+                                              uint32_t level,
+                                              uint32_t layer,
+                                              uint64_t words_out[static 4])
+{
+   pvr_volcanic_subresource_tex_words(image, texformat, VK_FORMAT_UNDEFINED,
+                                      level, layer, words_out);
+}
+
+/* Subresource state read through the image's format, with its swizzle and
+ * sRGB decode: the source of the TDM blits that convert or filter.
+ */
+void pvr_volcanic_image_subresource_view_tex_words(
+   const struct pvr_image *image,
+   uint32_t level,
+   uint32_t layer,
+   uint64_t words_out[static 4])
+{
+   pvr_volcanic_subresource_tex_words(image,
+                                      pvr_arch_get_tex_format(image->vk.format),
+                                      image->vk.format, level, layer,
+                                      words_out);
 }
 
 VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,

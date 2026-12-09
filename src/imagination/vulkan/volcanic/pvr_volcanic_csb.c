@@ -1143,22 +1143,31 @@ uint64_t pvr_volcanic_pack_tex_image_word3(uint32_t fbc_mode,
    return word;
 }
 
-uint64_t pvr_volcanic_pack_tex_sampler_point_clamp(bool non_normalized_coords)
+uint64_t pvr_volcanic_pack_tex_sampler_clamp(bool non_normalized_coords,
+                                             bool linear)
 {
    uint64_t word = 0U;
+   const uint32_t filter =
+      linear ? VOLCANIC_TEXSTATE_FILTER_LINEAR : VOLCANIC_TEXSTATE_FILTER_POINT;
 
+   /* LOD clamp and adjust are 0: every lookup reads the state's base level. */
    pvr_csb_pack (&word, TEXSTATE_SAMPLER_WORD0, sampler) {
       sampler.addrmode_u = VOLCANIC_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
       sampler.addrmode_v = VOLCANIC_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
       sampler.addrmode_w = VOLCANIC_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
-      sampler.magfilter = VOLCANIC_TEXSTATE_FILTER_POINT;
-      sampler.minfilter = VOLCANIC_TEXSTATE_FILTER_POINT;
+      sampler.magfilter = filter;
+      sampler.minfilter = filter;
       sampler.anisoctl = VOLCANIC_TEXSTATE_ANISOCTL_DISABLED;
       sampler.dadjust = VOLCANIC_TEXSTATE_DADJUST_ZERO_UINT;
       sampler.non_normalized_coords = non_normalized_coords;
    }
 
    return word;
+}
+
+uint64_t pvr_volcanic_pack_tex_sampler_point_clamp(bool non_normalized_coords)
+{
+   return pvr_volcanic_pack_tex_sampler_clamp(non_normalized_coords, false);
 }
 
 uint64_t pvr_volcanic_pack_tex_sampler_word1(uint32_t bordercolor_index)

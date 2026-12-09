@@ -393,16 +393,43 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    if (!pBlitImageInfo || pBlitImageInfo->regionCount == 0U)
       return;
+   VK_FROM_HANDLE(pvr_image, src, pBlitImageInfo->srcImage);
+   VK_FROM_HANDLE(pvr_image, dst, pBlitImageInfo->dstImage);
+   const bool tdm = cmd_buffer->device->pdevice->dev_info.quirks.has_laguna_tdm;
    for (uint32_t i = 0U; i < pBlitImageInfo->regionCount; i++) {
-      struct pvr_volcanic_transfer_op *op =
-         pvr_volcanic_transfer_op_begin(cmd_buffer);
-      if (!op)
-         return;
-      op->kind = PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE;
-      op->src_image = pBlitImageInfo->srcImage;
-      op->dst_image = pBlitImageInfo->dstImage;
-      op->blit_region = pBlitImageInfo->pRegions[i];
-      op->blit_filter = pBlitImageInfo->filter;
+      const VkImageBlit2 *region = &pBlitImageInfo->pRegions[i];
+      /* A TDM job writes one array layer. 3D images keep one op. */
+      const uint32_t layers =
+         tdm && src->vk.image_type != VK_IMAGE_TYPE_3D &&
+               dst->vk.image_type != VK_IMAGE_TYPE_3D
+            ? vk_image_subresource_layer_count(&src->vk,
+                                               &region->srcSubresource)
+            : 1U;
+      for (uint32_t layer = 0U; layer < layers; layer++) {
+         struct pvr_volcanic_transfer_op *op =
+            pvr_volcanic_transfer_op_begin(cmd_buffer);
+         if (!op)
+            return;
+         op->kind = PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE;
+         op->src_image = pBlitImageInfo->srcImage;
+         op->dst_image = pBlitImageInfo->dstImage;
+         op->blit_region = *region;
+         op->blit_filter = pBlitImageInfo->filter;
+         if (!tdm)
+            continue;
+
+         if (layers > 1U) {
+            op->blit_region.srcSubresource.baseArrayLayer += layer;
+            op->blit_region.srcSubresource.layerCount = 1U;
+            op->blit_region.dstSubresource.baseArrayLayer += layer;
+            op->blit_region.dstSubresource.layerCount = 1U;
+         }
+         op->tdm = pvr_volcanic_tdm_record_blit(cmd_buffer, src, dst,
+                                                &op->blit_region,
+                                                op->blit_filter, &op->tdm_kick);
+         if (cmd_buffer->status != VK_SUCCESS)
+            return;
+      }
    }
 }
 

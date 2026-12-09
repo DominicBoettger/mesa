@@ -757,6 +757,13 @@ bool pvr_volcanic_tdm_record_image_to_image(
 /* Record the clear of one level of one array layer as a TDM job (FILL
  * object). Returns false as pvr_volcanic_tdm_record_buffer_to_image.
  */
+bool pvr_volcanic_tdm_record_blit(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                  const struct pvr_image *src,
+                                  const struct pvr_image *dst,
+                                  const VkImageBlit2 *region,
+                                  VkFilter filter,
+                                  struct pvr_volcanic_tdm_kick *kick);
+
 bool pvr_volcanic_tdm_record_clear_color_image(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    const struct pvr_image *image,
@@ -832,12 +839,20 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
  */
 uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
                                           uint32_t out[static 32]);
+uint32_t pvr_volcanic_build_tdm_blit_usc(unsigned bytes, bool raw,
+                                         uint32_t out[static 40]);
 
 void pvr_volcanic_image_subresource_tex_words(const struct pvr_image *image,
                                               uint32_t texformat,
                                               uint32_t level,
                                               uint32_t layer,
                                               uint64_t words_out[static 4]);
+
+void pvr_volcanic_image_subresource_view_tex_words(
+   const struct pvr_image *image,
+   uint32_t level,
+   uint32_t layer,
+   uint64_t words_out[static 4]);
 
 void pvr_volcanic_pbe_info_for_buffer(pvr_dev_addr_t surface_addr,
                                       VkFormat format,

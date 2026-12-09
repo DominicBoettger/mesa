@@ -507,6 +507,8 @@ uint64_t pvr_volcanic_pack_tex_image_word3(uint32_t fbc_mode,
                                            uint32_t yuv_chroma_flags,
                                            pvr_dev_addr_t plane3_addr);
 
+uint64_t pvr_volcanic_pack_tex_sampler_clamp(bool non_normalized_coords,
+                                             bool linear);
 uint64_t pvr_volcanic_pack_tex_sampler_point_clamp(bool non_normalized_coords);
 uint64_t pvr_volcanic_pack_tex_sampler_word1(uint32_t bordercolor_index);
 
