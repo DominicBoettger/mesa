@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "common/pvr_device_info.h"
@@ -537,16 +538,21 @@ pvr_ioctl_submit_jobs(UNUSED int fd, UNUSED unsigned long request, void *arg)
    if (!laguna)
       return 0;
 
-   /* One refused job fails the whole submit, as in pvr_submit_jobs(). */
-   for (uint32_t i = 0; i < args->jobs.count; i++) {
-      struct drm_pvr_job job = { 0 };
+   struct drm_pvr_job *all = calloc(MAX2(args->jobs.count, 1), sizeof(*all));
+   int err = 0;
 
-      memcpy(&job, jobs + (size_t)i * args->jobs.stride, MIN2(args->jobs.stride, sizeof(job)));
-      int err = pvr_laguna_check_job(&job, &laguna_quirks);
-      if (err)
-         return ioctl_error(err);
+   if (!all)
+      return ioctl_error(ENOMEM);
+
+   /* One refused job fails the whole submit, as in pvr_submit_jobs(). */
+   for (uint32_t i = 0; i < args->jobs.count && !err; i++) {
+      memcpy(&all[i], jobs + (size_t)i * args->jobs.stride, MIN2(args->jobs.stride, sizeof(all[i])));
+      err = pvr_laguna_check_job(&all[i], &laguna_quirks);
    }
-   return 0;
+   if (!err)
+      err = pvr_laguna_check_groups(all, args->jobs.count);
+   free(all);
+   return err ? ioctl_error(err) : 0;
 }
 
 #define PVR_IOC_NR(_name) (_IOC_NR(DRM_IOCTL_PVR_##_name) - DRM_COMMAND_BASE)
