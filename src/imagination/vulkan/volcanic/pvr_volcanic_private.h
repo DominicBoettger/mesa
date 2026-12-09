@@ -769,6 +769,21 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
 uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
                                           uint32_t out[static 32]);
 
+void pvr_volcanic_image_subresource_tex_words(const struct pvr_image *image,
+                                              uint32_t texformat,
+                                              uint32_t level,
+                                              uint32_t layer,
+                                              uint64_t words_out[static 4]);
+
+void pvr_volcanic_pbe_info_for_buffer(pvr_dev_addr_t surface_addr,
+                                      VkFormat format,
+                                      uint32_t row_texels,
+                                      int64_t x0,
+                                      int64_t y0,
+                                      int64_t x1,
+                                      int64_t y1,
+                                      struct pvr_volcanic_pbe_info *info);
+
 void pvr_volcanic_pbe_info_for_image(const struct pvr_image *img,
                                      VkFormat format,
                                      VkImageAspectFlags aspects,
