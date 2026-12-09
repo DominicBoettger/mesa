@@ -540,6 +540,7 @@ struct pco_volcanic_smp {
    bool int_coords;   /* W1[27]: true for integer texel coordinates (texelFetch) */
    bool nncoords;     /* W2[25]: true for non-normalized float coordinates */
    bool proj;         /* W2[14]: true for projective coordinate divide (u/q, v/q) */
+   bool array;        /* W2[1]: an array layer follows the coordinates (and the projector) */
    bool pplod;        /* W2[12]: true for per-pixel LOD appended after (u, v) */
    struct pco_volcanic_reg img_base; /* SH (4..512 aligned conceptually) */
    struct pco_volcanic_reg smp_base; /* SH */

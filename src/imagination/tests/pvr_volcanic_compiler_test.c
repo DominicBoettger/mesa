@@ -3330,6 +3330,22 @@ static void test_volcanic_isa_roundtrip_vectors(void)
                 dlen == 3U && dim_dec.dmn == dmn);
       }
 
+      /* The array flag is W2[1] (stock sample parameter +0x22, ISA field
+       * 0x6a); it touches no other bit and is distinct from the projector.
+       */
+      {
+         struct pco_volcanic_smp smp_arr = smp_in;
+         smp_arr.array = true;
+         uint32_t arr_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_arr, arr_out) == 3U);
+         assert(arr_out[0] == smp_out[0] && arr_out[1] == smp_out[1] &&
+                arr_out[2] == (smp_out[2] | (1U << 1)));
+         struct pco_volcanic_smp arr_dec;
+         assert(pco_volcanic_decode_smp(arr_out, 3U, &arr_dec, &dlen) &&
+                dlen == 3U && arr_dec.array && !arr_dec.proj);
+         assert(smp_dec.array == false);
+      }
+
       /* Packet 54: explicit-LOD REPLACE with scalar SH lod (sh4), raw 1-dw,
        * img_off[0]=1 (+0x20), plus nncoords+pplod and int_coords+lod_imm_zero.
        */
