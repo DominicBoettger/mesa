@@ -780,6 +780,23 @@ bool pvr_volcanic_tdm_record_image_to_image(
    const VkImageCopy2 *region,
    struct pvr_volcanic_tdm_kick *kick);
 
+/* Record the clear of one level of one array layer as a TDM job (FILL
+ * object). Returns false as pvr_volcanic_tdm_record_buffer_to_image.
+ */
+bool pvr_volcanic_tdm_record_clear_color_image(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_image *image,
+   const VkClearColorValue *color,
+   const VkImageSubresourceRange *range,
+   struct pvr_volcanic_tdm_kick *kick);
+
+/* The texel of a clear colour in the format's memory layout, zero padded to
+ * 16 bytes. False when the format cannot be packed on the CPU.
+ */
+bool pvr_volcanic_pack_clear_texel(VkFormat format,
+                                   const VkClearColorValue *color,
+                                   uint8_t texel[static 16]);
+
 /* Submit a recorded TDM job after the queue's previous work. */
 VkResult pvr_volcanic_tdm_submit(struct pvr_device *device,
                                  struct pvr_queue *queue,

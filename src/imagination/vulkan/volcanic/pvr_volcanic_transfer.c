@@ -244,18 +244,54 @@ void PVR_PER_ARCH(CmdClearColorImage)(VkCommandBuffer commandBuffer,
                                        const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_image, dst, image);
    (void)imageLayout;
    if (!image || !pClearColor || rangeCount == 0U)
       return;
+   const bool tdm = cmd_buffer->device->pdevice->dev_info.quirks.has_laguna_tdm;
    for (uint32_t i = 0U; i < rangeCount; i++) {
-      struct pvr_volcanic_transfer_op *op =
-         pvr_volcanic_transfer_op_begin(cmd_buffer);
-      if (!op)
-         return;
-      op->kind = PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE;
-      op->dst_image = image;
-      op->clear_color = *pClearColor;
-      op->clear_range = pRanges[i];
+      const VkImageSubresourceRange *range = &pRanges[i];
+      if (!tdm) {
+         struct pvr_volcanic_transfer_op *op =
+            pvr_volcanic_transfer_op_begin(cmd_buffer);
+         if (!op)
+            return;
+         op->kind = PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE;
+         op->dst_image = image;
+         op->clear_color = *pClearColor;
+         op->clear_range = *range;
+         continue;
+      }
+
+      /* A TDM job clears one level of one array layer. */
+      const uint32_t levels = vk_image_subresource_level_count(&dst->vk, range);
+      const uint32_t layers = vk_image_subresource_layer_count(&dst->vk, range);
+      for (uint32_t level = 0U; level < levels; level++) {
+         for (uint32_t layer = 0U; layer < layers; layer++) {
+            struct pvr_volcanic_transfer_op *op =
+               pvr_volcanic_transfer_op_begin(cmd_buffer);
+            if (!op)
+               return;
+            op->kind = PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE;
+            op->dst_image = image;
+            op->clear_color = *pClearColor;
+            op->clear_range = (VkImageSubresourceRange){
+               .aspectMask = range->aspectMask,
+               .baseMipLevel = range->baseMipLevel + level,
+               .levelCount = 1U,
+               .baseArrayLayer = range->baseArrayLayer + layer,
+               .layerCount = 1U,
+            };
+            op->tdm = pvr_volcanic_tdm_record_clear_color_image(
+               cmd_buffer,
+               dst,
+               pClearColor,
+               &op->clear_range,
+               &op->tdm_kick);
+            if (cmd_buffer->status != VK_SUCCESS)
+               return;
+         }
+      }
    }
 }
 
@@ -869,29 +905,40 @@ rango_pvr_cache_upload_v2(VkBuffer staging, VkImage target, const void *source,
    return true;
 }
 
-static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
-                           const struct transfer_map *dst)
+bool pvr_volcanic_pack_clear_texel(VkFormat format,
+                                   const VkClearColorValue *color,
+                                   uint8_t texel[static 16])
 {
-   const struct vk_image *image = &dst->image->vk;
-   enum pipe_format fmt = vk_format_to_pipe_format(image->format);
-   const VkImageSubresourceRange *range = &op->clear_range;
-   alignas(16) uint8_t pixel_bytes[16];
-   if (fmt == PIPE_FORMAT_NONE ||
-       range->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
-       image->aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
-       util_format_is_compressed(fmt) ||
-       vk_format_get_blockwidth(image->format) != 1 ||
-       vk_format_get_blockheight(image->format) != 1 ||
-       !vk_format_get_blocksize(image->format) ||
-       vk_format_get_blocksize(image->format) > sizeof(pixel_bytes))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   const enum pipe_format fmt = vk_format_to_pipe_format(format);
+   if (fmt == PIPE_FORMAT_NONE || util_format_is_compressed(fmt) ||
+       vk_format_get_blockwidth(format) != 1 ||
+       vk_format_get_blockheight(format) != 1 ||
+       !vk_format_get_blocksize(format) ||
+       vk_format_get_blocksize(format) > 16U)
+      return false;
    const struct util_format_pack_description *pack =
       util_format_pack_description(fmt);
    if (util_format_is_pure_uint(fmt)   ? !pack->pack_rgba_uint
        : util_format_is_pure_sint(fmt) ? !pack->pack_rgba_sint
                                        : !pack->pack_rgba_float)
+      return false;
+   memset(texel, 0, 16U);
+   util_format_pack_rgba(fmt, texel, color, 1);
+   return true;
+}
+
+static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
+                           const struct transfer_map *dst)
+{
+   const struct vk_image *image = &dst->image->vk;
+   const VkImageSubresourceRange *range = &op->clear_range;
+   alignas(16) uint8_t pixel_bytes[16];
+   if (range->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       image->aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+       !pvr_volcanic_pack_clear_texel(image->format,
+                                      &op->clear_color,
+                                      pixel_bytes))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   util_format_pack_rgba(fmt, pixel_bytes, &op->clear_color, 1);
 
    uint32_t levels =
       bounded_count(range->baseMipLevel, range->levelCount, image->mip_levels);
