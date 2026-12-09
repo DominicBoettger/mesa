@@ -2183,6 +2183,45 @@ static void test_volcanic_tap_roundtrip(void)
    assert(pco_volcanic_encode_tap(&e, w) == 0);
 }
 
+/* ISA_DMA op 10 (texel store) in the form the shipping compiler emits it
+ * after ISA_TAP. The expected words were computed from the bit-flow trace
+ * of that compiler's DMA encoder (R-047), independently of the tables in
+ * pco_binary_volcanic.c.
+ */
+static void test_volcanic_dma_texel_store(void)
+{
+   const struct pco_volcanic_dma st = {
+      .op = PCO_VOLCANIC_DMA_ST_TEXEL,
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 16),
+      .index = pco_vreg_none(),
+      .addr_base = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 10),
+      .addr_off = pco_vreg_none(),
+      .dst = pco_vreg_none(),
+      .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+      .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4),
+      .elem_count = pco_vreg_none(),
+      .aux_state = pco_vreg_none(),
+   };
+   uint32_t w[4];
+   struct pco_volcanic_dma d;
+   unsigned len;
+
+   assert(pco_volcanic_encode_dma(&st, w) == 4);
+   assert(w[0] == 0x200a004eU && w[1] == 0x18082a18U &&
+          w[2] == 0x008003f0U && w[3] == 0x83002c00U);
+   assert(pco_volcanic_decode_dma(w, 4, &d, &len) && len == 4);
+   assert(d.op == PCO_VOLCANIC_DMA_ST_TEXEL);
+   assert(d.data.bank == PCO_VOLCANIC_BANK_TEMP && d.data.index == 16);
+   assert(d.addr_base.bank == PCO_VOLCANIC_BANK_TEMP && d.addr_base.index == 10);
+   assert(d.elem_count.bank == PCO_VOLCANIC_BANK_NONE);
+
+   /* Op 9 (tiled store) stays refused. */
+   struct pco_volcanic_dma t = st;
+   t.op = (enum pco_volcanic_dma_op)9;
+   assert(pco_volcanic_encode_dma(&t, w) == 0);
+}
+
 static void test_volcanic_isa_roundtrip_vectors(void)
 {
    /* 1. SC table verification. */
@@ -6760,6 +6799,7 @@ int main(void)
    test_target_metadata(&rogue_info, &volcanic_info, &runtime_info);
    test_volcanic_isa_roundtrip_vectors();
    test_volcanic_tap_roundtrip();
+   test_volcanic_dma_texel_store();
 
    pco_ctx *rogue_ctx = pco_ctx_create(&rogue_info, &runtime_info, NULL);
    pco_ctx *volcanic_ctx = pco_ctx_create(&volcanic_info, &runtime_info, NULL);
