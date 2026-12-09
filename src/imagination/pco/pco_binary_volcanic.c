@@ -1784,7 +1784,7 @@ static const uint8_t emi_op_to_raw[21] = {
 unsigned pco_volcanic_encode_emi(const struct pco_volcanic_emi *in,
                                  uint32_t out[4])
 {
-   if ((unsigned)in->op < 12 || (unsigned)in->op >= ARRAY_SIZE(emi_op_to_raw))
+   if ((unsigned)in->op >= ARRAY_SIZE(emi_op_to_raw))
       return 0;
    /* Volcanic final UVSW emit_endtask MUST use cc == EXEC_MASK (1), respecting
     * inactive lanes and enabling 1-dword elision against default W1 = 0x304a.
@@ -9037,10 +9037,48 @@ imadd64_unfolded:
       break;
    }
 
+   case PCO_OP_ALPHAF:
+   case PCO_OP_DEPTHF: {
+      /* ISP feedback is one ISA_EMI group (stock IISPFEEDBACK): sub-op 4
+       * passes or kills the lanes, sub-op 6 also hands the ISP the depth
+       * value in src1. The group runs with cc ALWAYS and reads P0: the ISP
+       * keeps a lane whose P0 is set. A conditional feedback (Rogue's
+       * exec condition on P0, set by the discard test) therefore leaves
+       * P0 as it is; an unconditional one keeps every lane.
+       */
+      if (cc == PCO_VOLCANIC_CC_NOT_P0)
+         return false;
+      if (cc != PCO_VOLCANIC_CC_P0 &&
+          !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_ALWAYS, PCO_TST_TYPE_MAIN_U32,
+                               PCO_TST_OP_MAIN_EQUAL,
+                               pco_vreg(PCO_VOLCANIC_BANK_SC, 0), false, false,
+                               pco_vreg(PCO_VOLCANIC_BANK_SC, 0), false, false))
+         return false;
+      struct pco_volcanic_emi e = {
+         .op = PCO_VOLCANIC_EMI_ISP_FB,
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .src0 = pco_vreg_none(),
+         .src1 = pco_vreg_none(),
+         .dst = pco_vreg_none(),
+      };
+      if (instr->op == PCO_OP_DEPTHF) {
+         e.op = PCO_VOLCANIC_EMI_ISP_FB_DEPTH;
+         if (!vmap_ref(vc, instr->src[1], &e.src1) ||
+             !vemit_stage_src(vc, PCO_VOLCANIC_CC_ALWAYS, emi_src1_ranges,
+                              ARRAY_SIZE(emi_src1_ranges), &e.src1))
+            return false;
+      }
+      if (!vemit_emi(vc, e))
+         return false;
+      break;
+   }
+
    case PCO_OP_SAVMSK:
       /* Volcanic coverage-mask SR read (sr54/sr55) is not yet verified on
        * DXT-48-1536 silicon and triggers a 3D DM HWR; fail closed before
-       * submission instead of emitting an unverified SR read.
+       * submission instead of emitting an unverified SR read. Stock reads
+       * no coverage SR: it hands the mask to the ISP feedback group.
        */
       mesa_loge("pco-volcanic: unsupported PCO op 'savmsk' (failing closed)");
       return false;

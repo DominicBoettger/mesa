@@ -192,6 +192,10 @@ struct pvr_volcanic_pipeline {
          } vertex_attribs[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
 
          bool is_translucent;
+         /* The fragment shader kills lanes or writes depth through ISP
+          * feedback: the ISP pass type is punch-through or depth feedback. */
+         bool fs_isp_discard;
+         bool fs_depth_feedback;
          float blend_constants[4];
          bool dynamic_blend_constants;
          uint32_t fs_fragcoord_vp_start;
