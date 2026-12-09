@@ -662,6 +662,27 @@ pack_d24s8(const struct pvr_volcanic_sub_cmd *sub,
    return true;
 }
 
+/* A depth/stencil attachment whose contents neither enter nor leave the
+ * pass (each aspect is cleared or DONT_CARE on load, DONT_CARE on store,
+ * nothing resolves it) lives in tile memory only and needs no ZLS. Keep
+ * ISP_ZLSCTL at zero, the F32Z in-tile format, and give the background
+ * object the clear values: F32Z takes the depth as binary32, as upstream
+ * Rogue writes CR_ISP_BGOBJDEPTH for F32Z.
+ */
+static bool
+pack_ds_in_tile(const struct pvr_volcanic_sub_cmd *sub,
+                struct pvr_volcanic_kmd_frag_stream_info *frag)
+{
+   if (sub->ds_load || sub->ds_store || sub->ds_multiview_or_resolve)
+      return false;
+
+   if (sub->depth_clear)
+      frag->isp_bgobjdepth = fui(sub->depth_clear_value);
+   if (sub->stencil_clear)
+      frag->isp_bgobjvals |= sub->stencil_clear_value;
+   return true;
+}
+
 static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -773,7 +794,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                        sub_cmd->num_shared_regs);
 
    if (dev_info->quirks.has_laguna_d24s8 && sub_cmd->ds_aspects &&
-       !pack_d24s8(sub_cmd, &frag_info))
+       !pack_d24s8(sub_cmd, &frag_info) &&
+       !pack_ds_in_tile(sub_cmd, &frag_info))
       return vk_device_set_lost(&device->vk, "Unsupported Laguna depth/stencil attachment layout");
    submit_info.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
       dev_info,
