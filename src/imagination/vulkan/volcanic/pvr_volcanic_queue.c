@@ -634,7 +634,9 @@ zls_clear_depth(const struct pvr_volcanic_zls_format *f, float depth)
  * D24S8 stream as before: its stencil enables move the unused X8 byte
  * along with the depth, loaded whenever the depth is stored and stored
  * back unchanged. With the extension every format is packed as stock
- * packs it, enables and bases only for the aspects the format has.
+ * packs it, enables and bases only for the aspects the format has, also
+ * when nothing is loaded or stored (stock runs SetupZLSState for every
+ * depth/stencil attachment).
  */
 static bool
 pack_ds_zls(const struct pvr_device_info *dev_info,
@@ -735,14 +737,15 @@ pack_ds_zls(const struct pvr_device_info *dev_info,
    frag->isp_bgobjvals |= sub->stencil_clear_value;
    frag->has_zls_words = true;
    frag->isp_zlsctl = ctl;
-   if (f->has_depth) {
+   /* SetupZLSState writes both layer strides for every format, the
+    * view's layer stride, and each base only for an aspect the format
+    * has. */
+   if (f->has_depth)
       frag->isp_zload_store_base.addr = base;
-      frag->zls_stride = layout.arrayPitch;
-   }
-   if (stencil_word) {
+   if (stencil_word)
       frag->isp_stencil_load_store_base.addr = base;
-      frag->sls_stride = layout.arrayPitch;
-   }
+   frag->zls_stride = layout.arrayPitch;
+   frag->sls_stride = layout.arrayPitch;
    return true;
 }
 
