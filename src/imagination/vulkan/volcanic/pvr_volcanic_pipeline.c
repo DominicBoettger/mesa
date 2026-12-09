@@ -2807,15 +2807,17 @@ static const struct vk_pipeline_cache_object_ops pvr_volcanic_gfx_cache_ops = {
    .destroy = pvr_volcanic_gfx_cache_destroy,
 };
 
-/* The key covers everything graphics compilation reads: the shader stages,
- * the pipeline layout, the topology (point size), and the state that
+/* The key covers everything graphics compilation reads: the shader stages
+ * with their robustness state, the pipeline layout, the topology (point
+ * size), and the state that
  * pvr_volcanic_init_vertex_data() and pvr_volcanic_init_fragment_data()
  * turn into compiler input. Hashing their output rather than the create
  * info keeps the key complete when those functions start to read more
  * state. Calling pvr_volcanic_init_fragment_data() here also sets the
  * pipeline state it derives, which a cache hit needs.
  */
-static void pvr_volcanic_gfx_cache_key(struct pvr_volcanic_pipeline *pipeline,
+static void pvr_volcanic_gfx_cache_key(const struct pvr_device *device,
+                                       struct pvr_volcanic_pipeline *pipeline,
                                        const VkGraphicsPipelineCreateInfo *info,
                                        blake3_hash key)
 {
@@ -2836,9 +2838,12 @@ static void pvr_volcanic_gfx_cache_key(struct pvr_volcanic_pipeline *pipeline,
 
    for (uint32_t s = 0; s < info->stageCount; s++) {
       unsigned char stage_blake3[BLAKE3_OUT_LEN];
+      struct vk_pipeline_robustness_state rs;
+      vk_pipeline_robustness_state_fill(&device->vk.robustness_state, &rs,
+                                        info->pNext, info->pStages[s].pNext);
       HASH(info->pStages[s].stage);
       vk_pipeline_hash_shader_stage(pipeline->pipeline_flags,
-                                    &info->pStages[s], NULL, stage_blake3);
+                                    &info->pStages[s], &rs, stage_blake3);
       _mesa_blake3_update(&ctx, stage_blake3, sizeof(stage_blake3));
    }
 
@@ -3144,7 +3149,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          (pipeline->graphics.stage_mask & VK_SHADER_STAGE_VERTEX_BIT);
       blake3_hash cache_key;
       if (use_cache) {
-         pvr_volcanic_gfx_cache_key(pipeline, info, cache_key);
+         pvr_volcanic_gfx_cache_key(device, pipeline, info, cache_key);
 
          bool cache_hit;
          struct vk_pipeline_cache_object *object =
