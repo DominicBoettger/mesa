@@ -746,10 +746,27 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       lod_set = true;
    }
 
+   /* Volcanic samples arrays in hardware: the stock compiler appends the
+    * layer to the coordinates, in their format, and sets the sample's array
+    * flag (its coordinate count is the dimension plus that flag). The
+    * address-override path below uses Rogue's texture state and a TAO bit
+    * that the Volcanic encoder does not have, so every array sample read
+    * layer 0. Cube arrays stay on that path (Volcanic encodes 2D only).
+    */
+   if (is_volcanic(dev_info) && !is_cube_array)
+      hw_array_support = true;
+
    if (tex->is_array && tex->op != nir_texop_lod) {
       if (hw_array_support) {
-         params.array_index = int_array_index;
-         UNREACHABLE("Hardware support for array indexing not implemented");
+         /* The layer, rounded to nearest even, in the coordinates' format.
+          * IMAGE_WORD1 (the layer count) is not in the shared registers on
+          * Volcanic, so there is no clamp here; the hardware reads the
+          * whole descriptor, as for the stock compiler, which does not
+          * clamp either.
+          */
+         assert(is_volcanic(dev_info));
+         params.array_index =
+            use_int_coords ? int_array_index : nir_i2f32(b, int_array_index);
       } else {
          nir_def *array_index = int_array_index;
          assert(array_index);
