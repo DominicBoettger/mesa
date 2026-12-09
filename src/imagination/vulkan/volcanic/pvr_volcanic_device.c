@@ -28,6 +28,7 @@
 #include "vk_cmd_enqueue_entrypoints.h"
 #include "vk_common_entrypoints.h"
 #include "vk_log.h"
+#include "vk_pipeline_cache.h"
 #include "wsi_common.h"
 
 #define PVR_VOLCANIC_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
@@ -658,6 +659,18 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
 
+   /* Pipelines created without a VkPipelineCache still go through this
+    * cache, and with it through the disk cache.
+    */
+   struct vk_pipeline_cache_create_info cache_info = {
+      .weak_ref = true,
+   };
+   device->vk.mem_cache = vk_pipeline_cache_create(&device->vk, &cache_info, NULL);
+   if (!device->vk.mem_cache) {
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_vk_device_finish;
+   }
+
    if (ws->features.supports_threaded_submit)
       vk_device_enable_threaded_submit(&device->vk);
 
@@ -790,6 +803,8 @@ err_dec_device_count:
    pvr_bo_suballocator_fini(&device->suballoc_general);
    pvr_bo_store_destroy(device);
 err_vk_device_finish:
+   if (device->vk.mem_cache)
+      vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
    pvr_device_memory_finish(device);
    vk_device_finish(&device->vk);
 err_free_device:
@@ -854,6 +869,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_winsys_destroy(device->ws);
    p_atomic_dec(&device->instance->active_device_count);
 
+   vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
    vk_device_finish(&device->vk);
    vk_free2(&device->instance->vk.alloc, pAllocator, device);
 }
