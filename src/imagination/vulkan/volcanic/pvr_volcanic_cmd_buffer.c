@@ -3410,33 +3410,12 @@ pvr_volcanic_color_resolve_view(const struct pvr_volcanic_cmd_buffer *cmd_buffer
    return NULL;
 }
 
-/* PBE words and end-of-tile program of colour attachment 0. */
-/* PBE words that write the render area of sub_cmd into view. */
-static void pvr_volcanic_fill_pbe_info(const struct pvr_volcanic_sub_cmd *sub_cmd,
-                                       const struct pvr_image_view *view,
-                                       struct pvr_volcanic_pbe_info *info)
+/* Format part of the PBE setup: pack mode, source format, normalisation,
+ * gamma and the channel swizzle.
+ */
+static void pvr_volcanic_pbe_info_format(VkFormat format,
+                                         struct pvr_volcanic_pbe_info *info)
 {
-   const struct pvr_image *img = pvr_image_view_get_image(view);
-   const VkFormat format = view->vk.format;
-   const VkImageSubresource resource = {
-      .aspectMask = view->vk.aspects,
-      .mipLevel = view->vk.base_mip_level,
-      .arrayLayer = view->vk.base_array_layer,
-   };
-   VkSubresourceLayout layout;
-   pvr_get_image_subresource_layout(img, &resource, &layout);
-   const VkExtent3D extent = view->vk.extent;
-   const VkRect2D area = sub_cmd->render_area;
-   const int64_t x0 = MAX2(area.offset.x, 0);
-   const int64_t y0 = MAX2(area.offset.y, 0);
-   const int64_t x1 = MIN2((int64_t)extent.width, (int64_t)area.offset.x + area.extent.width);
-   const int64_t y1 = MIN2((int64_t)extent.height, (int64_t)area.offset.y + area.extent.height);
-   info->minclip_x = MIN2(x0, extent.width - 1);
-   info->minclip_y = MIN2(y0, extent.height - 1);
-   info->emptytile = x1 <= x0 || y1 <= y0;
-   info->maxclip_x = MAX2(x1 - 1, 0);
-   info->maxclip_y = MAX2(y1 - 1, 0);
-   info->surface_addr = PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);
    info->packmode = pvr_arch_get_pbe_packmode(format);
    info->source_format =
       pvr_rogue_get_pbe_accum_format(format) == PVR_PBE_ACCUM_FORMAT_F16
@@ -3445,12 +3424,6 @@ static void pvr_volcanic_fill_pbe_info(const struct pvr_volcanic_sub_cmd *sub_cm
    info->norm = pvr_vk_format_is_fully_normalized(format);
    info->gamma = vk_format_is_srgb(format);
    info->gamma_reg = info->gamma ? 1U : 0U;
-   info->linestride = layout.rowPitch / vk_format_get_blocksize(format);
-   info->size_x_log2 = util_logbase2_ceil(extent.width);
-   info->size_y_log2 = util_logbase2_ceil(extent.height);
-   info->memlayout = img->memlayout == PVR_MEMLAYOUT_LINEAR
-                           ? VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE
-                           : VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D;
    /* The format swizzle selects storage channels for RGBA reads.
     * PBE selects the RGBA source for each storage channel on write.
     */
@@ -3467,6 +3440,69 @@ static void pvr_volcanic_fill_pbe_info(const struct pvr_volcanic_sub_cmd *sub_cm
    info->swiz_chan1 = channels[1];
    info->swiz_chan2 = channels[2];
    info->swiz_chan3 = channels[3];
+}
+
+/* PBE words that write [x0, x1) x [y0, y1) of one subresource (mip level,
+ * array layer) of img, whose extent is the subresource's, in format.
+ */
+void pvr_volcanic_pbe_info_for_image(const struct pvr_image *img,
+                                     VkFormat format,
+                                     VkImageAspectFlags aspects,
+                                     uint32_t mip_level,
+                                     uint32_t array_layer,
+                                     VkExtent3D extent,
+                                     int64_t x0,
+                                     int64_t y0,
+                                     int64_t x1,
+                                     int64_t y1,
+                                     struct pvr_volcanic_pbe_info *info)
+{
+   const VkImageSubresource resource = {
+      .aspectMask = aspects,
+      .mipLevel = mip_level,
+      .arrayLayer = array_layer,
+   };
+   VkSubresourceLayout layout;
+   pvr_get_image_subresource_layout(img, &resource, &layout);
+
+   info->minclip_x = MIN2(x0, extent.width - 1);
+   info->minclip_y = MIN2(y0, extent.height - 1);
+   info->emptytile = x1 <= x0 || y1 <= y0;
+   info->maxclip_x = MAX2(x1 - 1, 0);
+   info->maxclip_y = MAX2(y1 - 1, 0);
+   info->surface_addr = PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);
+   info->linestride = layout.rowPitch / vk_format_get_blocksize(format);
+   info->size_x_log2 = util_logbase2_ceil(extent.width);
+   info->size_y_log2 = util_logbase2_ceil(extent.height);
+   info->memlayout = img->memlayout == PVR_MEMLAYOUT_LINEAR
+                        ? VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE
+                        : VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D;
+   pvr_volcanic_pbe_info_format(format, info);
+}
+
+/* PBE words that write the render area of sub_cmd into view. */
+static void pvr_volcanic_fill_pbe_info(const struct pvr_volcanic_sub_cmd *sub_cmd,
+                                       const struct pvr_image_view *view,
+                                       struct pvr_volcanic_pbe_info *info)
+{
+   const VkExtent3D extent = view->vk.extent;
+   const VkRect2D area = sub_cmd->render_area;
+   const int64_t x0 = MAX2(area.offset.x, 0);
+   const int64_t y0 = MAX2(area.offset.y, 0);
+   const int64_t x1 = MIN2((int64_t)extent.width, (int64_t)area.offset.x + area.extent.width);
+   const int64_t y1 = MIN2((int64_t)extent.height, (int64_t)area.offset.y + area.extent.height);
+
+   pvr_volcanic_pbe_info_for_image(pvr_image_view_get_image(view),
+                                   view->vk.format,
+                                   view->vk.aspects,
+                                   view->vk.base_mip_level,
+                                   view->vk.base_array_layer,
+                                   extent,
+                                   x0,
+                                   y0,
+                                   x1,
+                                   y1,
+                                   info);
 }
 
 static void pvr_volcanic_setup_color_eot(

@@ -734,6 +734,21 @@ VkResult pvr_volcanic_transfer_ctx_create(
    struct pvr_volcanic_transfer_ctx **ctx_out);
 void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx);
 
+struct pvr_image;
+struct pvr_volcanic_pbe_info;
+
+void pvr_volcanic_pbe_info_for_image(const struct pvr_image *img,
+                                     VkFormat format,
+                                     VkImageAspectFlags aspects,
+                                     uint32_t mip_level,
+                                     uint32_t array_layer,
+                                     VkExtent3D extent,
+                                     int64_t x0,
+                                     int64_t y0,
+                                     int64_t x1,
+                                     int64_t y1,
+                                     struct pvr_volcanic_pbe_info *info);
+
 void pvr_volcanic_dump_rt_rgn_headers(const struct pvr_rt_dataset *rt);
 
 void pvr_volcanic_rt_cache_fini(struct pvr_device *device);
