@@ -627,7 +627,11 @@ zls_clear_depth(const struct pvr_volcanic_zls_format *f, float depth)
 /* CP4A SetupZLSState reads physical allocation dimensions for WORD0,
  * the render rectangle for WORD1, and the linear row pitch in pixels of
  * the format for WORD2. This stream describes a shared, uncompressed,
- * single-sample, linear image.
+ * linear image. With the kernel's multisampling quirk it may have 2, 4
+ * or 8 samples: stock's ImageGetSubresourceInfo gives such an image the
+ * size and row pitch of one sample, so the ZLS words are the 1x words,
+ * and the layer stride (both strides) holds every sample; ISP_AA tells
+ * the hardware the sample layout.
  *
  * Without the ZLS formats extension the kernel takes only the D24S8
  * word with both aspects' enables and one base. X8D24 then takes the
@@ -651,7 +655,7 @@ pack_ds_zls(const struct pvr_device_info *dev_info,
        sub->ds_multiview_or_resolve ||
        view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D || view->vk.base_mip_level ||
        view->vk.layer_count != 1 || sub->rt_dataset->layers != 1 ||
-       sub->samples != VK_SAMPLE_COUNT_1_BIT)
+       (sub->samples != VK_SAMPLE_COUNT_1_BIT && !dev_info->quirks.has_laguna_msaa))
       return false;
 
    const struct pvr_volcanic_zls_format *f = zls_format(view->vk.format, all_formats);
@@ -667,7 +671,8 @@ pack_ds_zls(const struct pvr_device_info *dev_info,
 
    const struct pvr_image *image = pvr_image_view_get_image(view);
    const struct pvr_image_plane *plane = pvr_single_plane_const(image);
-   if (image->vk.format != view->vk.format || image->memlayout != PVR_MEMLAYOUT_LINEAR)
+   if (image->vk.format != view->vk.format || image->memlayout != PVR_MEMLAYOUT_LINEAR ||
+       image->vk.samples != sub->rt_dataset->samples)
       return false;
    const VkImageSubresource resource = {
       .aspectMask = f->has_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT,
@@ -879,7 +884,12 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       .usc_pixel_output_ctrl = sub_cmd->usc_pixel_output_ctrl,
       .isp_bgobjdepth = 0x3f800000U,        /* 1.0f */
       .isp_bgobjvals = enable_bg_tag ? 0x200U : 0U,
-      .isp_aa = 0U,
+      /* SetupTAKick: log2 of the render's sample count; libsrv_um's
+       * Setup3DCommand copies it to both ISP_AA words. A multisampled
+       * dataset only exists with the kernel's multisampling quirk. */
+      .isp_aa = sub_cmd->rt_dataset && sub_cmd->rt_dataset->samples > 1U
+                   ? pvr_volcanic_pack_cr_isp_aa(util_logbase2(sub_cmd->rt_dataset->samples))
+                   : 0U,
       .isp_xtp_pipe_enable = sub_cmd->isp_xtp_pipe_enable,
       .isp_ctl = sub_cmd->isp_ctl,
       .event_pixel_pds_info = (1U << 9) | 1U, /* usc_sr_size=1, const_size=1 */
