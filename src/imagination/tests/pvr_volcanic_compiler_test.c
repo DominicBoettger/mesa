@@ -3411,6 +3411,30 @@ static void test_volcanic_isa_roundtrip_vectors(void)
                 dlen == 3U && proj_dec.int_coords && proj_dec.proj &&
                 !proj_dec.pplod);
 
+         /* Texel offsets (W2[15]) and the multisample index (W2[28]) each
+          * flag the lookup word after the data, as the stock encoder does.
+          */
+         struct pco_volcanic_smp smp_look = smp_txf;
+         smp_look.offsets = true;
+         uint32_t look_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_look, look_out) == 3U);
+         assert(((look_out[2] >> 15) & 1U) == 1U &&
+                ((look_out[2] >> 28) & 1U) == 0U &&
+                (look_out[2] & ~((1U << 15) | (1U << 28))) ==
+                   (txf_out[2] & ~((1U << 15) | (1U << 28))));
+         smp_look.offsets = false;
+         smp_look.sample_index = true;
+         assert(pco_volcanic_encode_smp(&smp_look, look_out) == 3U);
+         assert(((look_out[2] >> 15) & 1U) == 0U &&
+                ((look_out[2] >> 28) & 1U) == 1U &&
+                look_out[0] == txf_out[0] && look_out[1] == txf_out[1]);
+         smp_look.offsets = true;
+         assert(pco_volcanic_encode_smp(&smp_look, look_out) == 3U);
+         struct pco_volcanic_smp look_dec;
+         assert(pco_volcanic_decode_smp(look_out, 3U, &look_dec, &dlen) &&
+                dlen == 3U && look_dec.offsets && look_dec.sample_index &&
+                look_dec.pplod && !look_dec.proj);
+
          /* Hardware-invalid TEMP lod must fail closed in encoder. */
          struct pco_volcanic_smp smp_bad = smp_ref;
          smp_bad.lod = (struct pco_volcanic_reg){ PCO_VOLCANIC_BANK_TEMP, 2U };
