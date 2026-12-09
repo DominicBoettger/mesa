@@ -3616,6 +3616,27 @@ static bool vemit_smp(struct vemit_ctx *vc, struct pco_volcanic_smp s)
    });
 }
 
+/* ISA_TAP runs on the texture unit like ISA_SMP, so it is fenced the same
+ * way: signal Desched-Fence D0 and drain it with CTRL.NOP before the address
+ * is read.
+ */
+static bool vemit_tap(struct vemit_ctx *vc, struct pco_volcanic_tap t)
+{
+   if (!vemit_drain_desched_conflict(vc, 1U))
+      return false;
+   t.fence_wait |= vemit_consume_wait(vc);
+   t.sf = PCO_VOLCANIC_SF_1;
+   t.fence_set = 0U;
+   uint32_t w[4];
+   unsigned len = pco_volcanic_encode_tap(&t, w);
+   if (len == 0U || !vemit_append_words(vc, w, len))
+      return false;
+   return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+      .op = PCO_VOLCANIC_CTRL_NOP,
+      .fence_set = 1U,
+   });
+}
+
 static bool vemit_psb_rd(struct vemit_ctx *vc, struct pco_volcanic_psb_rd p)
 {
    if (p.sf == PCO_VOLCANIC_SF_1 && !vemit_drain_desched_conflict(vc, 1U))
@@ -9013,6 +9034,78 @@ imadd64_unfolded:
          if (!vemit_emi(vc, e))
             return false;
       }
+      break;
+   }
+
+   case PCO_OP_SMP_WRT: {
+      /* Volcanic has no SMP write. pco_nir_tex.c builds one fixed form for
+       * image stores, which becomes ISA_TAP plus the DMA texel store (op 10),
+       * as in the shipping compiler: data = (x, y, p0..p3) in consecutive
+       * TEMPs, integer coordinates, 2D, no LOD. Anything else fails closed.
+       */
+      if (vc->shader->stage != MESA_SHADER_COMPUTE ||
+          pco_instr_get_dim(instr) != PCO_DIM_2D ||
+          !pco_instr_get_integer(instr) || pco_instr_get_array(instr) ||
+          pco_instr_get_nncoords(instr) || pco_instr_get_proj(instr) ||
+          pco_instr_get_pplod(instr) || pco_instr_get_tao(instr) ||
+          pco_instr_get_soo(instr) || pco_instr_get_sno(instr) ||
+          pco_instr_get_lod_mode(instr) != PCO_LOD_MODE_NORMAL ||
+          pco_ref_get_chans(instr->src[2]) != 6U ||
+          !pco_ref_is_null(instr->src[4])) {
+         mesa_loge("pco-volcanic: unsupported PCO op 'smp.wrt' (failing closed)");
+         return false;
+      }
+
+      struct pco_volcanic_reg img, data, addr;
+      if (!vmap_ref(vc, instr->src[1], &img) ||
+          !vmap_ref(vc, instr->src[2], &data))
+         return false;
+      if (img.bank != PCO_VOLCANIC_BANK_SH ||
+          data.bank != PCO_VOLCANIC_BANK_TEMP || data.index > 255U - 5U) {
+         mesa_loge("pco-volcanic: smp.wrt needs SH image state and TEMP data");
+         return false;
+      }
+      if (!vemit_get_even_temp_pair(vc, &addr))
+         return false;
+
+      /* The shipping form: offset #0, and the out-of-bounds predicate is
+       * written to p0. p0 is not live here: PCO sets it only right before
+       * the instruction that consumes it. The store is not predicated on it;
+       * the NIR lowering has already checked the bounds.
+       */
+      if (!vemit_tap(vc, (struct pco_volcanic_tap){
+             .cc = cc,
+             .oob_pred = true,
+             .dim_2d = true,
+             .dst = addr,
+             .coord = data,
+             .img_base = img,
+             .img_off = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+          }))
+         return false;
+
+      /* Cache bits as for a compute ST32 that is not workgroup-local. */
+      unsigned drc = pco_ref_get_drc(instr->src[0]);
+      struct pco_volcanic_dma st = {
+         .op = PCO_VOLCANIC_DMA_ST_TEXEL,
+         .cc = cc,
+         .sf = (uint8_t)(4U + (drc & 1U)),
+         .fence_set = 0U,
+         .cache_bypass = !vc->st_cached,
+         .cache_coherent = vc->ld_coherent || !vc->st_cached,
+         .data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)(data.index + 2U)),
+         .index = pco_vreg_none(),
+         .addr_base = addr,
+         .addr_off = pco_vreg_none(),
+         .dst = pco_vreg_none(),
+         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4),
+         .elem_count = pco_vreg_none(),
+         .aux_state = pco_vreg_none(),
+      };
+      if (!vemit_dma(vc, st))
+         return false;
+      vc->drc_wait_fence_mask |= (uint8_t)(1U << (drc & 1U));
       break;
    }
 
