@@ -258,7 +258,7 @@ static int check_geom_job(const struct drm_pvr_job *job)
 }
 
 static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
-                          bool has_zls_formats_quirk)
+                          bool has_zls_formats_quirk, bool has_color_attachments_quirk)
 {
    const struct hwrt_entry *rt = hwrt_lookup(job->hwrt.set_handle);
    const uint8_t *s = (const uint8_t *)(uintptr_t)job->cmd_stream;
@@ -299,8 +299,11 @@ static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
             pbe0 = true;
       }
    }
-   if (!pbe0 || pbe_rest)
-      return refuse(EOPNOTSUPP, "not exactly one colour attachment (PBE words of attachment 0 only)");
+   /* Without LGA4 the ICD's partial-render reload covers colour
+    * attachment zero only, so exactly that one is taken.
+    */
+   if (!has_color_attachments_quirk && (!pbe0 || pbe_rest))
+      return refuse(EOPNOTSUPP, "not exactly one colour attachment without LGA4 (PBE words of attachment 0 only)");
 
    if (rd64(s, OFF_OCLQRY) || rd32(s, OFF_VIEW_IDX))
       return refuse(EOPNOTSUPP, "occlusion query or view index");
@@ -338,13 +341,14 @@ static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
 }
 
 int pvr_laguna_check_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
-                         bool has_zls_formats_quirk)
+                         bool has_zls_formats_quirk, bool has_color_attachments_quirk)
 {
    switch (job->type) {
    case DRM_PVR_JOB_TYPE_GEOMETRY:
       return check_geom_job(job);
    case DRM_PVR_JOB_TYPE_FRAGMENT:
-      return check_frag_job(job, has_d24s8_quirk, has_zls_formats_quirk);
+      return check_frag_job(job, has_d24s8_quirk, has_zls_formats_quirk,
+                            has_color_attachments_quirk);
    default:
       return 0;
    }
