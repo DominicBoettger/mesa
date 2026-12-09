@@ -6113,6 +6113,68 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
           vemit_int_add(vc, cc, fmt, dst, s0, a.neg, a.abs, s1, b.neg, b.abs);
 }
 
+/* Dynamically indexed register read, as the stock compiler emits it
+ * (IIDXLOAD): one LDMOV (W2[7]=0) per register with the base register as
+ * the source and the index, counted in registers, in a TEMP in HW IDX_ADDR;
+ * HW IDX_MOD #0, HW CONV_FMT #0 (4-byte copy) and HW BST_LEN #1. Like the
+ * indexed common store read, it uses Desched-Fence D0.
+ */
+static bool vemit_indexed_load(struct vemit_ctx *vc,
+                               enum pco_volcanic_cc cc,
+                               struct pco_volcanic_reg dst,
+                               struct pco_volcanic_reg base,
+                               struct pco_volcanic_reg idx,
+                               unsigned count)
+{
+   if (idx.bank != PCO_VOLCANIC_BANK_TEMP || dst.bank != PCO_VOLCANIC_BANK_TEMP ||
+       (base.bank != PCO_VOLCANIC_BANK_SH && base.bank != PCO_VOLCANIC_BANK_CF &&
+        base.bank != PCO_VOLCANIC_BANK_TEMP))
+      return false;
+   for (unsigned c = 0; c < count; ++c) {
+      /* A later register of the burst must not overwrite the index. */
+      if (c + 1U < count && dst.index + c == idx.index)
+         return false;
+      struct pco_volcanic_mov m = {
+         .mov_mode = PCO_VOLCANIC_MOV_LDMOV,
+         .cc = cc,
+         .sf = 1U,
+         .fence_set = 1U,
+         .elem_size = 0U,
+         .cs_mem_en = false,
+         .dst = pco_vreg(dst.bank, (uint16_t)(dst.index + c)),
+         .src = pco_vreg(base.bank, (uint16_t)(base.index + c)),
+         .bst_len = idx,                                 /* HW IDX_ADDR */
+         .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0), /* HW IDX_MOD */
+         .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0), /* HW CONV_FMT */
+         .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),  /* HW BST_LEN */
+      };
+      if (!vemit_mov(vc, m))
+         return false;
+   }
+   return true;
+}
+
+/* Bring an index operand into a TEMP register: an elided copy of a shared
+ * register or a non-TEMP operand goes through an encoder scratch TEMP.
+ */
+static bool vemit_index_to_temp(struct vemit_ctx *vc,
+                                enum pco_volcanic_cc cc,
+                                struct pco_volcanic_reg *idx)
+{
+   if (idx->bank == PCO_VOLCANIC_BANK_TEMP &&
+       idx->index < ARRAY_SIZE(vc->temp_from_sh) &&
+       vc->temp_from_sh[idx->index].valid)
+      *idx = pco_vreg(PCO_VOLCANIC_BANK_SH, vc->temp_from_sh[idx->index].sh_idx);
+   if (idx->bank == PCO_VOLCANIC_BANK_TEMP)
+      return true;
+   struct pco_volcanic_reg tmp;
+   if (!vemit_alloc_scratch_temp(vc, &tmp) ||
+       !vemit_reg_copy(vc, cc, tmp, *idx, false, false, false))
+      return false;
+   *idx = tmp;
+   return true;
+}
+
 static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
 {
    vc->live_temps = instr->live_temps;
@@ -6212,6 +6274,71 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
    }
 
    case PCO_OP_MOV:
+   case PCO_OP_MOV_OFFSET: {
+      /* Volcanic keeps mov_offset (see legalize_mov_offset): an indexed
+       * read of shared or coefficient registers. The indexed store form is
+       * not encoded.
+       */
+      if (pco_instr_get_offset_sd(instr) != PCO_OFFSET_SD_SRC ||
+          instr->src[0].neg || instr->src[0].abs || instr->src[0].flr)
+         return false;
+      struct pco_volcanic_reg dst, base, idx;
+      if (!vmap_ref(vc, instr->dest[0], &dst) ||
+          !vmap_ref(vc, instr->src[0], &base) ||
+          !vmap_ref(vc, instr->src[1], &idx) ||
+          !vemit_index_to_temp(vc, cc, &idx))
+         return false;
+      vssbo_invalidate_instr_dests(vc, instr);
+      if (!vemit_indexed_load(vc, cc, dst, base, idx, rpt))
+         return false;
+      break;
+   }
+
+   case PCO_OP_DYNIDX: {
+      /* dest = src[elem * stride] (and dest1 = src1[elem * stride]); the
+       * stock compiler multiplies the index by a stride of 2 or more first.
+       */
+      struct pco_volcanic_reg dst0, base0, elem, idx;
+      if (!vmap_ref(vc, instr->dest[0], &dst0) ||
+          !vmap_ref(vc, instr->src[0], &base0) ||
+          !vmap_ref(vc, instr->src[2], &elem))
+         return false;
+      const bool two_srcs = !pco_ref_is_null(instr->src[1]);
+      if (two_srcs && rpt > 1U)
+         return false;
+      uint32_t stride;
+      if (vref_const_val(instr->src[3], &stride) && stride == 1U) {
+         idx = elem;
+         if (!vemit_index_to_temp(vc, cc, &idx))
+            return false;
+      } else {
+         struct pco_volcanic_reg sreg;
+         if (!vmap_ref(vc, instr->src[3], &sreg) ||
+             !vemit_index_to_temp(vc, cc, &elem) ||
+             !vemit_alloc_scratch_temp(vc, &idx) ||
+             !vemit_int_mul_or_mad_ext(vc, cc, PCO_VOLCANIC_INT_FMT_U32, idx,
+                                       elem, false, false, sreg, false, false,
+                                       -1, false,
+                                       pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                       false, false))
+            return false;
+      }
+      vssbo_invalidate_instr_dests(vc, instr);
+      if (two_srcs) {
+         struct pco_volcanic_reg dst1, base1;
+         if (!vmap_ref(vc, instr->dest[1], &dst1) ||
+             !vmap_ref(vc, instr->src[1], &base1))
+            return false;
+         if ((dst0.bank == PCO_VOLCANIC_BANK_TEMP && dst0.index == idx.index) ||
+             !vemit_indexed_load(vc, cc, dst0, base0, idx, 1U) ||
+             !vemit_indexed_load(vc, cc, dst1, base1, idx, 1U))
+            return false;
+      } else if (!vemit_indexed_load(vc, cc, dst0, base0, idx, rpt)) {
+         return false;
+      }
+      break;
+   }
+
    case PCO_OP_MBYP:
    case PCO_OP_MOVS1: {
       struct pco_volcanic_reg dst, src;
