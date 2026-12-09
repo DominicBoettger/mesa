@@ -2837,16 +2837,29 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
    return n;
 }
 
-uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
-                                          uint32_t out[static 32])
+/* Pixel position of a background load or TDM pixel shader: sr27 = x, sr29 =
+ * y into r0/r1 (sf=W0). Stock's TDM copy shader (TQ shader 0 of rgx.sh)
+ * starts with the same instruction.
+ */
+static uint32_t pvr_volcanic_emit_pixel_position(uint32_t *out, uint32_t n)
 {
-   uint32_t n = 0U;
-   uint32_t w[4];
-   unsigned len;
-
-   /* Pack screen-space pixel coordinates (sr27=x, sr29=y) into r0 (sf=W0). */
    out[n++] = 0x4301e1e0U;
    out[n++] = 0xd091a13aU;
+   return n;
+}
+
+/* Sample at r0/r1 (image and sampler state at sh0, LOD in sh4), after a
+ * producer on wait fence W0, then pack and emit the pixel. Shared by the
+ * background load and the TDM blit.
+ */
+static uint32_t pvr_volcanic_emit_sample_output(unsigned bytes,
+                                                bool raw,
+                                                uint32_t *out,
+                                                uint32_t n,
+                                                uint32_t max)
+{
+   uint32_t w[4];
+   unsigned len;
 
    const unsigned outputs = DIV_ROUND_UP(bytes, 4);
 
@@ -2870,7 +2883,7 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .lod = pco_vreg(PCO_VOLCANIC_BANK_SH, 4U),
       .img_off = { 1U, 0U, 0U, 0U },
    }, w);
-   assert(len == 3U && n + len <= 32U);
+   assert(len == 3U && n + len <= max);
    memcpy(&out[n], w, len * sizeof(uint32_t));
    n += len;
 
@@ -2899,7 +2912,7 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
             .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, bytes == 6 ? 57U : 59U),
             .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, channels),
          }, w);
-         assert(len > 0U && n + len <= 32U);
+         assert(len > 0U && n + len <= max);
          memcpy(&out[n], w, len * sizeof(uint32_t));
          n += len;
 
@@ -2922,23 +2935,71 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
          .src1 = pco_vreg_none(),
          .pout = i,
       }, w);
-      assert(len > 0U && n + len <= 32U);
+      assert(len > 0U && n + len <= max);
       memcpy(&out[n], w, len * sizeof(uint32_t));
       n += len;
 
       if (i + 1 < outputs) {
          /* Drain Desched-Fence D0 before the next D0-setting instruction. */
-         assert(n + 2U <= 32U);
+         assert(n + 2U <= max);
          out[n++] = 0x0000029cU;
          out[n++] = 0x80040000U;
       }
    }
 
    /* CTRL.END (0x8000031c) */
-   assert(n + 1U <= 32U);
+   assert(n + 1U <= max);
    out[n++] = 0x8000031cU;
 
    return n;
+}
+
+uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
+                                          uint32_t out[static 32])
+{
+   const uint32_t n = pvr_volcanic_emit_pixel_position(out, 0U);
+   return pvr_volcanic_emit_sample_output(bytes, raw, out, n, 32U);
+}
+
+/* TDM blit pixel shader: normalized source coordinates from the pixel
+ * position, u = floor(x) * sh8 + sh9 and v = floor(y) * sh10 + sh11, then
+ * the background load's sample and output. Flooring makes the result
+ * independent of whether sr27/sr29 hold the pixel's corner or centre; the
+ * driver folds the half-pixel centre into sh9/sh11.
+ */
+uint32_t pvr_volcanic_build_tdm_blit_usc(unsigned bytes, bool raw,
+                                         uint32_t out[static 40])
+{
+   uint32_t n = pvr_volcanic_emit_pixel_position(out, 0U);
+   uint32_t w[4];
+
+   for (unsigned axis = 0U; axis < 2U; axis++) {
+      /* As the backend's legacy chain: wait on the previous producer's
+       * fence and set the other one, so the sample waits on W0.
+       */
+      const unsigned len = pco_volcanic_encode_fop(&(struct pco_volcanic_fop){
+         .op = PCO_VOLCANIC_FOP_FMAD,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = axis == 0U ? PCO_VOLCANIC_SF_ALT : PCO_VOLCANIC_SF_0,
+         .fence_wait = axis == 0U ? 1U : 2U,
+         .fence_set = 0U,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, axis),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, axis),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SH, 8U + 2U * axis),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SH, 9U + 2U * axis),
+         .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_flr = true,
+      }, w);
+      assert(len > 0U && n + len <= 40U);
+      memcpy(&out[n], w, len * sizeof(uint32_t));
+      n += len;
+   }
+
+   return pvr_volcanic_emit_sample_output(bytes, raw, out, n, 40U);
 }
 
 static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
