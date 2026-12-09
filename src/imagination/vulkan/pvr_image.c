@@ -145,7 +145,9 @@ static void pvr_image_init_physical_extent(struct pvr_image *image,
    }
 }
 
-static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
+static void pvr_image_plane_setup_mip_levels(struct pvr_image *image,
+                                             VkDeviceSize layer_alignment,
+                                             uint8_t i)
 {
    struct pvr_image_plane *plane = &image->planes[i];
    VkFormat plane_format = vk_format_get_plane_format(image->vk.format, i);
@@ -200,16 +202,17 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
     * requirement comes from.
     */
    if (image->vk.array_layers > 1)
-      plane->layer_size = align64(plane->layer_size, image->alignment);
+      plane->layer_size = align64(plane->layer_size, layer_alignment);
 
    plane->size = plane->layer_size * image->vk.array_layers;
 }
 
-static void pvr_image_setup_mip_levels(struct pvr_image *image)
+static void pvr_image_setup_mip_levels(struct pvr_image *image,
+                                       VkDeviceSize layer_alignment)
 {
    VkDeviceSize offset = 0;
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
-      pvr_image_plane_setup_mip_levels(image, plane);
+      pvr_image_plane_setup_mip_levels(image, layer_alignment, plane);
 
       offset = align(offset, image->alignment);
       image->planes[plane].offset = offset;
@@ -340,7 +343,16 @@ VkResult pvr_image_init(struct pvr_device *device,
 
    pvr_image_init_memlayout(device, image);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
-   pvr_image_setup_mip_levels(image);
+   /* Volcanic: the texture unit steps through array layers and cube faces
+    * by the whole mip chain aligned to 256 bytes, as the stock driver lays
+    * them out (ImageGetMipMapOffsetInBytes). The state carries no layer
+    * stride, so the layout must match it.
+    */
+   const VkDeviceSize layer_alignment =
+      device->pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+         ? 256U
+         : image->alignment;
+   pvr_image_setup_mip_levels(image, layer_alignment);
    if (image->modifier_offset > UINT64_MAX - align64(image->total_size, image->alignment))
       return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
    return VK_SUCCESS;
