@@ -2068,6 +2068,7 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
       vbit_set(w, smp_imgoff_bits[i].word, smp_imgoff_bits[i].bit, in->img_off[i]);
    for (unsigned i = 0; i < 3U; i++)
       vbit_set(w, smp_smpoff_bits[i].word, smp_smpoff_bits[i].bit, in->smp_off[i]);
+   vbit_set(w, 2, 7, in->pcf ? 1U : 0U);
 
    return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_SMP, w, 3, out);
 }
@@ -2101,6 +2102,7 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    out->pplod = vbit_get(w, 2, 12) != 0;
    out->lod_mode = (uint8_t)((w[0] >> 24) & 3U);
    out->lod_high = vbit_get(w, 0, 24) != 0;
+   out->pcf = vbit_get(w, 2, 7) != 0;
 
    uint32_t im, sm, co, ds, lo;
    im = vbits_get(w, smp_img_bits, 9);
@@ -9029,6 +9031,7 @@ imadd64_unfolded:
          .coord = coord,
          .dst = dst,
          .lod = lod_reg,
+         .pcf = pco_instr_get_pcf(instr),
       };
       if (!vemit_smp(vc, s))
          return false;

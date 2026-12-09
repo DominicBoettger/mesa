@@ -3384,6 +3384,21 @@ static void test_volcanic_isa_roundtrip_vectors(void)
          struct pco_volcanic_smp smp_bad = smp_ref;
          smp_bad.lod = (struct pco_volcanic_reg){ PCO_VOLCANIC_BANK_TEMP, 2U };
          assert(pco_volcanic_encode_smp(&smp_bad, ref_out) == 0U);
+
+         /* A shadow sample sets the PCF flag, W2[7], and nothing else. */
+         struct pco_volcanic_smp smp_pcf = smp_ref;
+         smp_pcf.pcf = true;
+         smp_pcf.lod = pco_vreg_none();
+         struct pco_volcanic_smp smp_nopcf = smp_pcf;
+         smp_nopcf.pcf = false;
+         uint32_t pcf_out[4] = { 0 }, nopcf_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_pcf, pcf_out) == 3U);
+         assert(pco_volcanic_encode_smp(&smp_nopcf, nopcf_out) == 3U);
+         assert(pcf_out[0] == nopcf_out[0] && pcf_out[1] == nopcf_out[1] &&
+                (pcf_out[2] ^ nopcf_out[2]) == (1U << 7));
+         struct pco_volcanic_smp pcf_dec;
+         assert(pco_volcanic_decode_smp(pcf_out, 3U, &pcf_dec, &dlen) &&
+                dlen == 3U && pcf_dec.pcf);
       }
 
       /* Packet 50: vemit_smp must not self-wait on D0 (W1[5]=dfw bit0).

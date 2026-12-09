@@ -550,6 +550,7 @@ struct pco_volcanic_smp {
    bool lod_high;                    /* decoded W0[24] */
    uint8_t img_off[4];
    uint8_t smp_off[3];
+   bool pcf; /* W2[7]: the TPU compares with a reference value in the data (shadow sample) */
 };
 
 /* ---- ISA_PSB_WR (0x2a) & ISA_PSB_RD (0x2c) ---- */

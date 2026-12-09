@@ -2374,10 +2374,13 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    pco_instr_set_array(smp, smp_flags.array);
    pco_instr_set_integer(smp, smp_flags.integer);
 
-   if (smp_flags.wrt)
+   if (smp_flags.wrt) {
+      assert(!smp_flags.pcf);
       pco_instr_set_mcu_cache_mode_st(smp, get_st_cache_mode(intr, tctx));
-   else
+   } else {
       pco_instr_set_mcu_cache_mode_ld(smp, get_ld_cache_mode(intr));
+      pco_instr_set_pcf(smp, smp_flags.pcf);
+   }
 
    pco_builder_insert_instr(&tctx->b, smp);
 
