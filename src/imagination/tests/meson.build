@@ -45,6 +45,19 @@ test(
   suite : ['imagination', 'csbgen'],
 )
 
+pvr_volcanic_twiddle_test = executable(
+  'pvr_volcanic_twiddle_test',
+  files('pvr_volcanic_twiddle_test.c'),
+  include_directories : [inc_imagination, inc_include, inc_src],
+  c_args : [imagination_c_args],
+)
+
+test(
+  'pvr_volcanic_twiddle',
+  pvr_volcanic_twiddle_test,
+  suite : ['imagination'],
+)
+
 pvr_volcanic_compiler_test = executable(
   'pvr_volcanic_compiler_test',
   files('pvr_volcanic_compiler_test.c'),
