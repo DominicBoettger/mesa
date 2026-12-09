@@ -220,6 +220,7 @@ static VkResult pvr_drm_get_fw_info(struct pvr_drm_winsys *drm_ws,
 #define PVR_LAGUNA_GEOM_SHARED_REGS 0x4c474131U
 #define PVR_LAGUNA_D24S8 0x4c474132U
 #define PVR_LAGUNA_ZLS_FORMATS 0x4c474133U
+#define PVR_LAGUNA_MSAA 0x4c474135U
 
 static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
                                         struct pvr_device_info *dev_info)
@@ -300,6 +301,10 @@ static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
     * (D16, X8D24, D24S8, D32F, S8, D32S8), on top of the D24S8 one. */
    dev_info->quirks.has_laguna_zls_formats = dev_info->quirks.has_laguna_d24s8 &&
       pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_ZLS_FORMATS);
+   /* Optional: HWRT datasets of 2, 4 or 8 samples, ISP_AA from the
+    * fragment stream. */
+   dev_info->quirks.has_laguna_msaa = dev_info->quirks.has_laguna_geom_shared_regs &&
+      pvr_u32_in_array(quirks, query.count, PVR_LAGUNA_MSAA);
 
 #define PVR_QUIRK_EXPAND_SET(number)  \
    dev_info->quirks.has_brn##number = \

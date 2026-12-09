@@ -415,6 +415,7 @@ struct pvr_device_quirks {
    bool has_laguna_geom_shared_regs : 1;
    bool has_laguna_d24s8 : 1;
    bool has_laguna_zls_formats : 1;
+   bool has_laguna_msaa : 1;
 };
 
 #define PVR_FW_VERSION_MAJOR_SHIFT     16
