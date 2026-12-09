@@ -222,6 +222,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_external_memory_dma_buf = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
+      .EXT_host_image_copy = is_volcanic,
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_drm_format_modifier = true,
@@ -485,6 +486,9 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.2 / VK_EXT_host_query_reset */
       .hostQueryReset = true,
 
+      /* Vulkan 1.4 / VK_EXT_host_image_copy */
+      .hostImageCopy = is_volcanic,
+
       /* Vulkan 1.3 / VK_EXT_inline_uniform_block */
       .inlineUniformBlock = true,
       .descriptorBindingInlineUniformBlockUpdateAfterBind = true,
@@ -626,6 +630,38 @@ static uint32_t get_api_version(void)
 
 static unsigned
 get_custom_border_color_samplers(const struct pvr_device_info *dev_info);
+
+/* The memory of an image does not depend on its image layout on this
+ * device, so host image copies accept every layout it supports.
+ */
+static VkImageLayout pvr_host_copy_layouts[] = {
+   VK_IMAGE_LAYOUT_GENERAL,
+   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+   VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+   VK_IMAGE_LAYOUT_PREINITIALIZED,
+   VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+   VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+   VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+   VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+   VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+   VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+   VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+   VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+   VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT,
+};
+
+/* Identifies the memory layout of optimal tiling images for host image
+ * copies: optimal colour images are twiddled in the stock block order.
+ * Change it whenever that layout changes.
+ */
+static const uint8_t pvr_optimal_tiling_layout_uuid[VK_UUID_SIZE] = {
+   'p', 'v', 'r', '-', 'v', 'o', 'l', 'c',
+   'a', 'n', 'i', 'c', '-', 't', 'w', '1',
+};
 
 static bool pvr_physical_device_get_properties(
    const struct pvr_physical_device *const pdevice,
@@ -1083,7 +1119,18 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_UNIFORM_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_STORAGE_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = PVR_MAX_DYNAMIC_BUFFERS,
+
+      /* Vulkan 1.4 / VK_EXT_host_image_copy */
+      .copySrcLayoutCount = ARRAY_SIZE(pvr_host_copy_layouts),
+      .pCopySrcLayouts = pvr_host_copy_layouts,
+      .copyDstLayoutCount = ARRAY_SIZE(pvr_host_copy_layouts),
+      .pCopyDstLayouts = pvr_host_copy_layouts,
+      .identicalMemoryTypeRequirements = true,
    };
+
+   memcpy(properties->optimalTilingLayoutUUID,
+          pvr_optimal_tiling_layout_uuid,
+          sizeof(properties->optimalTilingLayoutUUID));
 
    if (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) {
       snprintf(properties->deviceName,
