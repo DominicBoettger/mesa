@@ -62,9 +62,15 @@ struct pvr_volcanic_render_ctx {
    struct pvr_bo *context_state_3d_bo;
 };
 
+/* TDM context store buffer of one core (libsrv_um TQ_ContextSwitchBuffer). */
+#define PVR_VOLCANIC_TDM_CTX_STORE_SIZE 0x180U
+#define PVR_VOLCANIC_TDM_CTX_STORE_ALIGNMENT 128U
+
 struct pvr_volcanic_transfer_ctx {
    struct pvr_device *device;
    struct pvr_winsys_transfer_ctx *ws_ctx;
+   /* TDM context store buffer (Laguna LGA6 only). */
+   struct pvr_bo *tdm_ctx_store_bo;
 };
 
 struct pvr_volcanic_pipeline {
@@ -456,8 +462,21 @@ enum pvr_volcanic_transfer_op_kind {
 
 
 
+/* One TDM job: control stream and end-of-tile program (pvr_volcanic_tdm.c). */
+struct pvr_volcanic_tdm_kick {
+   pvr_dev_addr_t ctrl_stream;
+   uint32_t eot_pds_info;
+   uint32_t eot_pds_code_offset;
+   uint32_t eot_pds_data_offset;
+};
+
 struct pvr_volcanic_transfer_op {
    uint32_t trace_upload_slot;
+   /* Recorded as a TDM job. The other fields still describe the op, for the
+    * CPU path when the job cannot be used at submit time.
+    */
+   bool tdm;
+   struct pvr_volcanic_tdm_kick tdm_kick;
    enum pvr_volcanic_transfer_op_kind kind;
    VkBuffer src_buffer;
    VkBuffer dst_buffer;
@@ -668,9 +687,6 @@ void pvr_volcanic_record_fill_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 struct pvr_volcanic_sub_cmd *
 pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                       enum pvr_sub_cmd_type type);
-VkResult
-pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
-                                      struct pvr_volcanic_sub_cmd *sub_cmd);
 
 VkResult pvr_volcanic_expand_indirect_draws(
    struct pvr_volcanic_cmd_buffer *work,
@@ -696,6 +712,31 @@ VkResult pvr_volcanic_transfer_ctx_create(
    enum pvr_winsys_ctx_priority priority,
    struct pvr_volcanic_transfer_ctx **ctx_out);
 void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx);
+
+struct pvr_buffer;
+struct pvr_queue;
+
+/* Record a buffer to image copy of a single-layer region as a TDM job.
+ * Returns false when the TDM path does not cover it; the command buffer
+ * status says whether that was an error.
+ */
+bool pvr_volcanic_tdm_record_buffer_to_image(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_buffer *buffer,
+   const struct pvr_image *image,
+   const VkBufferImageCopy2 *region,
+   struct pvr_volcanic_tdm_kick *kick);
+
+/* Submit a recorded TDM job after the queue's previous work. */
+VkResult pvr_volcanic_tdm_submit(struct pvr_device *device,
+                                 struct pvr_queue *queue,
+                                 const struct pvr_volcanic_tdm_kick *kick);
+
+/* Run one transfer op on the CPU. The caller waits for prior GPU work. */
+VkResult
+pvr_volcanic_execute_transfer_op(struct pvr_device *device,
+                                 struct pvr_volcanic_sub_cmd *sub_cmd,
+                                 const struct pvr_volcanic_transfer_op *op);
 
 struct pvr_image;
 struct pvr_volcanic_pbe_info;

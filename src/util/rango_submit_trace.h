@@ -47,6 +47,7 @@ enum rango_submit_phase {
    RANGO_UPLOAD_CALLER = 71,
    RANGO_UPLOAD_RECORD_LINK = 72,
    RANGO_UPLOAD_CALLER_FRAME = 73,
+   RANGO_TRANSFER_TDM_SUBMIT = 74,
 };
 
 extern uint32_t rango_pvr_span_begin(uint32_t phase, const void *key, int32_t aux,
