@@ -6,9 +6,9 @@
  * Volcanic queue-ordered UMA coherent transfers: copies, clears, fills and
  * blits are recorded on a PVR_SUB_CMD_TYPE_TRANSFER sub-command and executed
  * on the CPU at queue-submit time (see pvr_volcanic_queue.c), after waiting
- * for prior GPU work. All Volcanic 1D/2D optimal images are linear, so every
- * image transfer reduces to exact linear row copies via the image plane
- * layouts. Optimal 3D images use twiddled block addresses.
+ * for prior GPU work. Linear images are copied by rows; twiddled images
+ * (optimal 1D, 2D and 3D colour images) by block, through the shared block
+ * order of pvr_volcanic_twiddle.h.
  */
 
 #include "util/rango_submit_trace.h"
@@ -26,6 +26,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_volcanic_private.h"
+#include "pvr_volcanic_twiddle.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/texcompress_etc.h"
@@ -326,7 +327,9 @@ struct transfer_surface {
    uint32_t layers;
    unsigned bw, bh, bytes, copy_bytes, component_offset;
    uint64_t row_pitch, depth_pitch, layer_pitch, sample_pitch;
-   bool twiddled;
+   bool twiddled, twiddled_3d;
+   /* Power-of-two allocation of the mip level in blocks (twiddled only). */
+   uint32_t tw_width, tw_height, tw_depth;
 };
 
 static bool image_surface(const struct transfer_map *map,
@@ -391,7 +394,9 @@ static bool image_surface(const struct transfer_map *map,
    s->depth_pitch = layout.depthPitch;
    s->layer_pitch = layout.arrayPitch;
    s->sample_pitch = layout.size / image->vk.samples;
-   s->twiddled = image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+   s->twiddled = image->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
+                 image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+   s->twiddled_3d = image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
 
    if (!range_fits(layout.offset, layout.size, map->size) ||
        !layout.arrayPitch || layout.size > layout.arrayPitch ||
@@ -403,12 +408,26 @@ static bool image_surface(const struct transfer_map *map,
       return false;
 
    if (s->twiddled) {
-      /* Twiddling rounds each block dimension up to a power of two and
-       * allocates a minimum 4x4x4 cube, including for small mips.
+      /* The level is allocated as the image's power-of-two extent shifted
+       * right by the level (pvr_image_plane_init_physical_extent), 3D
+       * images in whole 4x4x4 cubes.
        */
-      uint64_t width = MAX2(util_next_power_of_two(s->extent.width), 4);
-      uint64_t height = MAX2(util_next_power_of_two(s->extent.height), 4);
-      uint64_t depth = MAX2(util_next_power_of_two(s->extent.depth), 4);
+      const VkExtent3D phys = plane->physical_extent;
+      s->tw_width = block_count(u_minify(phys.width, sub->mipLevel), s->bw);
+      s->tw_height = block_count(u_minify(phys.height, sub->mipLevel), s->bh);
+      s->tw_depth = u_minify(phys.depth, sub->mipLevel);
+      if (!util_is_power_of_two_nonzero(s->tw_width) ||
+          !util_is_power_of_two_nonzero(s->tw_height) ||
+          !util_is_power_of_two_nonzero(s->tw_depth) ||
+          s->extent.width > s->tw_width || s->extent.height > s->tw_height ||
+          s->extent.depth > s->tw_depth)
+         return false;
+      uint64_t width = s->tw_width, height = s->tw_height, depth = s->tw_depth;
+      if (s->twiddled_3d) {
+         width = align64(width, 4);
+         height = align64(height, 4);
+         depth = align64(depth, 4);
+      }
       if (width * height > s->sample_pitch / s->bytes / depth)
          return false;
    }
@@ -417,39 +436,22 @@ static bool image_surface(const struct transfer_map *map,
    return true;
 }
 
-/* Same ordering as usclib_twiddle3d: 4x4 slices inside a 4x4x4 cube,
- * followed by interleaved cube coordinates on the remaining active axes.
- */
-static uint64_t twiddled_block(const struct transfer_surface *s,
-                               uint32_t x,
-                               uint32_t y,
-                               uint32_t z)
-{
-   uint64_t index = (y & 1) | ((x & 1) << 1) | ((y & 2) << 1) | ((x & 2) << 2) |
-                    ((z & 3) << 4);
-   unsigned shift = 6;
-   for (uint64_t bit = 4;
-        bit < MAX3(s->extent.width, s->extent.height, s->extent.depth);
-        bit <<= 1) {
-      if (bit < s->extent.height)
-         index |= (uint64_t)!!(y & bit) << shift++;
-      if (bit < s->extent.width)
-         index |= (uint64_t)!!(x & bit) << shift++;
-      if (bit < s->extent.depth)
-         index |= (uint64_t)!!(z & bit) << shift++;
-   }
-   return index;
-}
-
 static uint8_t *surface_ptr(const struct transfer_surface *s,
                             uint32_t layer,
                             uint32_t z,
                             uint32_t y,
                             uint32_t x)
 {
-   uint64_t offset = s->twiddled ? twiddled_block(s, x, y, z) * s->bytes
-                                 : z * s->depth_pitch + y * s->row_pitch +
-                                      (uint64_t)x * s->bytes;
+   uint64_t offset;
+   if (s->twiddled_3d)
+      offset = pvr_volcanic_twiddle_index_3d(x, y, z, s->tw_width, s->tw_height,
+                                             s->tw_depth) * s->bytes;
+   else if (s->twiddled)
+      offset = (z * s->depth_pitch) +
+               pvr_volcanic_twiddle_index_2d(x, y, s->tw_width, s->tw_height) *
+                  s->bytes;
+   else
+      offset = z * s->depth_pitch + y * s->row_pitch + (uint64_t)x * s->bytes;
    return s->base + layer * s->layer_pitch + offset + s->component_offset;
 }
 
