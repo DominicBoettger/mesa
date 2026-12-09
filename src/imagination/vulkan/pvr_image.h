@@ -50,6 +50,15 @@ struct pvr_image_plane {
    struct pvr_mip_level mip_levels[14];
 };
 
+/* A run of backed pages of a sparse NPOT image (see pvr_image::sparse). */
+struct pvr_image_sparse_run {
+   /* Offset in the image's address range. */
+   uint64_t vma_offset;
+   /* Offset in the image's memory, after the bind offset. */
+   uint64_t mem_offset;
+   uint64_t size;
+};
+
 struct pvr_image {
    struct vk_image vk;
 
@@ -70,7 +79,28 @@ struct pvr_image {
 
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+
+   /* A twiddled image is laid out at power-of-two extents. When that
+    * leaves pages without a block, the image backs only the pages that
+    * hold blocks, as the stock driver does for NPOT images: its memory
+    * holds those pages back to back (size bytes) and binding maps each run
+    * at its place in a reservation of total_size. vma is then that
+    * reservation and mapped[] its run mappings.
+    */
+   struct {
+      uint32_t run_count;
+      struct pvr_image_sparse_run *runs;
+      struct pvr_winsys_vma_run *mapped;
+      VkDeviceSize size;
+      /* Bound memory offset; mapped[] is valid while vma is set. */
+      VkDeviceSize mem_offset;
+   } sparse;
 };
+
+static inline bool pvr_image_is_sparse(const struct pvr_image *image)
+{
+   return image->sparse.run_count != 0;
+}
 
 /* Gets the first plane and asserts we only have one plane. For use in areas
  * where we never want to deal with multiplanar images.
