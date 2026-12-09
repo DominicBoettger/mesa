@@ -2060,6 +2060,8 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
    vbit_set(w, 2, 14, in->proj ? 1U : 0U);
    vbit_set(w, 2, 1, in->array ? 1U : 0U);
    vbit_set(w, 2, 12, in->pplod ? 1U : 0U);
+   vbit_set(w, 2, 15, in->offsets ? 1U : 0U);
+   vbit_set(w, 2, 28, in->sample_index ? 1U : 0U);
    vbits_put(w, smp_img_bits, 9, im);
    vbits_put(w, smp_smp_bits, 9, sm);
    vbits_put(w, smp_dst_bits, 8, ds);
@@ -2103,6 +2105,8 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    out->proj = vbit_get(w, 2, 14) != 0;
    out->array = vbit_get(w, 2, 1) != 0;
    out->pplod = vbit_get(w, 2, 12) != 0;
+   out->offsets = vbit_get(w, 2, 15) != 0;
+   out->sample_index = vbit_get(w, 2, 28) != 0;
    out->lod_mode = (uint8_t)((w[0] >> 24) & 3U);
    out->lod_high = vbit_get(w, 0, 24) != 0;
 
@@ -8974,16 +8978,16 @@ imadd64_unfolded:
          mesa_loge("pco-volcanic: SMP texture address override is not encodable");
          return false;
       }
-      /* PCO packs texel offsets and the multisample index into a lookup
-       * word after the data, in Rogue's layout. The Volcanic sample has no
-       * field that tells the hardware the word is there, so it would sample
-       * without the offset or read sample 0. Fail closed until they are
-       * implemented as the stock compiler does them.
+      /* Texel offsets and the multisample index travel in one lookup word
+       * after the data (and after the LOD or gradients): u, v and w offsets
+       * in bits 0-5, 6-11 and 12-15, the sample index from bit 16, as PCO
+       * packs it. Two flags tell the hardware that the word is there (stock:
+       * sample parameter +0x21 for offsets, W2[15]; +0x2c for the sample
+       * index, W2[28]; BaseEmitSampleInstructionWithState packs the same
+       * word).
        */
-      if (pco_instr_get_soo(instr) || pco_instr_get_sno(instr)) {
-         mesa_loge("pco-volcanic: SMP texel offset or sample index is not encodable");
-         return false;
-      }
+      const bool offsets = pco_instr_get_soo(instr);
+      const bool sample_index = pco_instr_get_sno(instr);
       const bool fcnorm = pco_instr_get_fcnorm(instr);
       bool pplod = pco_instr_get_pplod(instr);
       uint8_t lodm = 3U;
@@ -9067,6 +9071,8 @@ imadd64_unfolded:
          .proj = proj,
          .array = array,
          .pplod = pplod,
+         .offsets = offsets,
+         .sample_index = sample_index,
          .img_base = img,
          .smp_base = smpb,
          .coord = coord,
