@@ -37,7 +37,9 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
+#include "util/bitset.h"
 #include "util/macros.h"
+#include "volcanic/pvr_volcanic_twiddle.h"
 #include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_image.h"
@@ -341,6 +343,200 @@ void pvr_DestroyImage(VkDevice _device,
    vk_image_destroy(&device->vk, pAllocator, &image->vk);
 }
 
+/* Block index of the block 1 << bit along one axis of a twiddled level. */
+static uint64_t pvr_image_twiddle_axis_bit(const struct pvr_image *image,
+                                           unsigned axis,
+                                           unsigned bit,
+                                           const uint32_t tw[3])
+{
+   uint32_t c[3] = { 0, 0, 0 };
+   c[axis] = 1U << bit;
+   if (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
+      return pvr_volcanic_twiddle_index_3d(c[0], c[1], c[2], tw[0], tw[1],
+                                           tw[2]);
+   return pvr_volcanic_twiddle_index_2d(c[0], c[1], tw[0], tw[1]);
+}
+
+static uint64_t pvr_image_twiddle_index(const struct pvr_image *image,
+                                        const uint32_t c[3],
+                                        const uint32_t tw[3])
+{
+   if (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
+      return pvr_volcanic_twiddle_index_3d(c[0], c[1], c[2], tw[0], tw[1],
+                                           tw[2]);
+   return pvr_volcanic_twiddle_index_2d(c[0], c[1], tw[0], tw[1]);
+}
+
+/* Marks the pages that hold blocks of one level of one layer. The block
+ * index is an OR of disjoint bits of x, y and z, and each axis puts its
+ * lower bits in lower index bits. So the blocks that share all index bits
+ * from chunk_bits up are the blocks that share all axis bits from a step
+ * per axis up: one aligned group of 1 << chunk_bits blocks, contiguous in
+ * memory and at most a page long. Visiting each group the level's extent
+ * reaches marks every page a block lies in.
+ */
+static void pvr_image_sparse_mark_level(const struct pvr_image *image,
+                                        const struct pvr_image_plane *plane,
+                                        uint32_t level,
+                                        uint64_t base,
+                                        uint64_t level_size,
+                                        unsigned cpp,
+                                        uint64_t page_size,
+                                        BITSET_WORD *pages)
+{
+   const VkFormat format = image->vk.format;
+   const unsigned bw = vk_format_get_blockwidth(format);
+   const unsigned bh = vk_format_get_blockheight(format);
+   const bool is_3d = image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+   uint32_t tw[3] = {
+      DIV_ROUND_UP(u_minify(plane->physical_extent.width, level), bw),
+      DIV_ROUND_UP(u_minify(plane->physical_extent.height, level), bh),
+      is_3d ? u_minify(plane->physical_extent.depth, level) : 1,
+   };
+   const uint32_t extent[3] = {
+      DIV_ROUND_UP(u_minify(image->vk.extent.width, level), bw),
+      DIV_ROUND_UP(u_minify(image->vk.extent.height, level), bh),
+      is_3d ? u_minify(image->vk.extent.depth, level) : 1,
+   };
+   if (is_3d) {
+      for (unsigned a = 0; a < 3; a++)
+         tw[a] = align(tw[a], 4);
+   }
+
+   const unsigned chunk_bits =
+      cpp >= page_size ? 0 : util_logbase2(page_size / cpp);
+   const uint64_t chunk_bytes = ((uint64_t)1 << chunk_bits) * cpp;
+   uint32_t step[3];
+   for (unsigned a = 0; a < 3; a++) {
+      unsigned bit = 0;
+      while ((1U << bit) < tw[a] &&
+             pvr_image_twiddle_axis_bit(image, a, bit, tw) >>
+                   chunk_bits ==
+                0)
+         bit++;
+      step[a] = 1U << bit;
+   }
+
+   uint32_t c[3];
+   for (c[2] = 0; c[2] < extent[2]; c[2] += step[2]) {
+      for (c[1] = 0; c[1] < extent[1]; c[1] += step[1]) {
+         for (c[0] = 0; c[0] < extent[0]; c[0] += step[0]) {
+            const uint64_t chunk = pvr_image_twiddle_index(image, c, tw) >>
+                                   chunk_bits;
+            const uint64_t start = base + chunk * chunk_bytes;
+            /* A level smaller than a chunk ends before the chunk does. */
+            const uint64_t end = MIN2(start + chunk_bytes, base + level_size);
+            const uint64_t first = start / page_size;
+            const uint64_t last = (end - 1) / page_size;
+            for (uint64_t p = first; p <= last; p++)
+               BITSET_SET(pages, p);
+         }
+      }
+   }
+}
+
+/* Twiddled Volcanic images back only the pages that hold blocks, as the
+ * stock driver does for NPOT images (CalculateNPOTTwiddleSparsePageMap,
+ * DevMemX_BindNPOTSparseImageMemory). A window-sized RGBA8 image at
+ * 2152x2076 is laid out at 4096x4096 (64 MiB) but has blocks in 4420 of
+ * its 16384 pages, in 50 runs.
+ */
+static VkResult pvr_image_init_sparse(struct pvr_device *device,
+                                      struct pvr_image *image)
+{
+   const struct pvr_winsys_ops *ops = device->ws->ops;
+   const uint64_t page_size = device->pdevice->ws->page_size;
+
+   if (device->pdevice->dev_info.ident.arch != PVR_DEVICE_ARCH_VOLCANIC ||
+       !ops->vma_map_run || !ops->vma_unmap_run || !ops->buffer_map_fixed ||
+       (image->memlayout != PVR_MEMLAYOUT_TWIDDLED &&
+        image->memlayout != PVR_MEMLAYOUT_3DTWIDDLED) ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT || image->plane_count != 1 ||
+       image->modifier_offset || image->vk.external_handle_types ||
+       (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                  VK_IMAGE_CREATE_PROTECTED_BIT)) ||
+       image->alignment % page_size || image->total_size % page_size)
+      return VK_SUCCESS;
+
+   const struct pvr_image_plane *plane = &image->planes[0];
+   const uint64_t page_count = image->total_size / page_size;
+   if (page_count > UINT32_MAX)
+      return VK_SUCCESS;
+
+   BITSET_WORD *pages =
+      calloc(BITSET_WORDS(page_count), sizeof(BITSET_WORD));
+   if (!pages)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const unsigned cpp = vk_format_get_blocksize(image->vk.format);
+   for (uint32_t layer = 0; layer < image->vk.array_layers; layer++) {
+      for (uint32_t level = 0; level < image->vk.mip_levels; level++) {
+         pvr_image_sparse_mark_level(image,
+                                     plane,
+                                     level,
+                                     plane->offset +
+                                        layer * plane->layer_size +
+                                        plane->mip_levels[level].offset,
+                                     plane->mip_levels[level].size,
+                                     cpp,
+                                     page_size,
+                                     pages);
+      }
+   }
+
+   uint32_t backed = 0, runs = 0;
+   for (uint32_t p = 0; p < page_count; p++) {
+      if (!BITSET_TEST(pages, p))
+         continue;
+      backed++;
+      if (!p || !BITSET_TEST(pages, p - 1))
+         runs++;
+   }
+
+   if (backed == page_count) {
+      free(pages);
+      return VK_SUCCESS;
+   }
+
+   void *mem = vk_zalloc(&device->vk.alloc,
+                         runs * (sizeof(*image->sparse.runs) +
+                                 sizeof(*image->sparse.mapped)),
+                         8,
+                         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!mem) {
+      free(pages);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   image->sparse.runs = mem;
+   image->sparse.mapped =
+      (struct pvr_winsys_vma_run *)(image->sparse.runs + runs);
+
+   uint64_t mem_offset = 0;
+   uint32_t r = 0;
+   for (uint32_t p = 0; p < page_count; p++) {
+      if (!BITSET_TEST(pages, p))
+         continue;
+      if (p && BITSET_TEST(pages, p - 1)) {
+         image->sparse.runs[r - 1].size += page_size;
+      } else {
+         image->sparse.runs[r++] = (struct pvr_image_sparse_run){
+            .vma_offset = p * page_size,
+            .mem_offset = mem_offset,
+            .size = page_size,
+         };
+      }
+      mem_offset += page_size;
+   }
+   free(pages);
+
+   assert(r == runs && mem_offset == (uint64_t)backed * page_size);
+   image->sparse.run_count = runs;
+   image->sparse.size = mem_offset;
+
+   return VK_SUCCESS;
+}
+
 VkResult pvr_image_init(struct pvr_device *device,
                         const VkImageCreateInfo *pCreateInfo,
                         struct pvr_image *image)
@@ -372,13 +568,104 @@ VkResult pvr_image_init(struct pvr_device *device,
    pvr_image_setup_mip_levels(image, layer_alignment);
    if (image->modifier_offset > UINT64_MAX - align64(image->total_size, image->alignment))
       return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+
+   /* Last: nothing after it may fail, the callers do not fini on error. */
+   return pvr_image_init_sparse(device, image);
+}
+
+/* Unmaps the runs in reverse and frees the reservation. If a run cannot be
+ * unmapped its addresses may still be mapped, so the reservation is kept
+ * rather than handed out again.
+ */
+static void pvr_image_unmap_sparse_runs(struct pvr_device *device,
+                                        struct pvr_image *image,
+                                        struct pvr_winsys_vma *reservation,
+                                        uint32_t count)
+{
+   const struct pvr_winsys_ops *ops = device->ws->ops;
+   bool failed = false;
+
+   while (count--) {
+      if (ops->vma_unmap_run(reservation, &image->sparse.mapped[count]) !=
+          VK_SUCCESS)
+         failed = true;
+   }
+
+   if (!failed)
+      ops->heap_free(reservation);
+}
+
+/* The runs stay mapped until the image is destroyed or its bind fails:
+ * only then does the application guarantee that no job uses it.
+ */
+static VkResult pvr_image_bind_sparse(struct pvr_device *device,
+                                      struct pvr_image *image,
+                                      struct pvr_device_memory *mem,
+                                      VkDeviceSize offset)
+{
+   const struct pvr_winsys_ops *ops = device->ws->ops;
+   struct pvr_winsys_vma *reservation;
+   VkResult result;
+
+   if (offset % device->heaps.general_heap->page_size ||
+       offset >= mem->bo->size || image->sparse.size > mem->bo->size - offset)
+      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Image binding exceeds the backing buffer");
+
+   result = ops->heap_alloc(device->heaps.general_heap,
+                            image->total_size,
+                            image->alignment,
+                            &reservation);
+   if (result != VK_SUCCESS)
+      return result;
+
+   for (uint32_t i = 0; i < image->sparse.run_count; i++) {
+      const struct pvr_image_sparse_run *run = &image->sparse.runs[i];
+
+      result = ops->vma_map_run(reservation,
+                                run->vma_offset,
+                                mem->bo,
+                                offset + run->mem_offset,
+                                run->size,
+                                &image->sparse.mapped[i]);
+      if (result != VK_SUCCESS) {
+         pvr_image_unmap_sparse_runs(device, image, reservation, i);
+         return result;
+      }
+   }
+
+   image->vma = reservation;
+   image->dev_addr = reservation->dev_addr;
+   image->sparse.mem_offset = offset;
+
    return VK_SUCCESS;
+}
+
+static void pvr_image_unbind(struct pvr_device *device, struct pvr_image *image)
+{
+   if (!image->vma)
+      return;
+
+   if (pvr_image_is_sparse(image))
+      pvr_image_unmap_sparse_runs(device,
+                                  image,
+                                  image->vma,
+                                  image->sparse.run_count);
+   else
+      pvr_unbind_memory(device, image->vma);
+
+   image->vma = NULL;
+   image->dev_addr = PVR_DEV_ADDR_INVALID;
 }
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 {
-   if (image->vma)
-      pvr_unbind_memory(device, image->vma);
+   pvr_image_unbind(device, image);
+
+   vk_free(&device->vk.alloc, image->sparse.runs);
+   image->sparse.runs = NULL;
+   image->sparse.mapped = NULL;
+   image->sparse.run_count = 0;
 }
 
 /* clang-format off */
@@ -442,8 +729,15 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
       }
 #endif
 
-      if (__builtin_add_overflow(offset, image->modifier_offset, &offset) ||
-          offset >= mem->bo->size || image->total_size > mem->bo->size - offset)
+      /* Sparse images never take a view of a whole-memory mapping: their
+       * runs are mappings of their own.
+       */
+      if (pvr_image_is_sparse(image))
+         result = pvr_image_bind_sparse(device, image, mem, offset);
+      else if (__builtin_add_overflow(offset, image->modifier_offset,
+                                      &offset) ||
+               offset >= mem->bo->size ||
+               image->total_size > mem->bo->size - offset)
          result = vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                             "Image binding exceeds the backing buffer");
       else
@@ -458,9 +752,7 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
          while (i--) {
             VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
 
-            pvr_unbind_memory(device, image->vma);
-            image->vma = NULL;
-            image->dev_addr = PVR_DEV_ADDR_INVALID;
+            pvr_image_unbind(device, image);
          }
 
          return result;

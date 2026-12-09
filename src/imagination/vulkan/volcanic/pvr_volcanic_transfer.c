@@ -18,6 +18,8 @@
 #include <string.h>
 #include <vulkan/vulkan.h>
 
+#include <sys/mman.h>
+
 #include "pvr_buffer.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
@@ -245,7 +247,65 @@ struct transfer_map {
    VkBufferUsageFlags2 buffer_usage;
    uint8_t *data;
    VkDeviceSize size;
+   /* A sparse image's runs laid out in a reservation (transfer_map_sparse);
+    * NULL for a mapping of the whole BO.
+    */
+   void *sparse_map;
 };
+
+/* A sparse image's memory holds only the pages with blocks, back to back.
+ * Lay them out for the CPU as the GPU sees them: a reservation of the
+ * image's size with each run mapped at its place. The gaps hold no
+ * blocks, so the copies never touch them.
+ */
+static VkResult transfer_map_sparse(const struct pvr_winsys_ops *ops,
+                                    struct pvr_image *image,
+                                    bool write,
+                                    struct transfer_map *map)
+{
+   struct pvr_winsys_bo *bo = image->sparse.mapped[0].bo;
+   VkResult result;
+
+   if (!bo || !ops->buffer_map_fixed || image->total_size > SIZE_MAX)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+
+   uint8_t *base = mmap(NULL,
+                        image->total_size,
+                        PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                        -1,
+                        0);
+   if (base == MAP_FAILED)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+   for (uint32_t i = 0; i < image->sparse.run_count; i++) {
+      const struct pvr_image_sparse_run *run = &image->sparse.runs[i];
+
+      result = ops->buffer_map_fixed(bo,
+                                     image->sparse.mem_offset + run->mem_offset,
+                                     run->size,
+                                     base + run->vma_offset);
+      if (result != VK_SUCCESS)
+         goto err_unmap;
+   }
+
+   if (ops->buffer_cpu_sync) {
+      result = ops->buffer_cpu_sync(bo, true, !write, write);
+      if (result != VK_SUCCESS)
+         goto err_unmap;
+   }
+
+   map->bo = bo;
+   map->image = image;
+   map->sparse_map = base;
+   map->data = base;
+   map->size = image->total_size;
+   return VK_SUCCESS;
+
+err_unmap:
+   munmap(base, image->total_size);
+   return result;
+}
 
 static VkResult transfer_map(const struct pvr_winsys_ops *ops,
                              VkBuffer buffer_handle,
@@ -259,6 +319,9 @@ static VkResult transfer_map(const struct pvr_winsys_ops *ops,
       return VK_SUCCESS;
    if (buffer && buffer->cached_upload)
       return VK_ERROR_DEVICE_LOST;
+
+   if (image && image->vma && pvr_image_is_sparse(image))
+      return transfer_map_sparse(ops, image, write, map);
 
    struct pvr_winsys_vma *vma = image ? image->vma : buffer->vma;
    if (!vma || !vma->bo || vma->bo->size > SIZE_MAX ||
@@ -297,6 +360,11 @@ static VkResult transfer_unmap(const struct transfer_map *map, bool write)
    VkResult sync = VK_SUCCESS;
    if (ops->buffer_cpu_sync)
       sync = ops->buffer_cpu_sync(map->bo, false, !write, write);
+
+   if (map->sparse_map) {
+      munmap(map->sparse_map, map->size);
+      return sync;
+   }
 
    VkResult result = ops->buffer_unmap(map->bo, false);
    return sync != VK_SUCCESS ? sync : result;
