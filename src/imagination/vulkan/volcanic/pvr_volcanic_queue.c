@@ -650,7 +650,7 @@ pack_ds_zls(const struct pvr_device_info *dev_info,
    const bool all_formats = dev_info->quirks.has_laguna_zls_formats;
    const struct pvr_image_view *view =
       sub->depth_view ? sub->depth_view : sub->stencil_view;
-   if (!sub->spm_color_store || !view ||
+   if (!(sub->spm_color_store || sub->spm_scratch) || !view ||
        (sub->depth_view && sub->stencil_view && sub->depth_view != sub->stencil_view) ||
        sub->ds_multiview_or_resolve ||
        view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D || view->vk.base_mip_level ||
@@ -854,7 +854,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    };
 
    const bool enable_bg_tag =
-      sub_cmd->spm_color_store || sub_cmd->color_clear_mask || sub_cmd->color_load_mask;
+      sub_cmd->spm_color_store || sub_cmd->spm_scratch ||
+      sub_cmd->color_clear_mask || sub_cmd->color_load_mask;
    const bool has_draws = (sub_cmd->draw_count > 0U);
    /* Opt-in: true_no_scissor_* matches has_draws==false (NO-OP when unset).
     * pvr_laguna copies these ISP bases into CMDTA ppp_scissor_base/ppp_dbias_base.
@@ -942,6 +943,28 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    if (!submit_info.fragment.fw_stream_len)
       return vk_errorf(device, VK_ERROR_UNKNOWN, "Volcanic fragment stream exceeds capacity");
 
+   /* With a scratch buffer the partial-render job stores its tiles there,
+    * with its own PBE words and end-of-tile program. Laguna pairs the two
+    * jobs and lets only the PBE words, the end of tile and the background
+    * triples differ, so everything else comes from the same frag_info.
+    */
+   uint8_t pr_stream[sizeof(submit_info.fragment.fw_stream)];
+   uint32_t pr_stream_len = 0U;
+   if (sub_cmd->spm_scratch) {
+      struct pvr_volcanic_kmd_frag_stream_info pr_info = frag_info;
+      memcpy(pr_info.pbe_word[0],
+             sub_cmd->pr_pbe_reg_words,
+             sizeof(sub_cmd->pr_pbe_reg_words));
+      pr_info.event_pixel_pds_data = sub_cmd->pr_eot_pds_data_offset;
+      pr_stream_len = pvr_volcanic_pack_kmd_frag_stream(dev_info,
+                                                        &pr_info,
+                                                        pr_stream,
+                                                        sizeof(pr_stream));
+      if (!pr_stream_len)
+         return vk_errorf(device, VK_ERROR_UNKNOWN,
+                          "Volcanic partial-render stream exceeds capacity");
+   }
+
    rango_submit_end(&trace_entry);
    RANGO_PHASE(syncs, GRAPHICS_CREATE_SYNCS, sub_cmd, -1, 0);
    submit_info.rt_dataset = rt_dataset->ws_rt_dataset;
@@ -986,6 +1009,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    }
    submit_info.fragment_pr = submit_info.fragment;
    submit_info.fragment_pr.wait = NULL;
+   if (pr_stream_len) {
+      memcpy(submit_info.fragment_pr.fw_stream, pr_stream, pr_stream_len);
+      submit_info.fragment_pr.fw_stream_len = pr_stream_len;
+   }
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
       const uint64_t *rdesc =
