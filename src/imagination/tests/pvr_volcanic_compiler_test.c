@@ -6388,7 +6388,9 @@ static void test_volcanic_color_only_discard(pco_ctx *volcanic_ctx)
       ralloc_free(b.shader);
    }
 
-   /* 6. Unverified SAVMSK must fail closed even on a non-discard shader. */
+   /* 6. SAVMSK.VM (sample_mask_in) encodes as the shipping compiler's move
+    *    from sr48 on a non-discard shader.
+    */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                      pco_ctx_nir_options(volcanic_ctx),
@@ -6422,8 +6424,8 @@ static void test_volcanic_color_only_discard(pco_ctx *volcanic_ctx)
          abort();
       pco_process_ir(volcanic_ctx, shader);
       pco_encode_ir(volcanic_ctx, shader);
-      if (pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK ||
-          pco_shader_binary_size(shader) != 0U)
+      if (pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK ||
+          pco_shader_binary_size(shader) == 0U)
          abort();
 
       ralloc_free(b.shader);

@@ -9074,14 +9074,40 @@ imadd64_unfolded:
       break;
    }
 
-   case PCO_OP_SAVMSK:
-      /* Volcanic coverage-mask SR read (sr54/sr55) is not yet verified on
-       * DXT-48-1536 silicon and triggers a 3D DM HWR; fail closed before
-       * submission instead of emitting an unverified SR read. Stock reads
-       * no coverage SR: it hands the mask to the ISP feedback group.
+   case PCO_OP_SAVMSK: {
+      /* The shipping compiler lowers SAVEMASK to plain moves from special
+       * registers (ConvertSaveMaskInstruction): mode 0 (VM) reads sr48,
+       * mode 1 (ICM) sr49 and mode 2 (ICMOC) sr50. Its mode numbers are the
+       * Rogue msk_mode values PCO uses. Mode 3 (ICMI) writes two components
+       * and mode 4 (CAXY) is an instruction of its own, which PCO does not
+       * build for Volcanic; both stay refused. sr54/sr55 belong to CAXY and
+       * must not be read with a move. Alpha-to-coverage needs no read: stock
+       * hands the coverage to the ISP feedback group.
        */
-      mesa_loge("pco-volcanic: unsupported PCO op 'savmsk' (failing closed)");
-      return false;
+      static const uint16_t savmsk_sr[] = {
+         [PCO_SAVMSK_MODE_VM] = PCO_VOLCANIC_SR_SAVMSK_VM,
+         [PCO_SAVMSK_MODE_ICM] = PCO_VOLCANIC_SR_SAVMSK_ICM,
+         [PCO_SAVMSK_MODE_ICMOC] = PCO_VOLCANIC_SR_SAVMSK_ICMOC,
+      };
+      enum pco_savmsk_mode mode = pco_instr_get_savmsk_mode(instr);
+      struct pco_volcanic_reg dst;
+      if (mode >= ARRAY_SIZE(savmsk_sr) || rpt != 1U ||
+          !pco_ref_is_null(instr->dest[1]) ||
+          pco_ref_get_chans(instr->dest[0]) != 1U) {
+         mesa_loge("pco-volcanic: unsupported PCO op 'savmsk' (failing closed)");
+         return false;
+      }
+      if (!vmap_ref(vc, instr->dest[0], &dst) ||
+          !vemit_reg_copy(vc,
+                          cc,
+                          dst,
+                          pco_vreg(PCO_VOLCANIC_BANK_SR, savmsk_sr[mode]),
+                          false,
+                          false,
+                          false))
+         return false;
+      break;
+   }
 
    case PCO_OP_EMITPIX: {
       /* Volcanic EOT PBE writeout: CTRL.WOP (0x8000021c) followed by
