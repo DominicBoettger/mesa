@@ -8974,6 +8974,16 @@ imadd64_unfolded:
          mesa_loge("pco-volcanic: SMP texture address override is not encodable");
          return false;
       }
+      /* PCO packs texel offsets and the multisample index into a lookup
+       * word after the data, in Rogue's layout. The Volcanic sample has no
+       * field that tells the hardware the word is there, so it would sample
+       * without the offset or read sample 0. Fail closed until they are
+       * implemented as the stock compiler does them.
+       */
+      if (pco_instr_get_soo(instr) || pco_instr_get_sno(instr)) {
+         mesa_loge("pco-volcanic: SMP texel offset or sample index is not encodable");
+         return false;
+      }
       const bool fcnorm = pco_instr_get_fcnorm(instr);
       bool pplod = pco_instr_get_pplod(instr);
       uint8_t lodm = 3U;
