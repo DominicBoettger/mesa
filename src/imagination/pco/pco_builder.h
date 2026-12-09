@@ -463,7 +463,7 @@ static inline void pco_builder_insert_igrp(pco_builder *b, pco_igrp *igrp)
  * \param[in] instr The instruction.
  * \return True if the instruction has the default execution condition.
  */
-static inline bool pco_instr_has_default_exec(pco_instr *instr)
+static inline bool pco_instr_has_default_exec(const pco_instr *instr)
 {
    if (!pco_instr_has_exec_cnd(instr))
       return true;
