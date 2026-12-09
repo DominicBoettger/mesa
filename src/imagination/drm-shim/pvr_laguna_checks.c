@@ -380,6 +380,75 @@ static int check_transfer_job(const struct drm_pvr_job *job, const struct pvr_la
    return 0;
 }
 
+/* pvr_laguna_prepare_render_groups() and pvr_laguna_finish_ta(): on Laguna
+ * every geometry job starts a group of three, the geometry job, its
+ * partial-render (PR) fragment job and the full fragment job, for the same
+ * context and HWRT dataset. PBE words, the event (EOT) PDS words and the
+ * background triples may differ between PR and full; the depth/stencil
+ * state, the ISP control derived from it, the scissor and depth-bias
+ * tables must not. The kernel compares the packed fields; their stream
+ * sources are compared here (ISP control and flags 7/8 follow from ZLSCTL
+ * and the D24S8 extension). The kernel's check that the fragment jobs
+ * depend on the geometry job (drm_sched) is not mirrored.
+ */
+static const struct {
+   unsigned off, bytes;
+   const char *name;
+} laguna_pr_same[] = {
+   { OFF_SCISSOR, 8, "scissor table" },
+   { OFF_DBIAS, 8, "depth-bias table" },
+   { OFF_ZLSCTL, 8, "ZLSCTL" },
+   { OFF_ZLS_BASE, 8, "depth load/store base" },
+   { OFF_SLS_BASE, 8, "stencil load/store base" },
+   { OFF_BGOBJDEPTH, 4, "background depth" },
+   { OFF_BGOBJVALS, 4, "background values" },
+   { OFF_ZLS_STRIDE, 4, "depth layer stride" },
+   { OFF_SLS_STRIDE, 4, "stencil layer stride" },
+};
+
+static int check_render_group(const struct drm_pvr_job *geom, const struct drm_pvr_job *pr,
+                              const struct drm_pvr_job *full)
+{
+   if (pr->type != DRM_PVR_JOB_TYPE_FRAGMENT || full->type != DRM_PVR_JOB_TYPE_FRAGMENT ||
+       !(pr->flags & DRM_PVR_SUBMIT_JOB_FRAG_CMD_PARTIAL_RENDER) ||
+       (full->flags & DRM_PVR_SUBMIT_JOB_FRAG_CMD_PARTIAL_RENDER))
+      return refuse_what("render group", EINVAL, "geometry job not followed by a PR fragment job and a full fragment job");
+   if (pr->context_handle != geom->context_handle || full->context_handle != geom->context_handle ||
+       pr->hwrt.set_handle != geom->hwrt.set_handle || full->hwrt.set_handle != geom->hwrt.set_handle)
+      return refuse_what("render group", EINVAL, "PR or full fragment job on another context or HWRT dataset");
+
+   const uint8_t *a = (const uint8_t *)(uintptr_t)pr->cmd_stream;
+   const uint8_t *b = (const uint8_t *)(uintptr_t)full->cmd_stream;
+   if (pr->cmd_stream_len != full->cmd_stream_len)
+      return refuse_what("render group", EINVAL, "PR and full fragment streams differ in the D24S8 extension");
+   for (unsigned i = 0; i < ARRAY_SIZE(laguna_pr_same); i++) {
+      if (memcmp(a + laguna_pr_same[i].off, b + laguna_pr_same[i].off, laguna_pr_same[i].bytes)) {
+         fprintf(stderr, "pvr-drm-shim: laguna: PR and full differ in the %s\n", laguna_pr_same[i].name);
+         return refuse_what("render group", EINVAL, "PR and full fragment jobs differ in depth/stencil, scissor or depth-bias state");
+      }
+   }
+   if (full->cmd_stream_len == LAGUNA_D24S8_STREAM_BYTES &&
+       memcmp(a + LAGUNA_FRAG_STREAM_BYTES, b + LAGUNA_FRAG_STREAM_BYTES,
+              LAGUNA_D24S8_STREAM_BYTES - LAGUNA_FRAG_STREAM_BYTES))
+      return refuse_what("render group", EINVAL, "PR and full fragment jobs differ in the ZLS words");
+   return 0;
+}
+
+int pvr_laguna_check_groups(const struct drm_pvr_job *jobs, uint32_t count)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      if (jobs[i].type != DRM_PVR_JOB_TYPE_GEOMETRY && jobs[i].type != DRM_PVR_JOB_TYPE_FRAGMENT)
+         continue;
+      if (jobs[i].type != DRM_PVR_JOB_TYPE_GEOMETRY || count - i < 3)
+         return refuse_what("render group", EINVAL, "fragment job outside a geometry, PR, full group");
+      int err = check_render_group(&jobs[i], &jobs[i + 1], &jobs[i + 2]);
+      if (err)
+         return err;
+      i += 2;
+   }
+   return 0;
+}
+
 int pvr_laguna_check_job(const struct drm_pvr_job *job, const struct pvr_laguna_quirks *q)
 {
    switch (job->type) {

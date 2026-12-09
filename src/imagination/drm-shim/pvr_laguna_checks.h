@@ -26,5 +26,6 @@ struct pvr_laguna_quirks {
 
 /* 0, or the negative errno the Laguna kernel returns for this job. */
 int pvr_laguna_check_job(const struct drm_pvr_job *job, const struct pvr_laguna_quirks *q);
+int pvr_laguna_check_groups(const struct drm_pvr_job *jobs, uint32_t count);
 
 #endif
