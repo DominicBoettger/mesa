@@ -550,7 +550,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    unsigned smp_binding;
    pco_unpack_desc(tex->sampler_index, &smp_desc_set, &smp_binding);
 
-   bool hw_array_support = false;
+   /* Volcanic samples arrays in hardware (see pco_emit_nir_smp()). */
+   bool hw_array_support = is_volcanic(dev_info);
    bool hw_int_support =
       PCO_DEBUG(INT_SMP)
          ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
@@ -748,8 +749,13 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    if (tex->is_array && tex->op != nir_texop_lod) {
       if (hw_array_support) {
-         params.array_index = int_array_index;
-         UNREACHABLE("Hardware support for array indexing not implemented");
+         /* The layer goes to the hardware in the coordinates' format, as
+          * the stock compiler passes it (unrounded for float coordinates);
+          * the hardware rounds and clamps it with the texture state's layer
+          * count. A cube array's layer is the cube index.
+          */
+         params.array_index =
+            use_int_coords ? int_array_index : float_array_index;
       } else {
          nir_def *array_index = int_array_index;
          assert(array_index);
@@ -1116,7 +1122,8 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                             ? intr->src[3].ssa
                             : NULL;
 
-   bool hw_array_support = false;
+   /* Volcanic samples arrays in hardware (see pco_emit_nir_smp()). */
+   bool hw_array_support = is_volcanic(dev_info);
    bool hw_int_support =
       PCO_DEBUG(INT_SMP)
          ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
@@ -1607,8 +1614,9 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    if (is_array) {
       if (hw_array_support) {
-         params.array_index = int_array_index;
-         UNREACHABLE("Hardware support for array indexing not implemented");
+         /* The layer in the coordinates' format; the hardware clamps it. */
+         params.array_index =
+            hw_int_support ? int_array_index : float_array_index;
       } else {
          nir_def *array_index = int_array_index;
          assert(array_index);

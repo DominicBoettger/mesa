@@ -2058,6 +2058,7 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
    vbit_set(w, 1, 27, in->int_coords ? 1U : 0U);
    vbit_set(w, 2, 25, in->nncoords ? 1U : 0U);
    vbit_set(w, 2, 14, in->proj ? 1U : 0U);
+   vbit_set(w, 2, 1, in->array ? 1U : 0U);
    vbit_set(w, 2, 12, in->pplod ? 1U : 0U);
    vbits_put(w, smp_img_bits, 9, im);
    vbits_put(w, smp_smp_bits, 9, sm);
@@ -2100,6 +2101,7 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    out->int_coords = vbit_get(w, 1, 27) != 0;
    out->nncoords = vbit_get(w, 2, 25) != 0;
    out->proj = vbit_get(w, 2, 14) != 0;
+   out->array = vbit_get(w, 2, 1) != 0;
    out->pplod = vbit_get(w, 2, 12) != 0;
    out->lod_mode = (uint8_t)((w[0] >> 24) & 3U);
    out->lod_high = vbit_get(w, 0, 24) != 0;
@@ -8960,6 +8962,18 @@ imadd64_unfolded:
       const bool int_coords = pco_instr_get_integer(instr);
       const bool nncoords = pco_instr_get_nncoords(instr);
       const bool proj = pco_instr_get_proj(instr);
+      /* The array flag says that the layer follows the coordinates (and the
+       * projector), in their format (stock: SetupImageArrayParameters,
+       * sample parameter +0x22, W2[1]). The hardware clamps the layer with
+       * the texture state's layer count. There is no texture address
+       * override on Volcanic, so a sample that still carries one fails
+       * closed instead of reading the image base.
+       */
+      const bool array = pco_instr_get_array(instr);
+      if (pco_instr_get_tao(instr)) {
+         mesa_loge("pco-volcanic: SMP texture address override is not encodable");
+         return false;
+      }
       const bool fcnorm = pco_instr_get_fcnorm(instr);
       bool pplod = pco_instr_get_pplod(instr);
       uint8_t lodm = 3U;
@@ -9041,6 +9055,7 @@ imadd64_unfolded:
          .int_coords = int_coords,
          .nncoords = nncoords,
          .proj = proj,
+         .array = array,
          .pplod = pplod,
          .img_base = img,
          .smp_base = smpb,
