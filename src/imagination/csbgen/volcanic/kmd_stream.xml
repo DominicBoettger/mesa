@@ -108,6 +108,18 @@ Verified provenance:
     <field name="tpu" size="32" type="uint"/>
   </stream>
 
+  <!-- Laguna TDM transfer job (quirk LGA6, 0x4c474136). The kernel fills
+       the frame number, the TDM constants and the flags of the firmware
+       command; reserved must be zero. -->
+  <stream name="CMD_TRANSFER_TDM" length="8">
+    <field name="tdm_ctx_store_base" size="64" type="address" shift="0"/>
+    <field name="tdm_ctrl_stream_base" size="64" type="address" shift="0"/>
+    <field name="tdm_eot_pds_info" size="32" type="uint"/>
+    <field name="tdm_eot_pds_code" size="32" type="uint"/>
+    <field name="tdm_eot_pds_data" size="32" type="uint"/>
+    <field name="reserved" size="32" type="uint"/>
+  </stream>
+
   <stream name="CMD_FRAG" length="100">
     <field name="isp_scissor_base" size="64" type="address" shift="0"/>
     <field name="isp_dbias_base" size="64" type="address" shift="0"/>
