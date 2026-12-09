@@ -140,14 +140,14 @@ add_txf_sampler(nir_builder *b, nir_tex_instr *tex, pco_common_data *common)
    pco_unpack_desc(tex->texture_index, &desc_set, &binding);
    nir_def *elem = deref_src->src.ssa;
 
-   /* If it's not a combined image/sampler, use the point sampler. */
-   if (!is_comb_img_smp(desc_set, binding, common)) {
-      desc_set = PCO_POINT_SAMPLER;
-      binding = PCO_POINT_SAMPLER;
-      elem = nir_imm_int(b, 0);
-
-      common->uses.point_sampler = true;
-   }
+   /* A texel fetch ignores the sampler (Vulkan: OpImageFetch has no
+    * sampler), so always use the point sampler, also for a combined
+    * image/sampler: its filter would otherwise apply to the fetch.
+    */
+   desc_set = PCO_POINT_SAMPLER;
+   binding = PCO_POINT_SAMPLER;
+   elem = nir_imm_int(b, 0);
+   common->uses.point_sampler = true;
 
    tex->sampler_index = pco_pack_desc(desc_set, binding);
    nir_tex_instr_add_src(tex, nir_tex_src_backend2, elem);
