@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "compiler/nir/nir_builder.h"
@@ -30,14 +31,18 @@
 #include "pvr_volcanic_private.h"
 #include "pvr_volcanic_shader_layout.h"
 #include "util/bitset.h"
+#include "util/blob.h"
+#include "util/mesa-blake3.h"
 #include "util/ralloc.h"
 #include "vk_blend.h"
+#include "util/u_call_once.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_format.h"
 #include "vk_log.h"
 #include "vk_object.h"
 #include "vk_pipeline.h"
+#include "vk_pipeline_cache.h"
 #include "vk_pipeline_layout.h"
 #include "vk_util.h"
 
@@ -2530,6 +2535,432 @@ static VkResult pvr_volcanic_graphics_fs_finish(struct pvr_device *device,
    return result;
 }
 
+/* ------------------------------------------------------------------ */
+/* Graphics pipeline cache                                             */
+/* ------------------------------------------------------------------ */
+
+/* The compiler and the pipeline code read a number of PVR_* and PCO_*
+ * environment variables that change the generated code. Cached shaders
+ * must not be reused under different settings, so their values are part
+ * of every key.
+ */
+static blake3_hash pvr_volcanic_compiler_env_blake3;
+static util_once_flag pvr_volcanic_compiler_env_once = UTIL_ONCE_FLAG_INIT;
+
+static int pvr_volcanic_compare_env(const void *a, const void *b)
+{
+   return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void pvr_volcanic_hash_compiler_env(void)
+{
+   extern char **environ;
+   struct mesa_blake3 ctx;
+   uint32_t count = 0U;
+
+   for (char **e = environ; e && *e; e++)
+      count += !strncmp(*e, "PVR_", 4) || !strncmp(*e, "PCO_", 4);
+
+   const char **vars = count ? malloc(count * sizeof(*vars)) : NULL;
+   uint32_t n = 0U;
+   if (vars) {
+      for (char **e = environ; *e && n < count; e++) {
+         if (!strncmp(*e, "PVR_", 4) || !strncmp(*e, "PCO_", 4))
+            vars[n++] = *e;
+      }
+      qsort(vars, n, sizeof(*vars), pvr_volcanic_compare_env);
+   }
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, &count, sizeof(count));
+   for (uint32_t i = 0U; i < n; i++)
+      _mesa_blake3_update(&ctx, vars[i], strlen(vars[i]) + 1U);
+   /* An allocation failure leaves the variables unhashed; make sure such a
+    * key cannot match one that hashed them.
+    */
+   const bool complete = n == count;
+   _mesa_blake3_update(&ctx, &complete, sizeof(complete));
+   _mesa_blake3_final(&ctx, pvr_volcanic_compiler_env_blake3);
+   free(vars);
+}
+
+struct pvr_volcanic_gfx_cache_stage {
+   /* The shader data after encoding, as pco_shader_data() returns it. */
+   pco_data data;
+   uint32_t binary_size;
+   uint8_t *binary;
+};
+
+/* Pipeline state that compilation derives from NIR and that the cached
+ * shaders do not reproduce. Plain data, serialized as it is.
+ */
+struct pvr_volcanic_gfx_cache_derived {
+   /* Vertex attribute placement before translation, for the vi[] mapping. */
+   pco_range vs_attribs[VERT_ATTRIB_MAX];
+   pco_range vs_xfb_range;
+   uint32_t xfb_strides[PVR_XFB_MAX_BUFFERS];
+   uint32_t fs_fragcoord_vp_start;
+   uint32_t fs_fragcoord_vp_count;
+   uint32_t vs_nir_instr_count;
+   uint32_t fs_nir_instr_count;
+   uint8_t xfb_buffers_written;
+   bool has_xfb;
+   bool has_fs;
+};
+
+struct pvr_volcanic_gfx_cache_entry {
+   struct vk_pipeline_cache_object base;
+   blake3_hash key;
+   struct pvr_volcanic_gfx_cache_derived derived;
+   struct pvr_volcanic_gfx_cache_stage vs;
+   struct pvr_volcanic_gfx_cache_stage fs;
+};
+
+static const struct vk_pipeline_cache_object_ops pvr_volcanic_gfx_cache_ops;
+
+static struct pvr_volcanic_gfx_cache_entry *
+pvr_volcanic_gfx_cache_entry_create(struct vk_device *device,
+                                    const void *key_data,
+                                    size_t key_size)
+{
+   struct pvr_volcanic_gfx_cache_entry *entry;
+
+   assert(key_size == sizeof(entry->key));
+   entry = vk_zalloc(&device->alloc, sizeof(*entry), 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!entry)
+      return NULL;
+
+   memcpy(entry->key, key_data, sizeof(entry->key));
+   vk_pipeline_cache_object_init(device, &entry->base,
+                                 &pvr_volcanic_gfx_cache_ops,
+                                 entry->key, sizeof(entry->key));
+   return entry;
+}
+
+static void pvr_volcanic_gfx_cache_stage_fini(struct vk_device *device,
+                                              struct pvr_volcanic_gfx_cache_stage *stage)
+{
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++)
+      vk_free(&device->alloc, stage->data.common.desc_sets[s].bindings);
+   vk_free(&device->alloc, stage->binary);
+}
+
+static void pvr_volcanic_gfx_cache_destroy(struct vk_device *device,
+                                           struct vk_pipeline_cache_object *object)
+{
+   struct pvr_volcanic_gfx_cache_entry *entry =
+      container_of(object, struct pvr_volcanic_gfx_cache_entry, base);
+
+   pvr_volcanic_gfx_cache_stage_fini(device, &entry->vs);
+   if (entry->derived.has_fs)
+      pvr_volcanic_gfx_cache_stage_fini(device, &entry->fs);
+   vk_free(&device->alloc, entry);
+}
+
+/* Copies the binary and the shader data, including the descriptor binding
+ * arrays that pco_data points to.
+ */
+static bool pvr_volcanic_gfx_cache_stage_init(struct vk_device *device,
+                                              struct pvr_volcanic_gfx_cache_stage *stage,
+                                              mesa_shader_stage nir_stage,
+                                              const void *binary,
+                                              uint32_t binary_size,
+                                              const pco_data *data)
+{
+   stage->data = *data;
+   if (nir_stage == MESA_SHADER_VERTEX)
+      stage->data.vs.xfb_info = NULL;
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++)
+      stage->data.common.desc_sets[s].bindings = NULL;
+
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      const pco_descriptor_set_data *set = &data->common.desc_sets[s];
+      if (!set->bindings || !set->binding_count)
+         continue;
+      const size_t size = set->binding_count * sizeof(*set->bindings);
+      stage->data.common.desc_sets[s].bindings =
+         vk_alloc(&device->alloc, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!stage->data.common.desc_sets[s].bindings)
+         return false;
+      memcpy(stage->data.common.desc_sets[s].bindings, set->bindings, size);
+   }
+
+   stage->binary = vk_alloc(&device->alloc, binary_size, 8,
+                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!stage->binary)
+      return false;
+   memcpy(stage->binary, binary, binary_size);
+   stage->binary_size = binary_size;
+   return true;
+}
+
+static void pvr_volcanic_gfx_cache_write_stage(struct blob *blob,
+                                               const struct pvr_volcanic_gfx_cache_stage *stage)
+{
+   /* Pointers are written as NULL and their arrays after the struct, so
+    * that the serialized data does not depend on addresses.
+    */
+   pco_data data = stage->data;
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++)
+      data.common.desc_sets[s].bindings = NULL;
+   blob_write_bytes(blob, &data, sizeof(data));
+
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      const pco_descriptor_set_data *set = &stage->data.common.desc_sets[s];
+      const uint32_t count = set->bindings ? set->binding_count : 0U;
+      blob_write_uint32(blob, count);
+      blob_write_bytes(blob, set->bindings, count * sizeof(*set->bindings));
+   }
+
+   blob_write_uint32(blob, stage->binary_size);
+   blob_write_bytes(blob, stage->binary, stage->binary_size);
+}
+
+static bool pvr_volcanic_gfx_cache_serialize(struct vk_pipeline_cache_object *object,
+                                             struct blob *blob)
+{
+   struct pvr_volcanic_gfx_cache_entry *entry =
+      container_of(object, struct pvr_volcanic_gfx_cache_entry, base);
+
+   blob_write_bytes(blob, &entry->derived, sizeof(entry->derived));
+   pvr_volcanic_gfx_cache_write_stage(blob, &entry->vs);
+   if (entry->derived.has_fs)
+      pvr_volcanic_gfx_cache_write_stage(blob, &entry->fs);
+   return !blob->out_of_memory;
+}
+
+static bool pvr_volcanic_gfx_cache_read_stage(struct vk_device *device,
+                                              struct blob_reader *blob,
+                                              struct pvr_volcanic_gfx_cache_stage *stage)
+{
+   blob_copy_bytes(blob, &stage->data, sizeof(stage->data));
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++)
+      stage->data.common.desc_sets[s].bindings = NULL;
+   if (blob->overrun)
+      return false;
+
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      pco_descriptor_set_data *set = &stage->data.common.desc_sets[s];
+      const uint32_t count = blob_read_uint32(blob);
+      if (blob->overrun || (count && count != set->binding_count))
+         return false;
+      if (!count)
+         continue;
+      const size_t size = count * sizeof(*set->bindings);
+      const void *bindings = blob_read_bytes(blob, size);
+      if (blob->overrun)
+         return false;
+      set->bindings = vk_alloc(&device->alloc, size, 8,
+                               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!set->bindings)
+         return false;
+      memcpy(set->bindings, bindings, size);
+   }
+
+   const uint32_t binary_size = blob_read_uint32(blob);
+   const void *binary = blob_read_bytes(blob, binary_size);
+   if (blob->overrun || !binary_size)
+      return false;
+   stage->binary = vk_alloc(&device->alloc, binary_size, 8,
+                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!stage->binary)
+      return false;
+   memcpy(stage->binary, binary, binary_size);
+   stage->binary_size = binary_size;
+   return true;
+}
+
+static struct vk_pipeline_cache_object *
+pvr_volcanic_gfx_cache_deserialize(struct vk_pipeline_cache *cache,
+                                   const void *key_data,
+                                   size_t key_size,
+                                   struct blob_reader *blob)
+{
+   struct vk_device *device = cache->base.device;
+   struct pvr_volcanic_gfx_cache_entry *entry =
+      pvr_volcanic_gfx_cache_entry_create(device, key_data, key_size);
+   if (!entry)
+      return NULL;
+
+   blob_copy_bytes(blob, &entry->derived, sizeof(entry->derived));
+   const bool has_fs = entry->derived.has_fs;
+   /* The destructor only walks the fragment stage when it exists. */
+   entry->derived.has_fs = false;
+   if (blob->overrun ||
+       !pvr_volcanic_gfx_cache_read_stage(device, blob, &entry->vs))
+      goto fail;
+   entry->derived.has_fs = has_fs;
+   if (has_fs && !pvr_volcanic_gfx_cache_read_stage(device, blob, &entry->fs))
+      goto fail;
+
+   return &entry->base;
+
+fail:
+   pvr_volcanic_gfx_cache_destroy(device, &entry->base);
+   return NULL;
+}
+
+static const struct vk_pipeline_cache_object_ops pvr_volcanic_gfx_cache_ops = {
+   .serialize = pvr_volcanic_gfx_cache_serialize,
+   .deserialize = pvr_volcanic_gfx_cache_deserialize,
+   .destroy = pvr_volcanic_gfx_cache_destroy,
+};
+
+/* The key covers everything graphics compilation reads: the shader stages,
+ * the pipeline layout, the topology (point size), and the state that
+ * pvr_volcanic_init_vertex_data() and pvr_volcanic_init_fragment_data()
+ * turn into compiler input. Hashing their output rather than the create
+ * info keeps the key complete when those functions start to read more
+ * state. Calling pvr_volcanic_init_fragment_data() here also sets the
+ * pipeline state it derives, which a cache hit needs.
+ */
+static void pvr_volcanic_gfx_cache_key(struct pvr_volcanic_pipeline *pipeline,
+                                       const VkGraphicsPipelineCreateInfo *info,
+                                       blake3_hash key)
+{
+   static const char tag[] = "pvr-volcanic-graphics-v1";
+   const struct vk_pipeline_layout *layout = pipeline->layout;
+   struct mesa_blake3 ctx;
+   pco_data *init = calloc(1, sizeof(*init));
+
+   util_call_once(&pvr_volcanic_compiler_env_once,
+                  pvr_volcanic_hash_compiler_env);
+
+   _mesa_blake3_init(&ctx);
+#define HASH(x) _mesa_blake3_update(&ctx, &(x), sizeof(x))
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, pvr_volcanic_compiler_env_blake3,
+                       sizeof(pvr_volcanic_compiler_env_blake3));
+   HASH(pipeline->pipeline_flags);
+
+   for (uint32_t s = 0; s < info->stageCount; s++) {
+      unsigned char stage_blake3[BLAKE3_OUT_LEN];
+      HASH(info->pStages[s].stage);
+      vk_pipeline_hash_shader_stage(pipeline->pipeline_flags,
+                                    &info->pStages[s], NULL, stage_blake3);
+      _mesa_blake3_update(&ctx, stage_blake3, sizeof(stage_blake3));
+   }
+
+   const uint32_t set_count = layout ? layout->set_count : 0U;
+   HASH(set_count);
+   for (uint32_t s = 0; s < set_count; s++) {
+      static const blake3_hash none = { 0 };
+      const struct vk_descriptor_set_layout *set = layout->set_layouts[s];
+      _mesa_blake3_update(&ctx, set ? set->blake3 : none, sizeof(none));
+   }
+   if (layout) {
+      HASH(layout->create_flags);
+      HASH(layout->push_range_count);
+      _mesa_blake3_update(&ctx, layout->push_ranges,
+                          layout->push_range_count * sizeof(layout->push_ranges[0]));
+   }
+
+   HASH(pipeline->graphics.topology);
+
+   /* calloc() so that padding is zero and the hash is deterministic. */
+   const bool complete = init != NULL;
+   HASH(complete);
+   if (init) {
+      pvr_volcanic_init_vertex_data(init, info);
+      _mesa_blake3_update(&ctx, init, sizeof(*init));
+      if (pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) {
+         memset(init, 0, sizeof(*init));
+         pvr_volcanic_init_fragment_data(init, pipeline, info);
+         _mesa_blake3_update(&ctx, init, sizeof(*init));
+      }
+      free(init);
+   } else {
+      /* Unique: such a key never matches, so the pipeline is compiled. */
+      _mesa_blake3_update(&ctx, &pipeline, sizeof(pipeline));
+   }
+#undef HASH
+
+   _mesa_blake3_final(&ctx, key);
+}
+
+static struct pvr_volcanic_gfx_cache_entry *
+pvr_volcanic_gfx_cache_entry_from_compile(struct pvr_device *device,
+                                          const blake3_hash key,
+                                          const struct pvr_volcanic_pipeline *pipeline,
+                                          const pco_range vs_attribs[static VERT_ATTRIB_MAX],
+                                          const pco_data *vs_sdata,
+                                          const pco_data *fs_sdata)
+{
+   struct pvr_volcanic_gfx_cache_entry *entry =
+      pvr_volcanic_gfx_cache_entry_create(&device->vk, key, sizeof(blake3_hash));
+   if (!entry)
+      return NULL;
+
+   struct pvr_volcanic_gfx_cache_derived *d = &entry->derived;
+   memcpy(d->vs_attribs, vs_attribs, sizeof(d->vs_attribs));
+   d->has_xfb = pipeline->graphics.has_xfb;
+   d->xfb_buffers_written = pipeline->graphics.xfb_buffers_written;
+   memcpy(d->xfb_strides, pipeline->graphics.xfb_strides, sizeof(d->xfb_strides));
+   d->vs_xfb_range = pipeline->graphics.vs_xfb_range;
+   d->fs_fragcoord_vp_start = pipeline->graphics.fs_fragcoord_vp_start;
+   d->fs_fragcoord_vp_count = pipeline->graphics.fs_fragcoord_vp_count;
+   d->vs_nir_instr_count = pipeline->graphics.vs_nir_instr_count;
+   d->fs_nir_instr_count = pipeline->graphics.fs_nir_instr_count;
+
+   if (!pvr_volcanic_gfx_cache_stage_init(&device->vk, &entry->vs, MESA_SHADER_VERTEX,
+                                          pipeline->graphics.vs_binary_copy,
+                                          pipeline->graphics.vs_binary_size,
+                                          vs_sdata))
+      goto fail;
+   if (fs_sdata) {
+      d->has_fs = true;
+      if (!pvr_volcanic_gfx_cache_stage_init(&device->vk, &entry->fs,
+                                             MESA_SHADER_FRAGMENT,
+                                             pipeline->graphics.fs_binary_copy,
+                                             pipeline->graphics.fs_binary_size,
+                                             fs_sdata))
+         goto fail;
+   }
+   return entry;
+
+fail:
+   pvr_volcanic_gfx_cache_destroy(&device->vk, &entry->base);
+   return NULL;
+}
+
+/* Sets a pipeline up from cached shaders. The state captured from the
+ * create info, and what pvr_volcanic_gfx_cache_key() derived, is in place.
+ */
+static VkResult pvr_volcanic_gfx_from_cache(struct pvr_device *device,
+                                            const VkAllocationCallbacks *allocator,
+                                            struct pvr_volcanic_pipeline *pipeline,
+                                            const struct pvr_volcanic_gfx_cache_entry *entry)
+{
+   const struct pvr_volcanic_gfx_cache_derived *d = &entry->derived;
+   const bool has_fs =
+      !!(pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT);
+
+   if (d->has_fs != has_fs)
+      return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+
+   pipeline->graphics.has_xfb = d->has_xfb;
+   pipeline->graphics.xfb_buffers_written = d->xfb_buffers_written;
+   memcpy(pipeline->graphics.xfb_strides, d->xfb_strides, sizeof(d->xfb_strides));
+   pipeline->graphics.vs_xfb_range = d->vs_xfb_range;
+   pipeline->graphics.fs_fragcoord_vp_start = d->fs_fragcoord_vp_start;
+   pipeline->graphics.fs_fragcoord_vp_count = d->fs_fragcoord_vp_count;
+   pipeline->graphics.vs_nir_instr_count = d->vs_nir_instr_count;
+   pipeline->graphics.fs_nir_instr_count = d->fs_nir_instr_count;
+   pvr_volcanic_assign_vertex_vi(pipeline, d->vs_attribs);
+
+   VkResult result =
+      pvr_volcanic_graphics_vs_finish(device, allocator, pipeline,
+                                      entry->vs.binary, entry->vs.binary_size,
+                                      &entry->vs.data);
+   if (result == VK_SUCCESS && has_fs)
+      result = pvr_volcanic_graphics_fs_finish(device, allocator, pipeline,
+                                               entry->fs.binary,
+                                               entry->fs.binary_size,
+                                               &entry->fs.data);
+   return result;
+}
+
 VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
    VkDevice _device,
    VkPipelineCache pipelineCache,
@@ -2541,9 +2972,10 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
    VK_FROM_HANDLE(pvr_device, device, _device);
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    pco_ctx *ctx = device->pdevice->pco_ctx;
+   VK_FROM_HANDLE(vk_pipeline_cache, pipeline_cache, pipelineCache);
    VkResult batch_result = VK_SUCCESS;
-
-   (void)pipelineCache;
+   struct vk_pipeline_cache *cache =
+      pipeline_cache ? pipeline_cache : device->vk.mem_cache;
 
    for (uint32_t i = 0; i < createInfoCount; i++) {
       const VkGraphicsPipelineCreateInfo *info = &pCreateInfos[i];
@@ -2698,22 +3130,53 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
       }
 
-      mem_ctx = ralloc_context(NULL);
-      if (!mem_ctx) {
-         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-         goto fail;
-      }
-
       const bool capture_ir =
          (info->flags &
           VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0 ||
          (pipeline->pipeline_flags &
           VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0;
 
+      for (uint32_t s = 0; s < info->stageCount; s++)
+         pipeline->graphics.stage_mask |= info->pStages[s].stage;
+
+      /* Pipelines that capture their NIR are always compiled. */
+      const bool use_cache = cache && !capture_ir &&
+         (pipeline->graphics.stage_mask & VK_SHADER_STAGE_VERTEX_BIT);
+      blake3_hash cache_key;
+      if (use_cache) {
+         pvr_volcanic_gfx_cache_key(pipeline, info, cache_key);
+
+         bool cache_hit;
+         struct vk_pipeline_cache_object *object =
+            vk_pipeline_cache_lookup_object(cache, cache_key, sizeof(cache_key),
+                                            &pvr_volcanic_gfx_cache_ops,
+                                            &cache_hit);
+         if (object) {
+            result = pvr_volcanic_gfx_from_cache(
+               device, pAllocator, pipeline,
+               container_of(object, struct pvr_volcanic_gfx_cache_entry, base));
+            pipeline->graphics.cache_object = object;
+            if (result != VK_SUCCESS)
+               goto fail;
+            pipeline->binary_encoded = true;
+            pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
+            continue;
+         }
+      }
+
+      mem_ctx = ralloc_context(NULL);
+      if (!mem_ctx) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto fail;
+      }
+
       nir_shader *vs_nir = NULL;
       nir_shader *fs_nir = NULL;
       pco_data vs_data = { 0 };
       pco_data fs_data = { 0 };
+      pco_range vs_attribs[VERT_ATTRIB_MAX] = { 0 };
+      const pco_data *vs_sdata = NULL;
+      const pco_data *fs_sdata = NULL;
 
       for (uint32_t s = 0; s < info->stageCount; s++) {
          const VkPipelineShaderStageCreateInfo *stage_info = &info->pStages[s];
@@ -2787,6 +3250,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             }
          }
 
+         memcpy(vs_attribs, vs_data.vs.attribs, sizeof(vs_attribs));
+
          pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
          const void *vs_binary;
          uint32_t vs_binary_size;
@@ -2794,7 +3259,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                                       &vs_binary, &vs_binary_size);
          if (result != VK_SUCCESS)
             goto fail;
-         const pco_data *vs_sdata = pco_shader_data(vs_shader);
+         vs_sdata = pco_shader_data(vs_shader);
          result = pvr_volcanic_graphics_vs_finish(device, pAllocator, pipeline,
                                                   vs_binary, vs_binary_size,
                                                   vs_sdata);
@@ -2824,7 +3289,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                                       &fs_binary, &fs_binary_size);
          if (result != VK_SUCCESS)
             goto fail;
-         const pco_data *fs_sdata = pco_shader_data(fs_shader);
+         fs_sdata = pco_shader_data(fs_shader);
          result = pvr_volcanic_graphics_fs_finish(device, pAllocator, pipeline,
                                                   fs_binary, fs_binary_size,
                                                   fs_sdata);
@@ -2833,6 +3298,21 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       if (result != VK_SUCCESS)
          goto fail;
       pipeline->binary_encoded = true;
+
+      /* A pipeline whose stages did not all compile is not cached; a failed
+       * insertion only costs the next creation a compile.
+       */
+      if (use_cache && vs_sdata && (fs_sdata || !fs_nir)) {
+         struct pvr_volcanic_gfx_cache_entry *entry =
+            pvr_volcanic_gfx_cache_entry_from_compile(device, cache_key, pipeline,
+                                                      vs_attribs, vs_sdata,
+                                                      fs_sdata);
+         if (entry) {
+            pipeline->graphics.cache_object =
+               vk_pipeline_cache_add_object(cache, &entry->base);
+         }
+      }
+
       ralloc_free(mem_ctx);
       pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
       continue;
@@ -2881,6 +3361,8 @@ void PVR_PER_ARCH(DestroyPipeline)(VkDevice _device,
       vk_free2(&device->vk.alloc, pAllocator, pipeline->graphics.fs_binary_copy);
       ralloc_free(pipeline->graphics.vs_nir_str);
       ralloc_free(pipeline->graphics.fs_nir_str);
+      if (pipeline->graphics.cache_object)
+         vk_pipeline_cache_object_unref(&device->vk, pipeline->graphics.cache_object);
    }
 
    if (pipeline->layout)

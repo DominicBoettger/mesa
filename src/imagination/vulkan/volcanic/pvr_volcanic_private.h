@@ -67,6 +67,8 @@ struct pvr_volcanic_transfer_ctx {
    struct pvr_winsys_transfer_ctx *ws_ctx;
 };
 
+struct vk_pipeline_cache_object;
+
 struct pvr_volcanic_pipeline {
    struct vk_object_base base;
    enum pvr_pipeline_type type;
@@ -253,6 +255,12 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_binary_size;
          char *vs_nir_str;
          char *fs_nir_str;
+
+         /* The pipeline cache entry the shaders came from or went to. The
+          * reference keeps it in the device's weak-reference cache for as
+          * long as a pipeline uses it.
+          */
+         struct vk_pipeline_cache_object *cache_object;
       } graphics;
    };
 };
