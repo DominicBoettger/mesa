@@ -54,6 +54,9 @@ struct pvr_bo {
     */
    struct list_head link;
 
+   /* Link in pvr_device::live_bos, owned by pvr_bo_alloc()/pvr_bo_free(). */
+   struct list_head device_link;
+
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
    bool cpu_mapped;

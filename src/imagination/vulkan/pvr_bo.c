@@ -106,9 +106,15 @@ static inline int pvr_bo_store_entry_cmp(const struct rb_node *const a,
                            entry_from_node(b)->bo.vma->dev_addr);
 }
 
+/* Also sets up the device's list of live BOs; it must therefore run before
+ * the device allocates its first BO.
+ */
 VkResult pvr_bo_store_create(struct pvr_device *device)
 {
    struct pvr_bo_store *store;
+
+   simple_mtx_init(&device->live_bos_mtx, mtx_plain);
+   list_inithead(&device->live_bos);
 
    if (!PVR_IS_DEBUG_SET(TRACK_BOS)) {
       device->bo_store = NULL;
@@ -119,8 +125,10 @@ VkResult pvr_bo_store_create(struct pvr_device *device)
                     sizeof(*store),
                     8,
                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!store)
+   if (!store) {
+      simple_mtx_destroy(&device->live_bos_mtx);
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    rb_tree_init(&store->tree);
    store->size = 0;
@@ -131,9 +139,17 @@ VkResult pvr_bo_store_create(struct pvr_device *device)
    return VK_SUCCESS;
 }
 
+static void pvr_bo_release_live(struct pvr_device *device);
+
+/* Also releases the BOs that are still referenced; it must therefore run
+ * after everything else of the device that holds BOs has been finished.
+ */
 void pvr_bo_store_destroy(struct pvr_device *device)
 {
    struct pvr_bo_store *store = device->bo_store;
+
+   pvr_bo_release_live(device);
+   simple_mtx_destroy(&device->live_bos_mtx);
 
    if (likely(!store))
       return;
@@ -384,6 +400,11 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
       goto err_heap_free;
 
    pvr_bo_store_insert(device->bo_store, pvr_bo);
+
+   simple_mtx_lock(&device->live_bos_mtx);
+   list_addtail(&pvr_bo->device_link, &device->live_bos);
+   simple_mtx_unlock(&device->live_bos_mtx);
+
    *pvr_bo_out = pvr_bo;
 
    return VK_SUCCESS;
@@ -472,6 +493,8 @@ void pvr_bo_cpu_unmap(struct pvr_device *device, struct pvr_bo *pvr_bo)
  *
  * \sa #pvr_bo_alloc()
  */
+static void pvr_bo_release(struct pvr_device *device, struct pvr_bo *pvr_bo);
+
 void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
 {
    if (!pvr_bo)
@@ -480,6 +503,18 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
    if (!p_atomic_dec_zero(&pvr_bo->ref_count))
       return;
 
+   simple_mtx_lock(&device->live_bos_mtx);
+   list_del(&pvr_bo->device_link);
+   simple_mtx_unlock(&device->live_bos_mtx);
+
+   pvr_bo_release(device, pvr_bo);
+}
+
+/* Unmaps and destroys a BO and frees its host structure, whatever its
+ * reference count; the caller has taken it off pvr_device::live_bos.
+ */
+static void pvr_bo_release(struct pvr_device *device, struct pvr_bo *pvr_bo)
+{
 #if defined(HAVE_VALGRIND)
    vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
 #endif /* defined(HAVE_VALGRIND) */
@@ -495,6 +530,36 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
    device->ws->ops->buffer_destroy(pvr_bo->bo);
 
    pvr_bo_free_bo(device, pvr_bo);
+}
+
+/* Releases the BOs still referenced when the device is destroyed.
+ *
+ * Sub-allocations and other BO references held by objects the application
+ * did not destroy before vkDestroyDevice (descriptor pools, pipelines,
+ * command buffers, ...) keep their BOs, and with a CPU mapping the DRM file,
+ * its GPU VM context and every BO of the device, alive until the process
+ * exits. The device is gone, so nothing can use them any more.
+ */
+static void pvr_bo_release_live(struct pvr_device *device)
+{
+   uint64_t bytes = 0;
+   unsigned count = 0;
+
+   list_for_each_entry_safe (struct pvr_bo, pvr_bo, &device->live_bos,
+                             device_link) {
+      list_del(&pvr_bo->device_link);
+      bytes += pvr_bo->bo->size;
+      count++;
+      pvr_bo_release(device, pvr_bo);
+   }
+
+   if (count) {
+      mesa_logw("pvr: vkDestroyDevice released %u buffer object(s) "
+                "(%" PRIu64 " bytes) still referenced, probably by objects "
+                "the application did not destroy",
+                count,
+                bytes);
+   }
 }
 
 /**
