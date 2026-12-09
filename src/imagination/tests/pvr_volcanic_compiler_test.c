@@ -1617,6 +1617,30 @@ static void compile_and_check_minimal_shaders(pco_ctx *ctx, bool expect_encoded)
             assert(pco_volcanic_encode_emi(&good_endtask, bad_w) == 1U &&
                    bad_w[0] == 0x8a2545baU);
 
+            /* ISP feedback sub-ops 0..11 (stock IISPFEEDBACK): every one
+             * encodes and decodes back, with the depth source in src1. */
+            for (unsigned op = PCO_VOLCANIC_EMI_ISP_FB_INHIBITED;
+                 op <= PCO_VOLCANIC_EMI_ISP_FB_ALPHA_DEPTH_COV; ++op) {
+               const struct pco_volcanic_emi fb = {
+                  .op = (enum pco_volcanic_emi_op)op,
+                  .cc = PCO_VOLCANIC_CC_ALWAYS,
+                  .sf = PCO_VOLCANIC_SF_NONE,
+                  .src0 = pco_vreg_none(),
+                  .src1 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 5),
+                  .dst = pco_vreg_none(),
+               };
+               uint32_t fw[4];
+               struct pco_volcanic_emi back;
+               unsigned fb_len = pco_volcanic_encode_emi(&fb, fw);
+               assert(fb_len >= 1U);
+               assert(pco_volcanic_decode_emi(fw, fb_len, &back, NULL));
+               assert(back.op == fb.op && back.cc == fb.cc &&
+                      back.src0.bank == PCO_VOLCANIC_BANK_NONE &&
+                      back.src1.bank == PCO_VOLCANIC_BANK_TEMP &&
+                      back.src1.index == 5 &&
+                      back.dst.bank == PCO_VOLCANIC_BANK_NONE);
+            }
+
             struct pco_volcanic_psb_wr bad_psb = {
                .cc = PCO_VOLCANIC_CC_ALWAYS,
                .wr_mode = 1U,
