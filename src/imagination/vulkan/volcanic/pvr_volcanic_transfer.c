@@ -621,6 +621,205 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
 }
 
 
+/* ------------------------------------------------------------------ */
+/* Host image copies (VK_EXT_host_image_copy)                          */
+/* ------------------------------------------------------------------ */
+
+/* The copies run on the calling thread through the same helpers as the
+ * queue-ordered CPU transfers, which address linear and twiddled memory;
+ * the application guarantees that the device does not access the copied
+ * subresources meanwhile.
+ */
+
+static VkResult host_image_map(VkImage handle, bool write, struct transfer_map *map)
+{
+   VK_FROM_HANDLE(pvr_image, image, handle);
+   *map = (struct transfer_map){ 0 };
+   if (!image->vma || !image->vma->bo)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   return transfer_map(image->vma->bo->ws->ops, VK_NULL_HANDLE, handle, write, map);
+}
+
+/* Host memory has no bound; the application sizes it for the regions. */
+static struct transfer_map host_memory_map(const void *pointer)
+{
+   return (struct transfer_map){
+      .data = (uint8_t *)pointer,
+      .size = UINT64_MAX,
+   };
+}
+
+static void host_write_done(void)
+{
+#ifdef __aarch64__
+   /* Order writes through the non-cacheable CPU mapping before the device
+    * can be told to read them.
+    */
+   __asm__ volatile("dmb oshst" ::: "memory");
+#endif
+}
+
+/* VK_HOST_IMAGE_COPY_MEMCPY_BIT: whole subresources in their stored layout,
+ * one VkSubresourceHostMemcpySize after the other for successive layers.
+ */
+static VkResult host_memcpy_subresources(const struct transfer_map *image,
+                                         const VkImageSubresourceLayers *sub,
+                                         uint8_t *memory,
+                                         bool to_image)
+{
+   struct transfer_surface s;
+   if (!image_surface(image, sub, &s))
+      return VK_ERROR_UNKNOWN;
+
+   VkImageSubresource resource = { sub->aspectMask,
+                                   sub->mipLevel,
+                                   sub->baseArrayLayer };
+   VkSubresourceLayout layout;
+   pvr_get_image_subresource_layout(image->image, &resource, &layout);
+   for (uint32_t layer = 0; layer < s.layers; layer++) {
+      uint8_t *stored = image->data + layout.offset + layer * layout.arrayPitch;
+      uint8_t *packed = memory + layer * layout.size;
+      if (to_image)
+         memcpy(stored, packed, layout.size);
+      else
+         memcpy(packed, stored, layout.size);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+PVR_PER_ARCH(CopyMemoryToImage)(VkDevice device,
+                                const VkCopyMemoryToImageInfo *info)
+{
+   struct transfer_map image;
+   VkResult result = host_image_map(info->dstImage, true, &image);
+   if (result != VK_SUCCESS)
+      return result;
+
+   for (uint32_t i = 0; i < info->regionCount && result == VK_SUCCESS; i++) {
+      const VkMemoryToImageCopy *r = &info->pRegions[i];
+      if (info->flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) {
+         result = host_memcpy_subresources(&image, &r->imageSubresource,
+                                           (uint8_t *)r->pHostPointer, true);
+         continue;
+      }
+      const VkBufferImageCopy2 copy = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+         .bufferRowLength = r->memoryRowLength,
+         .bufferImageHeight = r->memoryImageHeight,
+         .imageSubresource = r->imageSubresource,
+         .imageOffset = r->imageOffset,
+         .imageExtent = r->imageExtent,
+      };
+      const struct transfer_map memory = host_memory_map(r->pHostPointer);
+      result = exec_buffer_image_copy(&copy, &memory, &image, true);
+   }
+
+   host_write_done();
+   VkResult unmap = transfer_unmap(&image, true);
+   return result != VK_SUCCESS ? result : unmap;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+PVR_PER_ARCH(CopyImageToMemory)(VkDevice device,
+                                const VkCopyImageToMemoryInfo *info)
+{
+   struct transfer_map image;
+   VkResult result = host_image_map(info->srcImage, false, &image);
+   if (result != VK_SUCCESS)
+      return result;
+
+   for (uint32_t i = 0; i < info->regionCount && result == VK_SUCCESS; i++) {
+      const VkImageToMemoryCopy *r = &info->pRegions[i];
+      if (info->flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) {
+         result = host_memcpy_subresources(&image, &r->imageSubresource,
+                                           r->pHostPointer, false);
+         continue;
+      }
+      const VkBufferImageCopy2 copy = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+         .bufferRowLength = r->memoryRowLength,
+         .bufferImageHeight = r->memoryImageHeight,
+         .imageSubresource = r->imageSubresource,
+         .imageOffset = r->imageOffset,
+         .imageExtent = r->imageExtent,
+      };
+      const struct transfer_map memory = host_memory_map(r->pHostPointer);
+      result = exec_buffer_image_copy(&copy, &memory, &image, false);
+   }
+
+   VkResult unmap = transfer_unmap(&image, false);
+   return result != VK_SUCCESS ? result : unmap;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+PVR_PER_ARCH(CopyImageToImage)(VkDevice device,
+                               const VkCopyImageToImageInfo *info)
+{
+   const bool same = info->srcImage == info->dstImage;
+   struct transfer_map src, dst;
+   VkResult result = host_image_map(info->dstImage, true, &dst);
+   if (result != VK_SUCCESS)
+      return result;
+   if (same) {
+      src = dst;
+   } else {
+      result = host_image_map(info->srcImage, false, &src);
+      if (result != VK_SUCCESS) {
+         transfer_unmap(&dst, true);
+         return result;
+      }
+   }
+
+   for (uint32_t i = 0; i < info->regionCount && result == VK_SUCCESS; i++) {
+      const VkImageCopy2 *r = &info->pRegions[i];
+      if (info->flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) {
+         /* Both images store the subresources identically. */
+         struct transfer_surface s;
+         if (!image_surface(&src, &r->srcSubresource, &s)) {
+            result = VK_ERROR_UNKNOWN;
+            break;
+         }
+         VkImageSubresource resource = { r->srcSubresource.aspectMask,
+                                         r->srcSubresource.mipLevel,
+                                         r->srcSubresource.baseArrayLayer };
+         VkSubresourceLayout layout;
+         pvr_get_image_subresource_layout(src.image, &resource, &layout);
+         for (uint32_t layer = 0; layer < s.layers && result == VK_SUCCESS; layer++) {
+            const VkImageSubresourceLayers dst_layer = {
+               r->dstSubresource.aspectMask,
+               r->dstSubresource.mipLevel,
+               r->dstSubresource.baseArrayLayer + layer,
+               1,
+            };
+            result = host_memcpy_subresources(&dst, &dst_layer,
+                                              src.data + layout.offset +
+                                                 layer * layout.arrayPitch,
+                                              true);
+         }
+         continue;
+      }
+      result = exec_image_copy(r, &src, &dst);
+   }
+
+   host_write_done();
+   VkResult src_unmap = same ? VK_SUCCESS : transfer_unmap(&src, false);
+   VkResult dst_unmap = transfer_unmap(&dst, true);
+   if (result != VK_SUCCESS)
+      return result;
+   return src_unmap != VK_SUCCESS ? src_unmap : dst_unmap;
+}
+
+/* Images keep no layout dependent state on this device. */
+VKAPI_ATTR VkResult VKAPI_CALL
+PVR_PER_ARCH(TransitionImageLayout)(VkDevice device,
+                                    uint32_t transitionCount,
+                                    const VkHostImageLayoutTransitionInfo *transitions)
+{
+   return VK_SUCCESS;
+}
+
+
 __attribute__((visibility("default")))
 VKAPI_ATTR VkResult VKAPI_CALL
 rango_pvr_host_rgba8_upload_v1(VkImage handle, const void *source,

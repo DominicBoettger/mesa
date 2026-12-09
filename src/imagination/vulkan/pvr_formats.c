@@ -364,6 +364,16 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
    }
 
+   /* Host image copies use the CPU transfer path, which addresses every
+    * memory layout. Multi-planar formats are left out for now.
+    */
+   if (pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       !ycbcr_info &&
+       (flags & (VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                 VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT))) {
+      flags |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+   }
+
    return flags;
 }
 
@@ -683,6 +693,15 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       }
    }
 
+   /* Host image copies address linear, twiddled and 3D twiddled memory
+    * alike, so only the format decides.
+    */
+   if ((usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+       !(tiling_features2 & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT)) {
+      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      goto err_unsupported_format;
+   }
+
    if (info->type == VK_IMAGE_TYPE_3D) {
       const VkImageUsageFlags transfer_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                                VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -870,6 +889,15 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
          ycbcr_props->combinedImageSamplerDescriptorCount = 1;
          break;
       }
+      case VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY: {
+         /* VK_IMAGE_USAGE_HOST_TRANSFER_BIT changes neither the memory
+          * layout nor the device access of an image.
+          */
+         VkHostImageCopyDevicePerformanceQuery *hic_props = ext;
+         hic_props->optimalDeviceAccess = true;
+         hic_props->identicalMemoryLayout = true;
+         break;
+      }
       default:
          vk_debug_ignored_stype(sType);
          break;
@@ -883,6 +911,12 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
     *    present and VkExternalImageFormatProperties will be ignored.
     */
    if (external_info && external_info->handleType != 0) {
+      /* Host image copies map the image memory on the CPU; this is not
+       * validated for imported or exported memory yet.
+       */
+      if (pImageFormatInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT)
+         return vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
       switch (external_info->handleType) {
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
