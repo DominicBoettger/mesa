@@ -3030,6 +3030,80 @@ static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
    return n;
 }
 
+/* PBE setup that writes one subresource (mip level, array layer) of a colour
+ * image in the given format, clipped to [x0, x1) x [y0, y1) of the level.
+ * Shared by the render pass end of tile and the TDM transfers.
+ */
+void pvr_volcanic_pbe_info_for_image(const struct pvr_image *img,
+                                     VkFormat format,
+                                     VkImageAspectFlags aspects,
+                                     uint32_t mip_level,
+                                     uint32_t array_layer,
+                                     VkExtent3D extent,
+                                     int64_t x0,
+                                     int64_t y0,
+                                     int64_t x1,
+                                     int64_t y1,
+                                     struct pvr_volcanic_pbe_info *info)
+{
+   const VkImageSubresource resource = {
+      .aspectMask = aspects,
+      .mipLevel = mip_level,
+      .arrayLayer = array_layer,
+   };
+   VkSubresourceLayout layout;
+   pvr_get_image_subresource_layout(img, &resource, &layout);
+
+   info->minclip_x = MIN2(x0, extent.width - 1);
+   info->minclip_y = MIN2(y0, extent.height - 1);
+   info->emptytile = x1 <= x0 || y1 <= y0;
+   info->maxclip_x = MAX2(x1 - 1, 0);
+   info->maxclip_y = MAX2(y1 - 1, 0);
+   info->surface_addr = PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);
+   info->packmode = pvr_arch_get_pbe_packmode(format);
+   info->source_format =
+      pvr_rogue_get_pbe_accum_format(format) == PVR_PBE_ACCUM_FORMAT_F16
+         ? VOLCANIC_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL
+         : VOLCANIC_PBESTATE_SOURCE_FORMAT_8_OR_RAW_PER_CHANNEL;
+   info->norm = pvr_vk_format_is_fully_normalized(format);
+   info->gamma = vk_format_is_srgb(format);
+   info->gamma_reg = info->gamma ? 1U : 0U;
+   info->linestride = layout.rowPitch / vk_format_get_blocksize(format);
+   if (img->memlayout == PVR_MEMLAYOUT_LINEAR) {
+      info->size_x_log2 = util_logbase2_ceil(extent.width);
+      info->size_y_log2 = util_logbase2_ceil(extent.height);
+   } else {
+      /* A twiddled level is laid out as the image's power-of-two extent
+       * shifted right by the level, which can exceed the power of two of
+       * the level's own extent.
+       */
+      const struct pvr_image_plane *plane = &img->planes[0];
+      info->size_x_log2 =
+         util_logbase2(u_minify(plane->physical_extent.width, mip_level));
+      info->size_y_log2 =
+         util_logbase2(u_minify(plane->physical_extent.height, mip_level));
+   }
+   info->memlayout = img->memlayout == PVR_MEMLAYOUT_LINEAR
+                        ? VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE
+                        : VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D;
+   /* The format swizzle selects storage channels for RGBA reads.
+    * PBE selects the RGBA source for each storage channel on write.
+    */
+   const uint8_t *swizzle = pvr_get_format_swizzle(format);
+   uint8_t channels[4] = { 0 };
+   for (unsigned c = 0; c < ARRAY_SIZE(channels); c++) {
+      if (swizzle[c] <= PIPE_SWIZZLE_W)
+         channels[swizzle[c]] = VOLCANIC_PBESTATE_SWIZ_SOURCE_CHAN0 + c;
+      else
+         channels[c] = swizzle[c] == PIPE_SWIZZLE_1 ? VOLCANIC_PBESTATE_SWIZ_ONE
+                                                    : VOLCANIC_PBESTATE_SWIZ_ZERO;
+   }
+   info->swiz_chan0 = channels[0];
+   info->swiz_chan1 = channels[1];
+   info->swiz_chan2 = channels[2];
+   info->swiz_chan3 = channels[3];
+}
+
 static void pvr_volcanic_setup_render_pass_pbe_isp(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -3089,13 +3163,6 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    if (color0_iview) {
       const struct pvr_image *img = pvr_image_view_get_image(color0_iview);
       const VkFormat format = color0_iview->vk.format;
-      const VkImageSubresource resource = {
-         .aspectMask = color0_iview->vk.aspects,
-         .mipLevel = color0_iview->vk.base_mip_level,
-         .arrayLayer = color0_iview->vk.base_array_layer,
-      };
-      VkSubresourceLayout layout;
-      pvr_get_image_subresource_layout(img, &resource, &layout);
       const VkExtent3D extent = color0_iview->vk.extent;
       const VkRect2D area = sub_cmd->render_area;
       const int64_t x0 = MAX2(area.offset.x, 0);
@@ -3103,55 +3170,17 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       const int64_t x1 = MIN2((int64_t)extent.width, (int64_t)area.offset.x + area.extent.width);
       const int64_t y1 = MIN2((int64_t)extent.height, (int64_t)area.offset.y + area.extent.height);
       sub_cmd->color_format = format;
-      pbe_info.minclip_x = MIN2(x0, extent.width - 1);
-      pbe_info.minclip_y = MIN2(y0, extent.height - 1);
-      pbe_info.emptytile = x1 <= x0 || y1 <= y0;
-      pbe_info.maxclip_x = MAX2(x1 - 1, 0);
-      pbe_info.maxclip_y = MAX2(y1 - 1, 0);
-      pbe_info.surface_addr = PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);
-      pbe_info.packmode = pvr_arch_get_pbe_packmode(format);
-      pbe_info.source_format =
-         pvr_rogue_get_pbe_accum_format(format) == PVR_PBE_ACCUM_FORMAT_F16
-            ? VOLCANIC_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL
-            : VOLCANIC_PBESTATE_SOURCE_FORMAT_8_OR_RAW_PER_CHANNEL;
-      pbe_info.norm = pvr_vk_format_is_fully_normalized(format);
-      pbe_info.gamma = vk_format_is_srgb(format);
-      pbe_info.gamma_reg = pbe_info.gamma ? 1U : 0U;
-      pbe_info.linestride = layout.rowPitch / vk_format_get_blocksize(format);
-      if (img->memlayout == PVR_MEMLAYOUT_LINEAR) {
-         pbe_info.size_x_log2 = util_logbase2_ceil(extent.width);
-         pbe_info.size_y_log2 = util_logbase2_ceil(extent.height);
-      } else {
-         /* A twiddled level is laid out as the image's power-of-two extent
-          * shifted right by the level, which can exceed the power of two of
-          * the level's own extent.
-          */
-         const struct pvr_image_plane *plane = &img->planes[0];
-         const uint32_t level = color0_iview->vk.base_mip_level;
-         pbe_info.size_x_log2 =
-            util_logbase2(u_minify(plane->physical_extent.width, level));
-         pbe_info.size_y_log2 =
-            util_logbase2(u_minify(plane->physical_extent.height, level));
-      }
-      pbe_info.memlayout = img->memlayout == PVR_MEMLAYOUT_LINEAR
-                              ? VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE
-                              : VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D;
-      /* The format swizzle selects storage channels for RGBA reads.
-       * PBE selects the RGBA source for each storage channel on write.
-       */
-      const uint8_t *swizzle = pvr_get_format_swizzle(format);
-      uint8_t channels[4] = { 0 };
-      for (unsigned c = 0; c < ARRAY_SIZE(channels); c++) {
-         if (swizzle[c] <= PIPE_SWIZZLE_W)
-            channels[swizzle[c]] = VOLCANIC_PBESTATE_SWIZ_SOURCE_CHAN0 + c;
-         else
-            channels[c] = swizzle[c] == PIPE_SWIZZLE_1 ? VOLCANIC_PBESTATE_SWIZ_ONE
-                                                       : VOLCANIC_PBESTATE_SWIZ_ZERO;
-      }
-      pbe_info.swiz_chan0 = channels[0];
-      pbe_info.swiz_chan1 = channels[1];
-      pbe_info.swiz_chan2 = channels[2];
-      pbe_info.swiz_chan3 = channels[3];
+      pvr_volcanic_pbe_info_for_image(img,
+                                      format,
+                                      color0_iview->vk.aspects,
+                                      color0_iview->vk.base_mip_level,
+                                      color0_iview->vk.base_array_layer,
+                                      extent,
+                                      x0,
+                                      y0,
+                                      x1,
+                                      y1,
+                                      &pbe_info);
    }
 
    pvr_volcanic_pack_pbe_state_words(&pbe_info, sub_cmd->pbe_state_words);
