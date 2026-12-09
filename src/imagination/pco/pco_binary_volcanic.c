@@ -1617,7 +1617,8 @@ static const struct vslot_range dma_aux_ranges[] = {
 unsigned pco_volcanic_encode_dma(const struct pco_volcanic_dma *in,
                                  uint32_t out[4])
 {
-   if (in->op > PCO_VOLCANIC_DMA_IDF || in->atomop > PCO_VOLCANIC_ATOM_XOR ||
+   if ((in->op > PCO_VOLCANIC_DMA_IDF && in->op != PCO_VOLCANIC_DMA_ST_TEXEL) ||
+       in->atomop > PCO_VOLCANIC_ATOM_XOR ||
        in->sf > 5 || in->persist > 3 || in->fence_wait > 3 || in->fence_set > 7)
       return 0;
 
@@ -1784,7 +1785,7 @@ static const uint8_t emi_op_to_raw[21] = {
 unsigned pco_volcanic_encode_emi(const struct pco_volcanic_emi *in,
                                  uint32_t out[4])
 {
-   if ((unsigned)in->op < 12 || (unsigned)in->op >= ARRAY_SIZE(emi_op_to_raw))
+   if ((unsigned)in->op >= ARRAY_SIZE(emi_op_to_raw))
       return 0;
    /* Volcanic final UVSW emit_endtask MUST use cc == EXEC_MASK (1), respecting
     * inactive lanes and enabling 1-dword elision against default W1 = 0x304a.
@@ -2068,6 +2069,7 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
       vbit_set(w, smp_imgoff_bits[i].word, smp_imgoff_bits[i].bit, in->img_off[i]);
    for (unsigned i = 0; i < 3U; i++)
       vbit_set(w, smp_smpoff_bits[i].word, smp_smpoff_bits[i].bit, in->smp_off[i]);
+   vbit_set(w, 2, 7, in->pcf ? 1U : 0U);
 
    return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_SMP, w, 3, out);
 }
@@ -2101,6 +2103,7 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    out->pplod = vbit_get(w, 2, 12) != 0;
    out->lod_mode = (uint8_t)((w[0] >> 24) & 3U);
    out->lod_high = vbit_get(w, 0, 24) != 0;
+   out->pcf = vbit_get(w, 2, 7) != 0;
 
    uint32_t im, sm, co, ds, lo;
    im = vbits_get(w, smp_img_bits, 9);
@@ -2125,6 +2128,128 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
       out->img_off[i] = (uint8_t)vbit_get(w, smp_imgoff_bits[i].word, smp_imgoff_bits[i].bit);
    for (unsigned i = 0; i < 3U; i++)
       out->smp_off[i] = (uint8_t)vbit_get(w, smp_smpoff_bits[i].word, smp_smpoff_bits[i].bit);
+
+   if (len_out)
+      *len_out = len;
+   return true;
+}
+
+/* =========================================================================
+ * 10c. ISA_TAP (0x3c, texel address, 1..2 dwords)
+ *
+ * Layout from the shipping USC compiler (rango dp11 libusc.so): converter
+ * ConvertGTAToUseasm fills ISA instruction type 16, which encode_ISA_INST
+ * (jump-table case at 0x232728) writes. Slot bases per bank are the
+ * compiler's ISA_TAP_ENC_*_offsetFromCanonicalMapping tables, widths its
+ * ISA_TAP_*_sizeFromCanonicalBankMapping tables. Each list below gives the
+ * word and bit of field bit 0, 1, 2, ...
+ * ========================================================================= */
+
+static const struct vslot_range tap_dst_ranges[] = {
+   { PCO_VOLCANIC_BANK_TEMP, 0x000, 255 },
+   { PCO_VOLCANIC_BANK_VI,   0x100, 127 },
+};
+
+static const struct vslot_range tap_coord_ranges[] = {
+   { PCO_VOLCANIC_BANK_TEMP, 0x000, 255 },
+   { PCO_VOLCANIC_BANK_VI,   0x100, 127 },
+   { PCO_VOLCANIC_BANK_NONE, 0x180,   0 },
+};
+
+static const struct vslot_range tap_img_base_ranges[] = {
+   { PCO_VOLCANIC_BANK_SH,   0x000, 511 },
+   { PCO_VOLCANIC_BANK_TEMP, 0x200, 255 },
+   { PCO_VOLCANIC_BANK_VI,   0x300, 127 },
+   { PCO_VOLCANIC_BANK_SLOT, 0x380,  15 },
+   { PCO_VOLCANIC_BANK_NONE, 0x3c0,   0 },
+};
+
+static const struct vslot_range tap_img_off_ranges[] = {
+   { PCO_VOLCANIC_BANK_IMM,  0x000, 1023 },
+   { PCO_VOLCANIC_BANK_TEMP, 0x400,  255 },
+   { PCO_VOLCANIC_BANK_NONE, 0x500,    0 },
+   { PCO_VOLCANIC_BANK_VI,   0x600,  127 },
+};
+
+static const struct vbit_pos tap_cc_bits[2]    = { {1,18}, {1,19} };
+static const struct vbit_pos tap_sf_bits[3]    = { {0,13}, {0,16}, {1,22} };
+static const struct vbit_pos tap_fset_bits[3]  = { {0,11}, {0,9}, {0,20} };
+static const struct vbit_pos tap_fwait_bits[2] = { {0,10}, {0,12} };
+static const struct vbit_pos tap_dst_bits[9] = {
+   {0,26}, {0,28}, {0,23}, {0,25}, {1,4}, {1,14}, {1,8}, {1,20}, {0,14} };
+static const struct vbit_pos tap_coord_bits[9] = {
+   {0,22}, {0,21}, {0,19}, {0,15}, {0,27}, {1,0}, {1,3}, {1,13}, {0,29} };
+static const struct vbit_pos tap_img_base_bits[10] = {
+   {0,8}, {0,7}, {0,18}, {0,24}, {1,1}, {1,10}, {1,16}, {1,9}, {1,23}, {1,17} };
+static const struct vbit_pos tap_img_off_bits[11] = {
+   {1,24}, {0,30}, {1,6}, {1,11}, {1,12}, {1,15},
+   {1,25}, {1,26}, {1,27}, {1,28}, {1,29} };
+
+unsigned pco_volcanic_encode_tap(const struct pco_volcanic_tap *in,
+                                 uint32_t out[4])
+{
+   uint32_t ds, co, ib, io;
+   if (in->sf > 7U || in->fence_set > 7U || in->fence_wait > 3U ||
+       !vslot_encode(tap_dst_ranges, ARRAY_SIZE(tap_dst_ranges), in->dst, &ds) ||
+       !vslot_encode(tap_coord_ranges, ARRAY_SIZE(tap_coord_ranges), in->coord, &co) ||
+       !vslot_encode(tap_img_base_ranges, ARRAY_SIZE(tap_img_base_ranges),
+                     in->img_base, &ib) ||
+       !vslot_encode(tap_img_off_ranges, ARRAY_SIZE(tap_img_off_ranges),
+                     in->img_off, &io))
+      return 0;
+
+   /* The compiler's CC table for TAP is the identity, so no swap. */
+   uint32_t w[4] = { 0x3cU, 0, 0, 0 };
+   vbits_put(w, tap_cc_bits, 2, (uint32_t)in->cc & 3U);
+   vbits_put(w, tap_sf_bits, 3, in->sf);
+   vbits_put(w, tap_fset_bits, 3, in->fence_set);
+   vbits_put(w, tap_fwait_bits, 2, in->fence_wait);
+   vbits_put(w, tap_dst_bits, 9, ds);
+   vbits_put(w, tap_coord_bits, 9, co);
+   vbits_put(w, tap_img_base_bits, 10, ib);
+   vbits_put(w, tap_img_off_bits, 11, io);
+   vbit_set(w, 1, 5, in->oob_pred ? 1U : 0U);
+   vbit_set(w, 0, 17, in->dim_hi ? 1U : 0U);
+   vbit_set(w, 1, 2, in->dim_2d ? 1U : 0U);
+   vbit_set(w, 1, 7, in->sample_idx ? 1U : 0U);
+   vbit_set(w, 1, 21, in->w1_21 ? 1U : 0U);
+
+   return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_TAP, w, 1, out);
+}
+
+bool pco_volcanic_decode_tap(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_tap *out,
+                             unsigned *len_out)
+{
+   enum pco_volcanic_family fam;
+   uint32_t w[4];
+   unsigned len;
+   if (!pco_volcanic_unpack_words(words, max_avail, &fam, w, &len))
+      return false;
+   if (fam != PCO_VOLCANIC_FAM_TAP)
+      return false;
+
+   memset(out, 0, sizeof(*out));
+   out->cc = (enum pco_volcanic_cc)vbits_get(w, tap_cc_bits, 2);
+   out->sf = (uint8_t)vbits_get(w, tap_sf_bits, 3);
+   out->fence_set = (uint8_t)vbits_get(w, tap_fset_bits, 3);
+   out->fence_wait = (uint8_t)vbits_get(w, tap_fwait_bits, 2);
+   out->oob_pred = vbit_get(w, 1, 5) != 0;
+   out->dim_hi = vbit_get(w, 0, 17) != 0;
+   out->dim_2d = vbit_get(w, 1, 2) != 0;
+   out->sample_idx = vbit_get(w, 1, 7) != 0;
+   out->w1_21 = vbit_get(w, 1, 21) != 0;
+
+   if (!vslot_decode(tap_dst_ranges, ARRAY_SIZE(tap_dst_ranges),
+                     vbits_get(w, tap_dst_bits, 9), &out->dst) ||
+       !vslot_decode(tap_coord_ranges, ARRAY_SIZE(tap_coord_ranges),
+                     vbits_get(w, tap_coord_bits, 9), &out->coord) ||
+       !vslot_decode(tap_img_base_ranges, ARRAY_SIZE(tap_img_base_ranges),
+                     vbits_get(w, tap_img_base_bits, 10), &out->img_base) ||
+       !vslot_decode(tap_img_off_ranges, ARRAY_SIZE(tap_img_off_ranges),
+                     vbits_get(w, tap_img_off_bits, 11), &out->img_off))
+      return false;
 
    if (len_out)
       *len_out = len;
@@ -3324,10 +3449,15 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
       ? DIV_ROUND_UP(d.burst_bytes.index, 4U) : 512U;
    const unsigned elems = d.elem_count.bank == PCO_VOLCANIC_BANK_IMM
       ? MAX2(d.elem_count.index, 1) : 256;
-   const bool store = d.op == PCO_VOLCANIC_DMA_ST;
+   const bool texel = d.op == PCO_VOLCANIC_DMA_ST_TEXEL;
+   const bool store = d.op == PCO_VOLCANIC_DMA_ST || texel;
    const bool atomic = d.op == PCO_VOLCANIC_DMA_ATOM32 || d.op == PCO_VOLCANIC_DMA_ATOM64;
+   /* A texel store reads the packed texel, at most four registers; its
+    * element count is NONE, which the generic size would read as 256.
+    */
+   const unsigned data_regs = texel ? 4U : burst * elems;
    const struct vwf_access access = {
-      .src = { { d.data, burst * elems }, VWF_REG(d.index), { d.addr_base, 2 },
+      .src = { { d.data, data_regs }, VWF_REG(d.index), { d.addr_base, 2 },
                VWF_REG(d.addr_off), VWF_REG(d.stride_src), VWF_REG(d.burst_bytes),
                VWF_REG(d.elem_count), VWF_REG(d.aux_state) },
       .dst = { { d.dst, atomic ? 1 + (d.op == PCO_VOLCANIC_DMA_ATOM64) : burst * elems } },
@@ -3482,6 +3612,27 @@ static bool vemit_smp(struct vemit_ctx *vc, struct pco_volcanic_smp s)
       return false;
    /* Drain Desched-Fence D0 via reference 2-dw CTRL.NOP (0000029c 80040000);
     * active_wf is already 0 so the consumer FMUL emits with fw=0. */
+   return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+      .op = PCO_VOLCANIC_CTRL_NOP,
+      .fence_set = 1U,
+   });
+}
+
+/* ISA_TAP runs on the texture unit like ISA_SMP, so it is fenced the same
+ * way: signal Desched-Fence D0 and drain it with CTRL.NOP before the address
+ * is read.
+ */
+static bool vemit_tap(struct vemit_ctx *vc, struct pco_volcanic_tap t)
+{
+   if (!vemit_drain_desched_conflict(vc, 1U))
+      return false;
+   t.fence_wait |= vemit_consume_wait(vc);
+   t.sf = PCO_VOLCANIC_SF_1;
+   t.fence_set = 0U;
+   uint32_t w[4];
+   unsigned len = pco_volcanic_encode_tap(&t, w);
+   if (len == 0U || !vemit_append_words(vc, w, len))
+      return false;
    return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
       .op = PCO_VOLCANIC_CTRL_NOP,
       .fence_set = 1U,
@@ -8888,6 +9039,91 @@ imadd64_unfolded:
       break;
    }
 
+   case PCO_OP_SMP_WRT: {
+      /* Volcanic has no SMP write. pco_nir_tex.c builds one fixed form for
+       * image stores, which becomes ISA_TAP plus the DMA texel store (op 10),
+       * as in the shipping compiler: data = (coordinates, p0..p3) in
+       * consecutive TEMPs, integer coordinates, no LOD. The coordinates are
+       * one per dimension (1D, 2D, 3D; a cube comes as 3D), plus the layer
+       * of a 1D or 2D array. Anything else fails closed.
+       */
+      const enum pco_dim dim = pco_instr_get_dim(instr);
+      const bool array = pco_instr_get_array(instr);
+      const unsigned num_coords =
+         (dim == PCO_DIM_1D ? 1U : dim == PCO_DIM_2D ? 2U : 3U) +
+         (array ? 1U : 0U);
+      if ((vc->shader->stage != MESA_SHADER_COMPUTE &&
+           vc->shader->stage != MESA_SHADER_FRAGMENT) ||
+          (array && dim == PCO_DIM_3D) ||
+          !pco_instr_get_integer(instr) ||
+          pco_instr_get_nncoords(instr) || pco_instr_get_proj(instr) ||
+          pco_instr_get_pplod(instr) || pco_instr_get_tao(instr) ||
+          pco_instr_get_soo(instr) || pco_instr_get_sno(instr) ||
+          pco_instr_get_lod_mode(instr) != PCO_LOD_MODE_NORMAL ||
+          pco_ref_get_chans(instr->src[2]) != num_coords + 4U ||
+          !pco_ref_is_null(instr->src[4])) {
+         mesa_loge("pco-volcanic: unsupported PCO op 'smp.wrt' (failing closed)");
+         return false;
+      }
+
+      struct pco_volcanic_reg img, data, addr;
+      if (!vmap_ref(vc, instr->src[1], &img) ||
+          !vmap_ref(vc, instr->src[2], &data))
+         return false;
+      if (img.bank != PCO_VOLCANIC_BANK_SH ||
+          data.bank != PCO_VOLCANIC_BANK_TEMP ||
+          data.index > 255U - (num_coords + 3U)) {
+         mesa_loge("pco-volcanic: smp.wrt needs SH image state and TEMP data");
+         return false;
+      }
+      if (!vemit_get_even_temp_pair(vc, &addr))
+         return false;
+
+      /* The shipping form: offset #0, and the out-of-bounds predicate is
+       * written to p0. p0 is not live here: PCO sets it only right before
+       * the instruction that consumes it. The store is not predicated on it;
+       * the NIR lowering has already checked the bounds. The dimension
+       * flags are those of ConvertGTAToUseasm: W0[17] for an array or three
+       * coordinates, W1[2] for two or more.
+       */
+      if (!vemit_tap(vc, (struct pco_volcanic_tap){
+             .cc = cc,
+             .oob_pred = true,
+             .dim_hi = array || dim == PCO_DIM_3D,
+             .dim_2d = dim != PCO_DIM_1D,
+             .dst = addr,
+             .coord = data,
+             .img_base = img,
+             .img_off = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+          }))
+         return false;
+
+      /* Cache bits as for a compute ST32 that is not workgroup-local. */
+      unsigned drc = pco_ref_get_drc(instr->src[0]);
+      struct pco_volcanic_dma st = {
+         .op = PCO_VOLCANIC_DMA_ST_TEXEL,
+         .cc = cc,
+         .sf = (uint8_t)(4U + (drc & 1U)),
+         .fence_set = 0U,
+         .cache_bypass = !vc->st_cached,
+         .cache_coherent = vc->ld_coherent || !vc->st_cached,
+         .data = pco_vreg(PCO_VOLCANIC_BANK_TEMP,
+                          (uint16_t)(data.index + num_coords)),
+         .index = pco_vreg_none(),
+         .addr_base = addr,
+         .addr_off = pco_vreg_none(),
+         .dst = pco_vreg_none(),
+         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4),
+         .elem_count = pco_vreg_none(),
+         .aux_state = pco_vreg_none(),
+      };
+      if (!vemit_dma(vc, st))
+         return false;
+      vc->drc_wait_fence_mask |= (uint8_t)(1U << (drc & 1U));
+      break;
+   }
+
    case PCO_OP_FITR:
    case PCO_OP_FITRP: {
       bool persp = (instr->op == PCO_OP_FITRP);
@@ -9029,6 +9265,7 @@ imadd64_unfolded:
          .coord = coord,
          .dst = dst,
          .lod = lod_reg,
+         .pcf = pco_instr_get_pcf(instr),
       };
       if (!vemit_smp(vc, s))
          return false;
@@ -9037,13 +9274,77 @@ imadd64_unfolded:
       break;
    }
 
-   case PCO_OP_SAVMSK:
-      /* Volcanic coverage-mask SR read (sr54/sr55) is not yet verified on
-       * DXT-48-1536 silicon and triggers a 3D DM HWR; fail closed before
-       * submission instead of emitting an unverified SR read.
+   case PCO_OP_ALPHAF:
+   case PCO_OP_DEPTHF: {
+      /* ISP feedback is one ISA_EMI group (stock IISPFEEDBACK): sub-op 4
+       * passes or kills the lanes, sub-op 6 also hands the ISP the depth
+       * value in src1. The group runs with cc ALWAYS and reads P0: the ISP
+       * keeps a lane whose P0 is set. A conditional feedback (Rogue's
+       * exec condition on P0, set by the discard test) therefore leaves
+       * P0 as it is; an unconditional one keeps every lane.
        */
-      mesa_loge("pco-volcanic: unsupported PCO op 'savmsk' (failing closed)");
-      return false;
+      if (cc == PCO_VOLCANIC_CC_NOT_P0)
+         return false;
+      if (cc != PCO_VOLCANIC_CC_P0 &&
+          !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_ALWAYS, PCO_TST_TYPE_MAIN_U32,
+                               PCO_TST_OP_MAIN_EQUAL,
+                               pco_vreg(PCO_VOLCANIC_BANK_SC, 0), false, false,
+                               pco_vreg(PCO_VOLCANIC_BANK_SC, 0), false, false))
+         return false;
+      struct pco_volcanic_emi e = {
+         .op = PCO_VOLCANIC_EMI_ISP_FB,
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .src0 = pco_vreg_none(),
+         .src1 = pco_vreg_none(),
+         .dst = pco_vreg_none(),
+      };
+      if (instr->op == PCO_OP_DEPTHF) {
+         e.op = PCO_VOLCANIC_EMI_ISP_FB_DEPTH;
+         if (!vmap_ref(vc, instr->src[1], &e.src1) ||
+             !vemit_stage_src(vc, PCO_VOLCANIC_CC_ALWAYS, emi_src1_ranges,
+                              ARRAY_SIZE(emi_src1_ranges), &e.src1))
+            return false;
+      }
+      if (!vemit_emi(vc, e))
+         return false;
+      break;
+   }
+
+   case PCO_OP_SAVMSK: {
+      /* The shipping compiler lowers SAVEMASK to plain moves from special
+       * registers (ConvertSaveMaskInstruction): mode 0 (VM) reads sr48,
+       * mode 1 (ICM) sr49 and mode 2 (ICMOC) sr50. Its mode numbers are the
+       * Rogue msk_mode values PCO uses. Mode 3 (ICMI) writes two components
+       * and mode 4 (CAXY) is an instruction of its own, which PCO does not
+       * build for Volcanic; both stay refused. sr54/sr55 belong to CAXY and
+       * must not be read with a move. Alpha-to-coverage needs no read: stock
+       * hands the coverage to the ISP feedback group.
+       */
+      static const uint16_t savmsk_sr[] = {
+         [PCO_SAVMSK_MODE_VM] = PCO_VOLCANIC_SR_SAVMSK_VM,
+         [PCO_SAVMSK_MODE_ICM] = PCO_VOLCANIC_SR_SAVMSK_ICM,
+         [PCO_SAVMSK_MODE_ICMOC] = PCO_VOLCANIC_SR_SAVMSK_ICMOC,
+      };
+      enum pco_savmsk_mode mode = pco_instr_get_savmsk_mode(instr);
+      struct pco_volcanic_reg dst;
+      if (mode >= ARRAY_SIZE(savmsk_sr) || rpt != 1U ||
+          !pco_ref_is_null(instr->dest[1]) ||
+          pco_ref_get_chans(instr->dest[0]) != 1U) {
+         mesa_loge("pco-volcanic: unsupported PCO op 'savmsk' (failing closed)");
+         return false;
+      }
+      if (!vmap_ref(vc, instr->dest[0], &dst) ||
+          !vemit_reg_copy(vc,
+                          cc,
+                          dst,
+                          pco_vreg(PCO_VOLCANIC_BANK_SR, savmsk_sr[mode]),
+                          false,
+                          false,
+                          false))
+         return false;
+      break;
+   }
 
    case PCO_OP_EMITPIX: {
       /* Volcanic EOT PBE writeout: CTRL.WOP (0x8000021c) followed by

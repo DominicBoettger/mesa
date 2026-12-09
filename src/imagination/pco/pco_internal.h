@@ -1799,7 +1799,8 @@ typedef union PACKED _pco_smp_flags {
       bool array : 1;
       bool integer : 1;
       bool wrt : 1;
-      unsigned pad : 2;
+      bool pcf : 1;
+      unsigned pad : 1;
    };
 
    uint16_t _;
@@ -1829,6 +1830,10 @@ bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
 bool pco_nir_opt_volcanic_address_ivs(nir_shader *nir);
 bool pco_nir_opt_volcanic_packed(nir_shader *shader);
+nir_def *pco_nir_pack_to_format(struct nir_builder *b,
+                                nir_def *input,
+                                nir_alu_type src_type,
+                                enum pipe_format format);
 bool pco_nir_opt_volcanic_shared_offsets(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
 bool pco_nir_lower_alpha_to_one(nir_shader *shader);
@@ -1859,7 +1864,7 @@ bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);
-bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs);
+bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs, bool volcanic);
 bool pco_nir_point_size(nir_shader *shader);
 bool pco_nir_point_size_xfb(nir_shader *shader);
 bool pco_nir_prop_access(nir_shader *shader);

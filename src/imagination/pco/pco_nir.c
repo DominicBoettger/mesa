@@ -1816,7 +1816,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       data->fs.uses.color_only_discard =
          no_isp_feedback && color_only_discard && nir->info.fs.uses_discard;
 
-      if (!internal && !no_isp_feedback)
+      /* Volcanic has no dynamic alpha-to-coverage: only a pipeline that
+       * enables it gets the coverage code. */
+      if (!internal && !no_isp_feedback &&
+          (!is_volcanic || data->fs.uses.alpha_to_coverage))
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
 
       if (!internal && (!no_isp_feedback || data->fs.uses.alpha_to_one))
@@ -1830,9 +1833,16 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       };
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
-      if (!internal && !no_isp_feedback)
+      /* Volcanic's ISP feedback (stock IISPFEEDBACK) only says which
+       * lanes the shader keeps; the ISP applies it to the samples it
+       * covers. Stock adds no per-sample check to a plain discard or
+       * depth write, so neither do we. The check stays for sample-rate
+       * shading and gl_SampleMask, which need the coverage source.
+       */
+      if (!internal && !no_isp_feedback &&
+          (!is_volcanic || writes_sample_mask || nir->info.fs.uses_sample_shading))
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
-      NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
+      NIR_PASS(_, nir, pco_nir_pfo, &data->fs, is_volcanic);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {

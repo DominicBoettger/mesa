@@ -127,6 +127,9 @@ enum pco_volcanic_sr {
    PCO_VOLCANIC_SR_TILE_ST4 = 42,
    PCO_VOLCANIC_SR_TIMER_LO = 46,
    PCO_VOLCANIC_SR_TIMER_HI = 47,
+   PCO_VOLCANIC_SR_SAVMSK_VM = 48,    /* SAVEMASK mode 0 */
+   PCO_VOLCANIC_SR_SAVMSK_ICM = 49,   /* SAVEMASK mode 1 */
+   PCO_VOLCANIC_SR_SAVMSK_ICMOC = 50, /* SAVEMASK mode 2 */
    PCO_VOLCANIC_SR_COV_MASK0 = 54,
    PCO_VOLCANIC_SR_COV_MASK1 = 55,
    PCO_VOLCANIC_SR_LOCAL_ADDR_INST_NUM = 56,
@@ -437,6 +440,10 @@ enum pco_volcanic_dma_op {
    PCO_VOLCANIC_DMA_ATOM32 = 6,
    PCO_VOLCANIC_DMA_ATOM64 = 7,
    PCO_VOLCANIC_DMA_IDF = 8,
+   /* Store of packed data to a texel address computed by ISA_TAP. Op 9 is
+    * the shipping compiler's tiled store, which is not used here.
+    */
+   PCO_VOLCANIC_DMA_ST_TEXEL = 10,
 };
 
 enum pco_volcanic_dma_atomop {
@@ -481,6 +488,23 @@ struct pco_volcanic_dma {
 /* ---- ISA_EMI (0x3a) ---- */
 
 enum pco_volcanic_emi_op {
+   /* ISP feedback, sub-ops 0..11 (stock ConvertISPFEEDBACKToUscasm). The low
+    * bit adds the coverage mask carried in src0. src1 holds the depth value.
+    * The ISP keeps the lanes whose P0 is set; the group itself runs with
+    * cc ALWAYS and reads P0 implicitly.
+    */
+   PCO_VOLCANIC_EMI_ISP_FB_INHIBITED = 0,
+   PCO_VOLCANIC_EMI_ISP_FB_INHIBITED_COV = 1,
+   PCO_VOLCANIC_EMI_ISP_CFB = 2,
+   PCO_VOLCANIC_EMI_ISP_CFB_COV = 3,
+   PCO_VOLCANIC_EMI_ISP_FB = 4,
+   PCO_VOLCANIC_EMI_ISP_FB_COV = 5,
+   PCO_VOLCANIC_EMI_ISP_FB_DEPTH = 6,
+   PCO_VOLCANIC_EMI_ISP_FB_DEPTH_COV = 7,
+   PCO_VOLCANIC_EMI_ISP_FB_ALPHA = 8,
+   PCO_VOLCANIC_EMI_ISP_FB_ALPHA_COV = 9,
+   PCO_VOLCANIC_EMI_ISP_FB_ALPHA_DEPTH = 10,
+   PCO_VOLCANIC_EMI_ISP_FB_ALPHA_DEPTH_COV = 11,
    PCO_VOLCANIC_EMI_ISP_READ_DEPTH = 12,
    PCO_VOLCANIC_EMI_ISP_READ_STENCIL = 13,
    PCO_VOLCANIC_EMI_UVSW_WRITE = 14,
@@ -550,6 +574,31 @@ struct pco_volcanic_smp {
    bool lod_high;                    /* decoded W0[24] */
    uint8_t img_off[4];
    uint8_t smp_off[3];
+   bool pcf; /* W2[7]: the TPU compares with a reference value in the data (shadow sample) */
+};
+
+/* ---- ISA_TAP (0x3c, texel address, 1..2 dwords) ----
+ *
+ * Computes the 64-bit address of one texel of a storage image (dst, dst+1)
+ * from its image state and integer coordinates, and an out-of-bounds
+ * predicate (p0). The shipping compiler lowers an image store to this, a
+ * format pack and a DMA texel store (op 10).
+ */
+
+struct pco_volcanic_tap {
+   enum pco_volcanic_cc cc;
+   uint8_t sf;         /* 3-bit, as ISA_DMA */
+   uint8_t fence_wait; /* 2-bit */
+   uint8_t fence_set;  /* 3-bit */
+   bool oob_pred;      /* W1[5]: write the out-of-bounds predicate to p0 */
+   bool dim_hi;        /* W0[17]: array image, or more than two dimensions */
+   bool dim_2d;        /* W1[2]: more than one dimension */
+   bool sample_idx;    /* W1[7]: a sample index follows the coordinates */
+   bool w1_21;         /* W1[21]: not set by the shipping compiler */
+   struct pco_volcanic_reg dst;       /* 9b: TEMP/VI, address lo (hi next) */
+   struct pco_volcanic_reg coord;     /* 9b: TEMP/VI/NONE, first coordinate */
+   struct pco_volcanic_reg img_base;  /* 10b: SH/TEMP/VI/SLOT/NONE, image state */
+   struct pco_volcanic_reg img_off;   /* 11b: IMM/TEMP/VI/NONE, state offset */
 };
 
 /* ---- ISA_PSB_WR (0x2a) & ISA_PSB_RD (0x2c) ---- */
@@ -675,6 +724,12 @@ bool pco_volcanic_decode_itr(const uint32_t *words,
                              struct pco_volcanic_itr *out,
                              unsigned *len_out);
 
+unsigned pco_volcanic_encode_tap(const struct pco_volcanic_tap *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_tap(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_tap *out,
+                             unsigned *len_out);
 unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
                                  uint32_t out[4]);
 bool pco_volcanic_decode_smp(const uint32_t *words,

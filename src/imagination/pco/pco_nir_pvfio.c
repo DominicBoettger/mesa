@@ -36,6 +36,8 @@ struct pfo_state {
    nir_def *depth_feedback_src;
 
    pco_fs_data *fs; /** Fragment-specific data. */
+
+   bool volcanic; /** Volcanic ISP feedback (no coverage read). */
 };
 
 /** Per-vertex input pass state. */
@@ -138,10 +140,11 @@ static unsigned format_chans_per_dword(enum pipe_format format)
    return desc->nr_channels;
 }
 
-static nir_def *pack_to_format(nir_builder *b,
-                               nir_def *input,
-                               nir_alu_type src_type,
-                               enum pipe_format format)
+/* Also used for Volcanic image stores (pco_nir_tex.c). */
+nir_def *pco_nir_pack_to_format(nir_builder *b,
+                                nir_def *input,
+                                nir_alu_type src_type,
+                                enum pipe_format format)
 {
    const struct util_format_description *desc = util_format_description(format);
 
@@ -342,7 +345,7 @@ static bool lower_pfo_store(nir_builder *b,
    format = to_pbe_format(b, format, &input);
 
    nir_alu_type src_type = nir_intrinsic_src_type(intr);
-   nir_def *output = pack_to_format(b, input, src_type, format);
+   nir_def *output = pco_nir_pack_to_format(b, input, src_type, format);
 
    /* Emit and track the new store. */
    nir_intrinsic_instr *store =
@@ -515,6 +518,10 @@ bool pco_nir_lower_sample_mask_out(nir_shader *shader)
    return true;
 }
 
+static bool track_volcanic_discard_intr(nir_builder *b,
+                                        nir_intrinsic_instr *intr,
+                                        void *cb_data);
+
 static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
 {
    nir_shader *shader = b->shader;
@@ -542,19 +549,42 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
                         });
    }
 
-   /* Insert isp feedback instruction before the first store,
-    * or if there are no stores, at the end.
-    */
-   if (state->stores.size > 0)
-      b->cursor = nir_before_instr(
-         &(*(nir_intrinsic_instr **)util_dynarray_begin(&state->stores))->instr);
-   else
-      b->cursor = nir_after_block(
-         nir_impl_last_block(nir_shader_get_entrypoint(shader)));
+   nir_def *discard_cond;
+   if (state->volcanic) {
+      /* Volcanic (stock IISPFEEDBACK): the feedback only carries the
+       * shader's own kill decision; the ISP ignores lanes that cover no
+       * sample, so whether a lane started as a helper (a coverage read)
+       * does not matter. Track the demotes and emit the feedback at the
+       * end, after all of them; the stores are sunk behind it.
+       */
+      nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+      /* Earlier passes (the sample check) may have added demotes that
+       * shader info does not show yet: look for them directly. */
+      nir_variable *var =
+         nir_local_variable_create(impl, glsl_bool_type(), "isp_fb_discarded");
+      nir_builder sb = nir_builder_at(nir_before_impl(impl));
+      nir_deref_instr *deref = nir_build_deref_var(&sb, var);
+      nir_store_deref(&sb, deref, nir_imm_false(&sb), 1);
+      const bool demotes =
+         nir_shader_intrinsics_pass(shader, track_volcanic_discard_intr,
+                                    nir_metadata_control_flow, deref);
+      b->cursor = nir_after_block(nir_impl_last_block(impl));
+      discard_cond = demotes ? nir_load_deref(b, nir_build_deref_var(b, var)) : NULL;
+   } else {
+      /* Insert isp feedback instruction before the first store,
+       * or if there are no stores, at the end.
+       */
+      if (state->stores.size > 0)
+         b->cursor = nir_before_instr(
+            &(*(nir_intrinsic_instr **)util_dynarray_begin(&state->stores))->instr);
+      else
+         b->cursor = nir_after_block(
+            nir_impl_last_block(nir_shader_get_entrypoint(shader)));
+
+      discard_cond = nir_is_helper_invocation(b, 1);
+   }
 
    nir_def *undef = nir_undef(b, 1, 32);
-
-   nir_def *discard_cond = nir_is_helper_invocation(b, 1);
 
    /* Drop depth writes and discard cond if early fragment tests. */
    if (shader->info.fs.early_fragment_tests) {
@@ -865,7 +895,7 @@ static bool lower_color_write_enable(nir_builder *b,
  * \param[in,out] fs Fragment shader-specific data.
  * \return True if the pass made progress.
  */
-bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
+bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs, bool volcanic)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
@@ -875,6 +905,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
 
    struct pfo_state state = {
       .fs = fs,
+      .volcanic = volcanic,
    };
 
    state.loads = UTIL_DYNARRAY_INIT;

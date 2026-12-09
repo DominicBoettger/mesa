@@ -39,6 +39,34 @@ static uint32_t pvr_volcanic_sampler_filter(VkFilter filter)
    }
 }
 
+static enum VOLCANIC_TEXSTATE_CMP_MODE
+pvr_volcanic_sampler_cmp_mode(const VkSamplerCreateInfo *pCreateInfo)
+{
+   if (!pCreateInfo->compareEnable)
+      return VOLCANIC_TEXSTATE_CMP_MODE_NEVER;
+
+   switch (pCreateInfo->compareOp) {
+   case VK_COMPARE_OP_NEVER:
+      return VOLCANIC_TEXSTATE_CMP_MODE_NEVER;
+   case VK_COMPARE_OP_LESS:
+      return VOLCANIC_TEXSTATE_CMP_MODE_LESS;
+   case VK_COMPARE_OP_EQUAL:
+      return VOLCANIC_TEXSTATE_CMP_MODE_EQUAL;
+   case VK_COMPARE_OP_LESS_OR_EQUAL:
+      return VOLCANIC_TEXSTATE_CMP_MODE_LESSEQUAL;
+   case VK_COMPARE_OP_GREATER:
+      return VOLCANIC_TEXSTATE_CMP_MODE_GREATER;
+   case VK_COMPARE_OP_NOT_EQUAL:
+      return VOLCANIC_TEXSTATE_CMP_MODE_NOTEQUAL;
+   case VK_COMPARE_OP_GREATER_OR_EQUAL:
+      return VOLCANIC_TEXSTATE_CMP_MODE_GREATEREQUAL;
+   case VK_COMPARE_OP_ALWAYS:
+      return VOLCANIC_TEXSTATE_CMP_MODE_ALWAYS;
+   default:
+      UNREACHABLE("Invalid VkCompareOp");
+   }
+}
+
 static uint32_t pvr_volcanic_sampler_addr_mode(VkSamplerAddressMode mode)
 {
    switch (mode) {
@@ -450,6 +478,11 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
             word.anisoctl = VOLCANIC_TEXSTATE_ANISOCTL_X2;
       }
       word.non_normalized_coords = pCreateInfo->unnormalizedCoordinates;
+      /* The TPU compares a depth sample with the reference value an SMP
+       * with the PCF flag passes (percentage-closer filtering), as the
+       * stock driver does; the compare op is the sampler's.
+       */
+      word.cmp_mode = pvr_volcanic_sampler_cmp_mode(pCreateInfo);
       word.cemedge_dontfilter =
          (pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
    }

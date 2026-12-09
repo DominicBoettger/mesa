@@ -136,6 +136,8 @@ typedef struct _pco_smp_params {
 
    nir_def *write_data;
 
+   nir_def *pcf_ref;
+
    bool sample_coeffs;
    bool sample_raw;
    unsigned sample_components;

@@ -340,6 +340,12 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
       smp_flags.array = true;
    }
 
+   /* Emit the PCF reference value (if present). */
+   if (params->pcf_ref) {
+      comps[count++] = params->pcf_ref;
+      smp_flags.pcf = true;
+   }
+
    /* Emit LOD (if present). */
    bool lod_present = false;
    assert(!!params->lod_ddx == !!params->lod_ddy);
@@ -799,8 +805,16 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    if (BITSET_TEST(tex_src_set, nir_tex_src_comparator)) {
       comparator = tex_srcs[nir_tex_src_comparator];
 
-      if (proj)
+      if (is_volcanic(dev_info)) {
+         /* Volcanic compares in the texture unit (PCF), as the stock
+          * compiler does: the reference value goes into the sample data
+          * unchanged, the projector divides it in hardware, and the
+          * compare op comes from the sampler state.
+          */
+         params.pcf_ref = comparator;
+      } else if (proj) {
          comparator = nir_fdiv(b, comparator, proj);
+      }
 
       BITSET_CLEAR(tex_src_set, nir_tex_src_comparator);
    }
@@ -844,7 +858,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    nir_intrinsic_set_access(smp, (enum gl_access_qualifier)tex->backend_flags);
 
-   if (tex->is_shadow) {
+   if (tex->is_shadow && !is_volcanic(dev_info)) {
       nir_def *compare_op =
          nir_load_smp_meta_pco(b,
                                1,
@@ -979,6 +993,171 @@ image_desc_has_nonatomic_io(nir_shader *shader, unsigned desc_set, unsigned bind
                               &ctx);
 
    return ctx.has_nonatomic_io;
+}
+
+/* Volcanic has no SMP write. The shipping compiler lowers an image store to
+ * three instructions: ISA_TAP computes the texel's address from the image
+ * state and integer coordinates, a pack converts the data to the image
+ * format, and ISA_DMA op 10 stores the packed texel at that address.
+ *
+ * PCO keeps smp_write_pco as the carrier, in one fixed form that the Volcanic
+ * emitter expands into TAP and the texel store: data = (coordinates, p0, p1,
+ * p2, p3) as U32, with the integer flag and no LOD. As in the shipping
+ * compiler (EmitGTA), the coordinates are one per dimension, 1D one, 2D two,
+ * 3D and cube three, followed by the array layer for 1D and 2D arrays. A cube
+ * array has no layer of its own: its third coordinate is already the layer
+ * face (6 * layer + face). The carrier says this with dim (1D, 2D, 3D for 3D
+ * and cube) and the array flag (1D and 2D arrays only).
+ *
+ * The pack happens here, with the fragment output pack (pack_pco), which
+ * Volcanic already encodes. The coordinates are checked against the image
+ * size first, so the store never sees an out-of-bounds texel.
+ *
+ * A buffer view is addressed as the 2D image the loads use.
+ *
+ * Only formats known at compile time are covered. Any other store keeps the
+ * generic form, which the Volcanic emitter refuses, so the pipeline fails to
+ * compile instead of writing the wrong texels.
+ */
+static bool volcanic_image_store_format_ok(enum pipe_format format)
+{
+   if (format == PIPE_FORMAT_NONE || !util_format_is_plain(format) ||
+       util_format_is_srgb(format) ||
+       util_format_get_blocksizebits(format) > 128)
+      return false;
+
+   const struct util_format_description *desc = util_format_description(format);
+   int c = util_format_get_largest_non_void_channel(format);
+   if (c < 0)
+      return false;
+
+   switch (desc->channel[c].size) {
+   case 8:
+   case 10:
+   case 16:
+      return desc->channel[c].type == UTIL_FORMAT_TYPE_UNSIGNED ||
+             desc->channel[c].type == UTIL_FORMAT_TYPE_SIGNED ||
+             (desc->channel[c].size == 16 &&
+              desc->channel[c].type == UTIL_FORMAT_TYPE_FLOAT);
+   case 11:
+      return desc->channel[c].type == UTIL_FORMAT_TYPE_FLOAT;
+   case 32:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool lower_volcanic_image_store(nir_builder *b,
+                                       nir_intrinsic_instr *intr,
+                                       pco_data *data,
+                                       const struct pvr_device_info *dev_info,
+                                       unsigned desc_set,
+                                       unsigned binding,
+                                       nir_def *elem,
+                                       nir_def *lod,
+                                       enum glsl_sampler_dim image_dim,
+                                       bool is_array,
+                                       enum pipe_format format,
+                                       nir_alu_type type)
+{
+   nir_def *tex_state = nir_load_tex_state_pco(b,
+                                               ROGUE_NUM_TEXSTATE_DWORDS,
+                                               elem,
+                                               .desc_set = desc_set,
+                                               .binding = binding);
+   nir_def *smp_state = nir_load_smp_state_pco(b,
+                                               ROGUE_NUM_TEXSTATE_DWORDS,
+                                               nir_imm_int(b, 0),
+                                               .desc_set = PCO_POINT_SAMPLER,
+                                               .binding = PCO_POINT_SAMPLER);
+
+   const bool is_cube = image_dim == GLSL_SAMPLER_DIM_CUBE;
+   nir_def *coords;
+   nir_def *in_bounds;
+   unsigned num_coords;
+
+   if (image_dim == GLSL_SAMPLER_DIM_BUF) {
+      /* A buffer view is a 2D image PVR_BUFFER_VIEW_WIDTH texels wide, as
+       * for loads. The bound is the view's element count. Unsigned, so a
+       * negative index is out of bounds too.
+       */
+      nir_def *index = nir_channel(b, intr->src[1].ssa, 0);
+      nir_def *tex_meta = nir_load_tex_meta_pco(b,
+                                                PCO_IMAGE_META_COUNT,
+                                                elem,
+                                                .desc_set = desc_set,
+                                                .binding = binding);
+      nir_def *elems = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+      in_bounds = nir_ult(b, index, elems);
+      coords = nir_vec2(b,
+                        nir_umod_imm(b, index, PVR_BUFFER_VIEW_WIDTH),
+                        nir_udiv_imm(b, index, PVR_BUFFER_VIEW_WIDTH));
+      num_coords = 2;
+      image_dim = GLSL_SAMPLER_DIM_2D;
+   } else {
+      num_coords = glsl_get_sampler_dim_coordinate_components(image_dim) +
+                   (is_array && !is_cube);
+      coords = nir_trim_vector(b, intr->src[1].ssa, num_coords);
+
+      /* The bounds: per dimension at the store's level, and the layer count
+       * of an array. A cube image's third coordinate counts faces, so its
+       * bound is the number of layers of the view, not of cubes.
+       */
+      nir_def *size = tex_state_size(b,
+                                     dev_info,
+                                     tex_state,
+                                     nir_imm_int(b, num_coords),
+                                     nir_imm_int(b, image_dim),
+                                     nir_imm_bool(b, is_array || is_cube),
+                                     nir_imm_bool(b, !is_cube),
+                                     lod);
+      data->common.uses.usclib = true;
+
+      /* Unsigned, so negative coordinates are out of bounds too. */
+      in_bounds =
+         nir_ball(b, nir_ult(b, coords, nir_trim_vector(b, size, num_coords)));
+   }
+
+   nir_push_if(b, in_bounds);
+   {
+      nir_def *packed =
+         pco_nir_pack_to_format(b, intr->src[3].ssa, type, format);
+
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      unsigned count = 0;
+      for (unsigned c = 0; c < num_coords; ++c)
+         comps[count++] = nir_channel(b, coords, c);
+      for (unsigned c = 0; c < 4; ++c) {
+         comps[count++] = c < packed->num_components ? nir_channel(b, packed, c)
+                                                     : nir_imm_int(b, 0);
+      }
+
+      nir_def *undef = nir_undef(b, 1, 32);
+      for (unsigned c = count; c < ARRAY_SIZE(comps); ++c)
+         comps[c] = undef;
+
+      pco_smp_flags smp_flags = {
+         .dim = is_cube ? PCO_DIM_3D : to_pco_dim(image_dim),
+         .lod_mode = PCO_LOD_MODE_NORMAL,
+         .integer = true,
+         .array = is_array && !is_cube,
+         .wrt = true,
+      };
+
+      nir_intrinsic_instr *smp =
+         nir_smp_write_pco(b,
+                           nir_vec(b, comps, ARRAY_SIZE(comps)),
+                           tex_state,
+                           smp_state,
+                           .smp_flags_pco = smp_flags._,
+                           .range = count);
+      nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
+   }
+   nir_pop_if(b, NULL);
+
+   nir_instr_remove(&intr->instr);
+   return true;
 }
 
 static bool
@@ -1121,6 +1300,31 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       PCO_DEBUG(INT_SMP)
          ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
          : false;
+
+   if (is_volcanic(dev_info) &&
+       intr->intrinsic == nir_intrinsic_image_deref_store &&
+       (b->shader->info.stage == MESA_SHADER_COMPUTE ||
+        b->shader->info.stage == MESA_SHADER_FRAGMENT) &&
+       (image_dim == GLSL_SAMPLER_DIM_1D || image_dim == GLSL_SAMPLER_DIM_2D ||
+        image_dim == GLSL_SAMPLER_DIM_3D ||
+        image_dim == GLSL_SAMPLER_DIM_CUBE ||
+        image_dim == GLSL_SAMPLER_DIM_BUF) &&
+       !data->common.image_2d_view_of_3d &&
+       !data->common.image_sliced_view_of_3d &&
+       volcanic_image_store_format_ok(format)) {
+      return lower_volcanic_image_store(b,
+                                        intr,
+                                        data,
+                                        dev_info,
+                                        desc_set,
+                                        binding,
+                                        elem,
+                                        lod,
+                                        image_dim,
+                                        is_array,
+                                        format,
+                                        type);
+   }
 
     if (data->common.image_sliced_view_of_3d &&
               image_dim == GLSL_SAMPLER_DIM_3D) {

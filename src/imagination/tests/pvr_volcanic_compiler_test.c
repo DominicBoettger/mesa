@@ -1617,6 +1617,30 @@ static void compile_and_check_minimal_shaders(pco_ctx *ctx, bool expect_encoded)
             assert(pco_volcanic_encode_emi(&good_endtask, bad_w) == 1U &&
                    bad_w[0] == 0x8a2545baU);
 
+            /* ISP feedback sub-ops 0..11 (stock IISPFEEDBACK): every one
+             * encodes and decodes back, with the depth source in src1. */
+            for (unsigned op = PCO_VOLCANIC_EMI_ISP_FB_INHIBITED;
+                 op <= PCO_VOLCANIC_EMI_ISP_FB_ALPHA_DEPTH_COV; ++op) {
+               const struct pco_volcanic_emi fb = {
+                  .op = (enum pco_volcanic_emi_op)op,
+                  .cc = PCO_VOLCANIC_CC_ALWAYS,
+                  .sf = PCO_VOLCANIC_SF_NONE,
+                  .src0 = pco_vreg_none(),
+                  .src1 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 5),
+                  .dst = pco_vreg_none(),
+               };
+               uint32_t fw[4];
+               struct pco_volcanic_emi back;
+               unsigned fb_len = pco_volcanic_encode_emi(&fb, fw);
+               assert(fb_len >= 1U);
+               assert(pco_volcanic_decode_emi(fw, fb_len, &back, NULL));
+               assert(back.op == fb.op && back.cc == fb.cc &&
+                      back.src0.bank == PCO_VOLCANIC_BANK_NONE &&
+                      back.src1.bank == PCO_VOLCANIC_BANK_TEMP &&
+                      back.src1.index == 5 &&
+                      back.dst.bank == PCO_VOLCANIC_BANK_NONE);
+            }
+
             struct pco_volcanic_psb_wr bad_psb = {
                .cc = PCO_VOLCANIC_CC_ALWAYS,
                .wr_mode = 1U,
@@ -2058,6 +2082,144 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
 
    if (inst_count_out)
       *inst_count_out = insts;
+}
+
+/* ISA_TAP (texel address). The expected words were computed from the
+ * bit-flow trace of the shipping compiler's encoder (R-047), independently
+ * of the tables in pco_binary_volcanic.c.
+ */
+static bool tap_reg_eq(struct pco_volcanic_reg a, struct pco_volcanic_reg b)
+{
+   return a.bank == b.bank && a.index == b.index;
+}
+
+static bool tap_eq(const struct pco_volcanic_tap *a, const struct pco_volcanic_tap *b)
+{
+   return a->cc == b->cc && a->sf == b->sf && a->fence_set == b->fence_set &&
+          a->fence_wait == b->fence_wait && a->oob_pred == b->oob_pred &&
+          a->dim_hi == b->dim_hi && a->dim_2d == b->dim_2d &&
+          a->sample_idx == b->sample_idx && a->w1_21 == b->w1_21 &&
+          tap_reg_eq(a->dst, b->dst) && tap_reg_eq(a->coord, b->coord) &&
+          tap_reg_eq(a->img_base, b->img_base) && tap_reg_eq(a->img_off, b->img_off);
+}
+
+static void test_volcanic_tap_roundtrip(void)
+{
+   uint32_t w[4];
+   struct pco_volcanic_tap d;
+   unsigned len;
+
+   /* GTA as the shipping compiler emits it for a 2D store: address to
+    * r10/r11, coordinates in r4/r5, image state at sh8, offset #0, the
+    * out-of-bounds predicate to p0. W1 equals the default and is elided.
+    */
+   const struct pco_volcanic_tap a = {
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .oob_pred = true,
+      .dim_2d = true,
+      .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 10),
+      .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4),
+      .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 8),
+      .img_off = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+   };
+   assert(pco_volcanic_encode_tap(&a, w) == 1);
+   assert(w[0] == 0x9308003cU);
+   assert(pco_volcanic_decode_tap(w, 1, &d, &len) && len == 1);
+   assert(tap_eq(&a, &d));
+
+   /* Every field away from its default, every bank class once. */
+   const struct pco_volcanic_tap b = {
+      .cc = PCO_VOLCANIC_CC_P0,
+      .sf = 5,
+      .fence_set = 6,
+      .fence_wait = 2,
+      .dim_hi = true,
+      .sample_idx = true,
+      .w1_21 = true,
+      .dst = pco_vreg(PCO_VOLCANIC_BANK_VI, 3),
+      .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 200),
+      .img_base = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 5),
+      .img_off = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 7),
+   };
+   assert(pco_volcanic_encode_tap(&b, w) == 2);
+   assert(w[0] == 0x5416f33cU && w[1] == 0xa1ee22c8U);
+   assert(pco_volcanic_decode_tap(w, 2, &d, &len) && len == 2);
+   assert(tap_eq(&b, &d));
+
+   /* Round trip at the end of every slot range. */
+   const struct pco_volcanic_reg dsts[] = {
+      pco_vreg(PCO_VOLCANIC_BANK_TEMP, 255), pco_vreg(PCO_VOLCANIC_BANK_VI, 127) };
+   const struct pco_volcanic_reg coords[] = {
+      pco_vreg(PCO_VOLCANIC_BANK_TEMP, 255), pco_vreg(PCO_VOLCANIC_BANK_VI, 127),
+      pco_vreg(PCO_VOLCANIC_BANK_NONE, 0) };
+   const struct pco_volcanic_reg bases[] = {
+      pco_vreg(PCO_VOLCANIC_BANK_SH, 511), pco_vreg(PCO_VOLCANIC_BANK_TEMP, 255),
+      pco_vreg(PCO_VOLCANIC_BANK_VI, 127), pco_vreg(PCO_VOLCANIC_BANK_SLOT, 15),
+      pco_vreg(PCO_VOLCANIC_BANK_NONE, 0) };
+   const struct pco_volcanic_reg offs[] = {
+      pco_vreg(PCO_VOLCANIC_BANK_IMM, 1023), pco_vreg(PCO_VOLCANIC_BANK_TEMP, 255),
+      pco_vreg(PCO_VOLCANIC_BANK_NONE, 0), pco_vreg(PCO_VOLCANIC_BANK_VI, 127) };
+   for (unsigned i = 0; i < ARRAY_SIZE(bases); i++) {
+      struct pco_volcanic_tap c = b;
+      c.dst = dsts[i % ARRAY_SIZE(dsts)];
+      c.coord = coords[i % ARRAY_SIZE(coords)];
+      c.img_base = bases[i];
+      c.img_off = offs[i % ARRAY_SIZE(offs)];
+      len = pco_volcanic_encode_tap(&c, w);
+      assert(len == 2);
+      assert(pco_volcanic_decode_tap(w, len, &d, NULL));
+      assert(tap_eq(&c, &d));
+   }
+
+   /* Banks a field cannot hold are refused, not truncated. */
+   struct pco_volcanic_tap e = a;
+   e.dst = pco_vreg(PCO_VOLCANIC_BANK_SH, 0);
+   assert(pco_volcanic_encode_tap(&e, w) == 0);
+   e = a;
+   e.img_off = pco_vreg(PCO_VOLCANIC_BANK_SH, 0);
+   assert(pco_volcanic_encode_tap(&e, w) == 0);
+   e = a;
+   e.coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 256);
+   assert(pco_volcanic_encode_tap(&e, w) == 0);
+}
+
+/* ISA_DMA op 10 (texel store) in the form the shipping compiler emits it
+ * after ISA_TAP. The expected words were computed from the bit-flow trace
+ * of that compiler's DMA encoder (R-047), independently of the tables in
+ * pco_binary_volcanic.c.
+ */
+static void test_volcanic_dma_texel_store(void)
+{
+   const struct pco_volcanic_dma st = {
+      .op = PCO_VOLCANIC_DMA_ST_TEXEL,
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 16),
+      .index = pco_vreg_none(),
+      .addr_base = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 10),
+      .addr_off = pco_vreg_none(),
+      .dst = pco_vreg_none(),
+      .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+      .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4),
+      .elem_count = pco_vreg_none(),
+      .aux_state = pco_vreg_none(),
+   };
+   uint32_t w[4];
+   struct pco_volcanic_dma d;
+   unsigned len;
+
+   assert(pco_volcanic_encode_dma(&st, w) == 4);
+   assert(w[0] == 0x200a004eU && w[1] == 0x18082a18U &&
+          w[2] == 0x008003f0U && w[3] == 0x83002c00U);
+   assert(pco_volcanic_decode_dma(w, 4, &d, &len) && len == 4);
+   assert(d.op == PCO_VOLCANIC_DMA_ST_TEXEL);
+   assert(d.data.bank == PCO_VOLCANIC_BANK_TEMP && d.data.index == 16);
+   assert(d.addr_base.bank == PCO_VOLCANIC_BANK_TEMP && d.addr_base.index == 10);
+   assert(d.elem_count.bank == PCO_VOLCANIC_BANK_NONE);
+
+   /* Op 9 (tiled store) stays refused. */
+   struct pco_volcanic_dma t = st;
+   t.op = (enum pco_volcanic_dma_op)9;
+   assert(pco_volcanic_encode_dma(&t, w) == 0);
 }
 
 static void test_volcanic_isa_roundtrip_vectors(void)
@@ -3384,6 +3546,21 @@ static void test_volcanic_isa_roundtrip_vectors(void)
          struct pco_volcanic_smp smp_bad = smp_ref;
          smp_bad.lod = (struct pco_volcanic_reg){ PCO_VOLCANIC_BANK_TEMP, 2U };
          assert(pco_volcanic_encode_smp(&smp_bad, ref_out) == 0U);
+
+         /* A shadow sample sets the PCF flag, W2[7], and nothing else. */
+         struct pco_volcanic_smp smp_pcf = smp_ref;
+         smp_pcf.pcf = true;
+         smp_pcf.lod = pco_vreg_none();
+         struct pco_volcanic_smp smp_nopcf = smp_pcf;
+         smp_nopcf.pcf = false;
+         uint32_t pcf_out[4] = { 0 }, nopcf_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_pcf, pcf_out) == 3U);
+         assert(pco_volcanic_encode_smp(&smp_nopcf, nopcf_out) == 3U);
+         assert(pcf_out[0] == nopcf_out[0] && pcf_out[1] == nopcf_out[1] &&
+                (pcf_out[2] ^ nopcf_out[2]) == (1U << 7));
+         struct pco_volcanic_smp pcf_dec;
+         assert(pco_volcanic_decode_smp(pcf_out, 3U, &pcf_dec, &dlen) &&
+                dlen == 3U && pcf_dec.pcf);
       }
 
       /* Packet 50: vemit_smp must not self-wait on D0 (W1[5]=dfw bit0).
@@ -6364,7 +6541,9 @@ static void test_volcanic_color_only_discard(pco_ctx *volcanic_ctx)
       ralloc_free(b.shader);
    }
 
-   /* 6. Unverified SAVMSK must fail closed even on a non-discard shader. */
+   /* 6. SAVMSK.VM (sample_mask_in) encodes as the shipping compiler's move
+    *    from sr48 on a non-discard shader.
+    */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                      pco_ctx_nir_options(volcanic_ctx),
@@ -6398,8 +6577,8 @@ static void test_volcanic_color_only_discard(pco_ctx *volcanic_ctx)
          abort();
       pco_process_ir(volcanic_ctx, shader);
       pco_encode_ir(volcanic_ctx, shader);
-      if (pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK ||
-          pco_shader_binary_size(shader) != 0U)
+      if (pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK ||
+          pco_shader_binary_size(shader) == 0U)
          abort();
 
       ralloc_free(b.shader);
@@ -6636,6 +6815,8 @@ int main(void)
 
    test_target_metadata(&rogue_info, &volcanic_info, &runtime_info);
    test_volcanic_isa_roundtrip_vectors();
+   test_volcanic_tap_roundtrip();
+   test_volcanic_dma_texel_store();
 
    pco_ctx *rogue_ctx = pco_ctx_create(&rogue_info, &runtime_info, NULL);
    pco_ctx *volcanic_ctx = pco_ctx_create(&volcanic_info, &runtime_info, NULL);

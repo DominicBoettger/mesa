@@ -206,6 +206,7 @@ OM_LOD_MODE = op_mod_enum('lod_mode', [
    ('gradients', 'gradients'),
 ])
 OM_PPLOD = op_mod('pplod', BaseType.bool)
+OM_PCF = op_mod('pcf', BaseType.bool)
 OM_TAO = op_mod('tao', BaseType.bool)
 OM_SOO = op_mod('soo', BaseType.bool)
 OM_SNO = op_mod('sno', BaseType.bool)
@@ -439,7 +440,8 @@ O_ATOMIC = hw_op('atomic', [OM_OLCHK, OM_EXEC_CND, OM_END, OM_ATOM_OP], 1, 2)
 O_SMP = hw_op('smp', OM_ALU_RPT1 + [OM_DIM, OM_PROJ, OM_FCNORM, OM_NNCOORDS,
                                     OM_LOD_MODE, OM_PPLOD, OM_TAO, OM_SOO,
                                     OM_SNO, OM_SB_MODE, OM_MCU_CACHE_MODE_LD,
-                                    OM_ARRAY, OM_INTEGER, OM_SCHEDSWAP, OM_F16], 1, 6)
+                                    OM_ARRAY, OM_INTEGER, OM_SCHEDSWAP, OM_F16,
+                                    OM_PCF], 1, 6)
 
 O_SMP_WRT = hw_op('smp.wrt', OM_ALU_RPT1 + [OM_DIM, OM_PROJ, OM_FCNORM, OM_NNCOORDS,
                                             OM_LOD_MODE, OM_PPLOD, OM_TAO, OM_SOO,
@@ -566,7 +568,8 @@ O_DYNIDX = pseudo_op('dynidx', [OM_EXEC_CND, OM_RPT], 2, 4)
 O_SMP_DYNIDX = pseudo_op('smp.dynidx', OM_ALU_RPT1 + [OM_DIM, OM_PROJ, OM_FCNORM, OM_NNCOORDS,
                                                       OM_LOD_MODE, OM_PPLOD, OM_TAO, OM_SOO,
                                                       OM_SNO, OM_SB_MODE, OM_MCU_CACHE_MODE_LD,
-                                                      OM_ARRAY, OM_INTEGER, OM_SCHEDSWAP, OM_F16], 1, 10)
+                                                      OM_ARRAY, OM_INTEGER, OM_SCHEDSWAP, OM_F16,
+                                                      OM_PCF], 1, 10)
 
 O_SMP_WRT_DYNIDX = pseudo_op('smp.wrt.dynidx', OM_ALU_RPT1 + [OM_DIM, OM_PROJ, OM_FCNORM, OM_NNCOORDS,
                                                               OM_LOD_MODE, OM_PPLOD, OM_TAO, OM_SOO,
