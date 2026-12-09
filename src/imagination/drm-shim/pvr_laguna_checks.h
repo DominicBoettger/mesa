@@ -17,6 +17,6 @@ int pvr_laguna_hwrt_create(const struct drm_pvr_ioctl_create_hwrt_dataset_args *
 
 /* 0, or the negative errno the Laguna kernel returns for this render job. */
 int pvr_laguna_check_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
-                         bool has_zls_formats_quirk);
+                         bool has_zls_formats_quirk, bool has_color_attachments_quirk);
 
 #endif

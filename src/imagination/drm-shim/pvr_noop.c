@@ -28,9 +28,11 @@ static uint32_t *quirks = NULL;
 #define PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS 0x4c474131U
 #define PVR_LAGUNA_QUIRK_D24S8 0x4c474132U
 #define PVR_LAGUNA_QUIRK_ZLS_FORMATS 0x4c474133U
+#define PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS 0x4c474134U
 static bool laguna = false;
 static bool laguna_d24s8 = false;
 static bool laguna_zls_formats = false;
+static bool laguna_color_attachments = false;
 
 static unsigned num_enhancements = 0;
 static uint32_t *enhancements = NULL;
@@ -540,7 +542,8 @@ pvr_ioctl_submit_jobs(UNUSED int fd, UNUSED unsigned long request, void *arg)
       struct drm_pvr_job job = { 0 };
 
       memcpy(&job, jobs + (size_t)i * args->jobs.stride, MIN2(args->jobs.stride, sizeof(job)));
-      int err = pvr_laguna_check_job(&job, laguna_d24s8, laguna_zls_formats);
+      int err = pvr_laguna_check_job(&job, laguna_d24s8, laguna_zls_formats,
+                                     laguna_color_attachments);
       if (err)
          return ioctl_error(err);
    }
@@ -650,6 +653,7 @@ static void init_overrides(void)
       laguna |= quirks[u] == PVR_LAGUNA_QUIRK_GEOM_SHARED_REGS;
       laguna_d24s8 |= quirks[u] == PVR_LAGUNA_QUIRK_D24S8;
       laguna_zls_formats |= quirks[u] == PVR_LAGUNA_QUIRK_ZLS_FORMATS;
+      laguna_color_attachments |= quirks[u] == PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS;
    }
 
    const char *enhancement_list =
