@@ -643,6 +643,14 @@ bool pvr_volcanic_tdm_record_image_to_buffer(
                               x0, y0, x1, y1, kick);
 }
 
+static bool pvr_tdm_record_blit(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                const struct pvr_image *src,
+                                const struct pvr_image *dst,
+                                const VkImageBlit2 *region,
+                                VkFilter filter,
+                                bool copy,
+                                struct pvr_volcanic_tdm_kick *kick);
+
 bool pvr_volcanic_tdm_record_image_to_image(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    const struct pvr_image *src,
@@ -667,9 +675,11 @@ bool pvr_volcanic_tdm_record_image_to_image(
                               region->dstOffset, region->extent))
       return false;
 
-   /* The pixel shader fetches at the destination pixel position. A linear
-    * source can be based so that this is the right texel; a twiddled one
-    * needs equal offsets.
+   /* The copy shader fetches at the destination pixel position. A linear
+    * source can be based so that this is the right texel; a twiddled one at
+    * another offset runs as a raw nearest blit, whose shader computes the
+    * source position (stock shifts by its coordinates too, never by the
+    * twiddled address).
     */
    const int32_t dx = region->dstOffset.x - region->srcOffset.x;
    const int32_t dy = region->dstOffset.y - region->srcOffset.y;
@@ -712,7 +722,23 @@ bool pvr_volcanic_tdm_record_image_to_image(
       };
       pvr_volcanic_pack_tex_stride_image_words(&info, image_words);
    } else {
-      return false;
+      const VkImageBlit2 blit = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+         .srcSubresource = region->srcSubresource,
+         .srcOffsets = {
+            { region->srcOffset.x, region->srcOffset.y, 0 },
+            { region->srcOffset.x + (int32_t)region->extent.width,
+              region->srcOffset.y + (int32_t)region->extent.height, 1 },
+         },
+         .dstSubresource = region->dstSubresource,
+         .dstOffsets = {
+            { region->dstOffset.x, region->dstOffset.y, 0 },
+            { region->dstOffset.x + (int32_t)region->extent.width,
+              region->dstOffset.y + (int32_t)region->extent.height, 1 },
+         },
+      };
+      return pvr_tdm_record_blit(cmd_buffer, src, dst, &blit,
+                                 VK_FILTER_NEAREST, true, kick);
    }
 
    struct pvr_volcanic_pbe_info pbe_info = { 0 };
@@ -784,12 +810,17 @@ static void pvr_tdm_blit_axis(int32_t s0,
  * (swizzle, sRGB decode, filter) and write 8-bit normalized RGBA
  * destinations; the rest stays on the CPU path.
  */
-bool pvr_volcanic_tdm_record_blit(struct pvr_volcanic_cmd_buffer *cmd_buffer,
-                                  const struct pvr_image *src,
-                                  const struct pvr_image *dst,
-                                  const VkImageBlit2 *region,
-                                  VkFilter filter,
-                                  struct pvr_volcanic_tdm_kick *kick)
+/* A blit, or with copy set the raw nearest blit of an image copy: formats
+ * of the same texel size, copied bit for bit through the UINT format of
+ * that size (vkCmdCopyImage2 allows size-compatible formats).
+ */
+static bool pvr_tdm_record_blit(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                const struct pvr_image *src,
+                                const struct pvr_image *dst,
+                                const VkImageBlit2 *region,
+                                VkFilter filter,
+                                bool copy,
+                                struct pvr_volcanic_tdm_kick *kick)
 {
    const struct pvr_device *device = cmd_buffer->device;
    const VkImageSubresourceLayers *src_sub = &region->srcSubresource;
@@ -807,8 +838,10 @@ bool pvr_volcanic_tdm_record_blit(struct pvr_volcanic_cmd_buffer *cmd_buffer,
        dst->vk.image_type == VK_IMAGE_TYPE_1D)
       return false;
 
+   if (copy && (src_bytes != dst_bytes || filter != VK_FILTER_NEAREST))
+      return false;
    const bool raw =
-      src->vk.format == dst->vk.format && filter == VK_FILTER_NEAREST;
+      (copy || src->vk.format == dst->vk.format) && filter == VK_FILTER_NEAREST;
    if (!raw && (filter != VK_FILTER_NEAREST && filter != VK_FILTER_LINEAR))
       return false;
    if (!raw && (!pvr_tdm_blit_dst_converts(dst->vk.format) ||
@@ -875,6 +908,17 @@ bool pvr_volcanic_tdm_record_blit(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 
    return pvr_tdm_record_draw(cmd_buffer, &pixel, pixel.bytes, &pbe_info,
                               x0, y0, x1, y1, kick);
+}
+
+bool pvr_volcanic_tdm_record_blit(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                  const struct pvr_image *src,
+                                  const struct pvr_image *dst,
+                                  const VkImageBlit2 *region,
+                                  VkFilter filter,
+                                  struct pvr_volcanic_tdm_kick *kick)
+{
+   return pvr_tdm_record_blit(cmd_buffer, src, dst, region, filter, false,
+                              kick);
 }
 
 bool pvr_volcanic_tdm_record_clear_color_image(
