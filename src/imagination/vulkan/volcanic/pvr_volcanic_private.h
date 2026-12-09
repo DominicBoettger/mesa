@@ -45,6 +45,8 @@ struct pvr_volcanic_border_table {
 };
 
 VkResult pvr_volcanic_init_border_table(struct pvr_device *device);
+VkResult pvr_volcanic_get_compute_spill_bo(struct pvr_device *device,
+                                           struct pvr_bo **bo_out);
 void pvr_volcanic_finish_border_table(struct pvr_device *device);
 
 struct pvr_volcanic_compute_ctx {

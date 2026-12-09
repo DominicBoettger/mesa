@@ -105,6 +105,8 @@ struct pvr_device {
       uint32_t min_vtxins;
       uint32_t wgid_spill_stride;
       uint32_t wgid_spill_slots;
+      /* Guards the first allocation of compute_local_mem_spill_bo. */
+      simple_mtx_t spill_bo_mtx;
       bool split_barrier_subcmd;
       bool keep_pds_fence;
       bool single_doutd;

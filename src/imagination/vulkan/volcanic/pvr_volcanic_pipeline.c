@@ -2365,6 +2365,16 @@ static VkResult pvr_volcanic_compute_finish(struct pvr_device *device,
       }
    }
 
+   /* The dispatch passes the spill buffer's address to a shader that reads
+    * WorkGroupID; make sure it exists before any command buffer records one.
+    */
+   if (pipeline->compute.has_workgroup_id) {
+      struct pvr_bo *spill_bo;
+      result = pvr_volcanic_get_compute_spill_bo(device, &spill_bo);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
    if (!bin_size || !bin_data)
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
    result = pvr_gpu_upload_usc(device,

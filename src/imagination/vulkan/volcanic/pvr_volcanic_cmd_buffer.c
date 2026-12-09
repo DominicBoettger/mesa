@@ -1454,9 +1454,11 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    uint32_t code_buf[3] = { 0 };
    uint32_t data_buf[8] = { 0 };
 
+   /* Allocated when the pipeline was created. */
+   struct pvr_bo *const spill_bo =
+      p_atomic_read(&device->compute_local_mem_spill_bo);
    const bool need_spill_sh =
-      pipeline->compute.has_workgroup_id &&
-      device->compute_local_mem_spill_bo != NULL;
+      pipeline->compute.has_workgroup_id && spill_bo != NULL;
    const bool need_push_consts =
       pipeline->compute.push_consts_range.count > 0U;
    const bool need_num_wgs =
@@ -1509,8 +1511,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    if (need_spill_sh) {
       pvr_volcanic_clear_shared_gap(sh_img, &initialized, 4U, 4U);
-      const uint64_t spill_va =
-         device->compute_local_mem_spill_bo->vma->dev_addr.addr;
+      const uint64_t spill_va = spill_bo->vma->dev_addr.addr;
       sh_img[4] = (uint32_t)(spill_va & 0xffffffffULL);
       sh_img[5] = (uint32_t)(spill_va >> 32);
       sh_img[6] = device->volcanic.wgid_spill_stride;
@@ -2388,15 +2389,21 @@ void PVR_PER_ARCH(CmdCopyBuffer2)(VkCommandBuffer commandBuffer,
 
    if (!src_buf || !dst_buf)
       return;
-   if (!device->compute_local_mem_spill_bo ||
-       (!(dst_buf->vk.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
-        !cmd_buffer->compute_pipeline)) {
+   /* The compute path needs the spill buffer; without it (it could not be
+    * allocated), the transfer path does the copy.
+    */
+   struct pvr_bo *spill_bo = NULL;
+   if ((dst_buf->vk.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+       cmd_buffer->compute_pipeline) {
+      if (pvr_volcanic_get_compute_spill_bo(device, &spill_bo) != VK_SUCCESS)
+         spill_bo = NULL;
+   }
+   if (!spill_bo) {
       pvr_volcanic_record_copy_buffer(cmd_buffer, pCopyBufferInfo);
       return;
    }
 
-   const uint64_t spill_va =
-      device->compute_local_mem_spill_bo->vma->dev_addr.addr;
+   const uint64_t spill_va = spill_bo->vma->dev_addr.addr;
 
    for (uint32_t r = 0U; r < pCopyBufferInfo->regionCount; r++) {
       const VkBufferCopy2 *reg = &pCopyBufferInfo->pRegions[r];
@@ -2542,9 +2549,14 @@ void PVR_PER_ARCH(CmdFillBuffer)(VkCommandBuffer commandBuffer,
 
    if (!dst_buf)
       return;
-   if (!device->compute_local_mem_spill_bo ||
-       (!(dst_buf->vk.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
-        !cmd_buffer->compute_pipeline)) {
+   /* As vkCmdCopyBuffer2: the compute path needs the spill buffer. */
+   struct pvr_bo *spill_bo = NULL;
+   if ((dst_buf->vk.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+       cmd_buffer->compute_pipeline) {
+      if (pvr_volcanic_get_compute_spill_bo(device, &spill_bo) != VK_SUCCESS)
+         spill_bo = NULL;
+   }
+   if (!spill_bo) {
       pvr_volcanic_record_fill_buffer(cmd_buffer, _dstBuffer, dstOffset, size, data);
       return;
    }
@@ -2554,8 +2566,7 @@ void PVR_PER_ARCH(CmdFillBuffer)(VkCommandBuffer commandBuffer,
    if (eff_size == 0U)
       return;
 
-   const uint64_t spill_va =
-      device->compute_local_mem_spill_bo->vma->dev_addr.addr;
+   const uint64_t spill_va = spill_bo->vma->dev_addr.addr;
    const uint64_t max_dwords_per_dispatch = (uint64_t)65535U * 128U;
    uint64_t remaining = eff_size / 4U;
    uint64_t byte_cursor = 0U;

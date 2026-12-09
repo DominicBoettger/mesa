@@ -39,8 +39,11 @@
 #define PVR_VOLCANIC_SUBALLOCATOR_SIZE (128U * 1024U)
 #define PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE (4U * 1024U * 1024U)
 
-static VkResult
-pvr_volcanic_init_compute_local_mem_spill_bo(struct pvr_device *device)
+/* Sets the WorkGroupID spill layout. The buffer itself is allocated on first
+ * use by pvr_volcanic_get_compute_spill_bo().
+ */
+static void
+pvr_volcanic_init_compute_spill_layout(struct pvr_device *device)
 {
    const struct pvr_device_info *info = &device->pdevice->dev_info;
    /* The slot address uses SR9 * 128 + SR56. Keep the original allocation
@@ -61,29 +64,56 @@ pvr_volcanic_init_compute_local_mem_spill_bo(struct pvr_device *device)
    }
    device->volcanic.wgid_spill_stride = stride;
    device->volcanic.wgid_spill_slots = slots;
-   const size_t size = MAX2(PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE,
-                            (size_t)slots * stride);
-   VkResult result = pvr_bo_alloc(device,
-                                  device->heaps.general_heap,
-                                  size,
-                                  128U,
-                                  PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                                  &device->compute_local_mem_spill_bo);
-   if (result != VK_SUCCESS)
-      return result;
+}
 
-   memset(device->compute_local_mem_spill_bo->bo->map,
-          0,
-          size);
-
-   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
-      fprintf(stderr,
-              "[pvr-volcanic] compute local-mem spill BO: spill_bo_va=0x%" PRIx64
-              " size=%zu bytes stride=%u slots=%u\n",
-              device->compute_local_mem_spill_bo->vma->dev_addr.addr,
-              size, stride, slots);
+/* The spill buffer is 4 MiB or more and only compute dispatches that read
+ * WorkGroupID, and the compute paths of vkCmdCopyBuffer2 and vkCmdFillBuffer,
+ * use it. Allocating, mapping and clearing it in every vkCreateDevice cost
+ * every Vulkan and Zink process that never runs such a dispatch most of
+ * the device's start-up mappings and 4 MiB of resident memory, so it is
+ * allocated the first time one of those needs it.
+ */
+VkResult pvr_volcanic_get_compute_spill_bo(struct pvr_device *device,
+                                           struct pvr_bo **bo_out)
+{
+   struct pvr_bo *bo = p_atomic_read(&device->compute_local_mem_spill_bo);
+   if (bo) {
+      *bo_out = bo;
+      return VK_SUCCESS;
    }
 
+   simple_mtx_lock(&device->volcanic.spill_bo_mtx);
+   bo = device->compute_local_mem_spill_bo;
+   if (!bo) {
+      const uint32_t stride = device->volcanic.wgid_spill_stride;
+      const uint32_t slots = device->volcanic.wgid_spill_slots;
+      const size_t size = MAX2(PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE,
+                               (size_t)slots * stride);
+      VkResult result = pvr_bo_alloc(device,
+                                     device->heaps.general_heap,
+                                     size,
+                                     128U,
+                                     PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                                     &bo);
+      if (result != VK_SUCCESS) {
+         simple_mtx_unlock(&device->volcanic.spill_bo_mtx);
+         return result;
+      }
+
+      memset(bo->bo->map, 0, size);
+
+      if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+         fprintf(stderr,
+                 "[pvr-volcanic] compute local-mem spill BO: spill_bo_va=0x%" PRIx64
+                 " size=%zu bytes stride=%u slots=%u\n",
+                 bo->vma->dev_addr.addr, size, stride, slots);
+      }
+
+      p_atomic_set(&device->compute_local_mem_spill_bo, bo);
+   }
+   simple_mtx_unlock(&device->volcanic.spill_bo_mtx);
+
+   *bo_out = bo;
    return VK_SUCCESS;
 }
 
@@ -744,9 +774,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_finish_null_pages;
 
-   result = pvr_volcanic_init_compute_local_mem_spill_bo(device);
-   if (result != VK_SUCCESS)
-      goto err_finish_null_pages;
+   pvr_volcanic_init_compute_spill_layout(device);
 
    result = pvr_volcanic_init_compute_wgid_coeff_usc(device);
    if (result != VK_SUCCESS)
@@ -769,6 +797,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->tile_buffer_state.mtx, mtx_plain);
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    simple_mtx_init(&device->volcanic_rt_cache.mtx, mtx_plain);
+   simple_mtx_init(&device->volcanic.spill_bo_mtx, mtx_plain);
    device->volcanic_rt_cache.count = 0U;
    list_inithead(&device->render_states);
 
@@ -784,6 +813,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
 err_free_list_destroy:
    pvr_volcanic_rt_cache_fini(device);
+   simple_mtx_destroy(&device->volcanic.spill_bo_mtx);
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->rs_mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
@@ -825,6 +855,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
 
    pvr_volcanic_rt_cache_fini(device);
    pvr_device_free_tile_buffer_state(device);
+   simple_mtx_destroy(&device->volcanic.spill_bo_mtx);
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
    simple_mtx_destroy(&device->rs_mtx);
