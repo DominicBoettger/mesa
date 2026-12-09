@@ -1859,6 +1859,40 @@ uint32_t pvr_volcanic_pack_kmd_compute_stream(
    return stream_len;
 }
 
+uint32_t pvr_volcanic_pack_kmd_transfer_tdm_stream(
+   const struct pvr_volcanic_kmd_transfer_tdm_stream_info *info,
+   uint8_t *stream_out,
+   uint32_t stream_capacity)
+{
+   uint32_t *stream_ptr = (uint32_t *)stream_out;
+   uint32_t stream_len;
+
+   assert(stream_capacity >= 40U);
+   memset(stream_out, 0, stream_capacity);
+
+   /* Reserve space for 64-bit KMD_STREAM_HDR. */
+   stream_ptr += pvr_cmd_length(KMD_STREAM_HDR);
+
+   /* Field order of KMD_STREAM CMD_TRANSFER_TDM. */
+   memcpy(stream_ptr, &info->ctx_store_base.addr, sizeof(uint64_t));
+   stream_ptr += 2;
+   memcpy(stream_ptr, &info->ctrl_stream_base.addr, sizeof(uint64_t));
+   stream_ptr += 2;
+   *stream_ptr++ = info->eot_pds_info;
+   *stream_ptr++ = info->eot_pds_code_offset;
+   *stream_ptr++ = info->eot_pds_data_offset;
+   *stream_ptr++ = 0U; /* reserved */
+
+   stream_len = (uint32_t)((uint8_t *)stream_ptr - stream_out);
+   assert(stream_len <= stream_capacity);
+
+   pvr_csb_pack ((uint64_t *)stream_out, KMD_STREAM_HDR, hdr) {
+      hdr.length = stream_len;
+   }
+
+   return stream_len;
+}
+
 uint32_t pvr_volcanic_pack_kmd_geom_stream(
    const struct pvr_device_info *dev_info,
    const struct pvr_volcanic_kmd_geom_stream_info *info,
