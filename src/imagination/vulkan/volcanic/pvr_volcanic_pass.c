@@ -609,10 +609,12 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          const uint32_t ccount = MIN2(sp_desc->colorAttachmentCount,
                                       PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
 
+         /* A colour resolve only exists for multisampled colour, whose
+          * partial render goes through a scratch buffer and leaves the
+          * resolve to the last job.
+          */
          sp->single_color_output =
-            sp_desc->colorAttachmentCount == 1 && !sp_desc->viewMask &&
-            (!sp_desc->pResolveAttachments ||
-             sp_desc->pResolveAttachments[0].attachment == VK_ATTACHMENT_UNUSED);
+            sp_desc->colorAttachmentCount == 1 && !sp_desc->viewMask;
          const VkSubpassDescriptionDepthStencilResolve *resolve =
             vk_find_struct_const(sp_desc->pNext, SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE);
          sp->ds_multiview_or_resolve = sp_desc->viewMask ||
@@ -626,6 +628,10 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
                   ? sp_desc->pColorAttachments[c].attachment
                   : VK_ATTACHMENT_UNUSED;
          }
+         sp->color_resolve_attachment =
+            ccount && sp_desc->pResolveAttachments
+               ? sp_desc->pResolveAttachments[0].attachment
+               : VK_ATTACHMENT_UNUSED;
          sp->depth_stencil_attachment =
             sp_desc->pDepthStencilAttachment
                ? sp_desc->pDepthStencilAttachment->attachment
