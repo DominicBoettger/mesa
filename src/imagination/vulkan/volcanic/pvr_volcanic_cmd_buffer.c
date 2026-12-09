@@ -3480,6 +3480,31 @@ void pvr_volcanic_pbe_info_for_image(const struct pvr_image *img,
    pvr_volcanic_pbe_info_format(format, info);
 }
 
+/* PBE setup that writes a buffer as a linear surface of row_texels texels
+ * per row in the given format, clipped to [x0, x1) x [y0, y1).
+ */
+void pvr_volcanic_pbe_info_for_buffer(pvr_dev_addr_t surface_addr,
+                                      VkFormat format,
+                                      uint32_t row_texels,
+                                      int64_t x0,
+                                      int64_t y0,
+                                      int64_t x1,
+                                      int64_t y1,
+                                      struct pvr_volcanic_pbe_info *info)
+{
+   info->minclip_x = x0;
+   info->minclip_y = y0;
+   info->emptytile = x1 <= x0 || y1 <= y0;
+   info->maxclip_x = MAX2(x1 - 1, 0);
+   info->maxclip_y = MAX2(y1 - 1, 0);
+   info->surface_addr = surface_addr;
+   info->linestride = row_texels;
+   info->size_x_log2 = util_logbase2_ceil(MAX2(x1, 1));
+   info->size_y_log2 = util_logbase2_ceil(MAX2(y1, 1));
+   info->memlayout = VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE;
+   pvr_volcanic_pbe_info_format(format, info);
+}
+
 /* PBE words that write the render area of sub_cmd into view. */
 static void pvr_volcanic_fill_pbe_info(const struct pvr_volcanic_sub_cmd *sub_cmd,
                                        const struct pvr_image_view *view,
