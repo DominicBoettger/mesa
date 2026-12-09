@@ -3992,7 +3992,8 @@ static void pvr_volcanic_emit_dce_draw_common(
       pipe ? pipe->graphics.fs_coeff_pds_data_size_dw : 0U,
       fs_usc_bytes,
       fs_usc_coeffs,
-      (pipe && pipe->graphics.is_translucent),
+      /* Rogue also disables the merge for punch-through. */
+      (pipe && (pipe->graphics.is_translucent || pipe->graphics.fs_isp_discard)),
       ps_entry);
    /* Strictly opt-in PSTBL ENTRY1 clear (NO-OP when unset). */
    if (bisect_pstbl_entry1_0)
@@ -4063,9 +4064,13 @@ static void pvr_volcanic_emit_dce_draw_common(
       .stream0_ta_output_zero = bisect_so0_zero || (pipe && pipe->graphics.rasterizer_discard),
       .stencil_faces = stencil_enable ? faces : NULL,
       .objtype = VOLCANIC_TA_OBJTYPE_TRIANGLE,
-      .passtype = (pipe && pipe->graphics.is_translucent)
-                     ? VOLCANIC_TA_PASSTYPE_TRANSLUCENT
-                     : VOLCANIC_TA_PASSTYPE_OPAQUE,
+      /* As Rogue: a shader with ISP feedback decides visibility itself,
+       * depth feedback before punch-through before blending. */
+      .passtype = !pipe ? VOLCANIC_TA_PASSTYPE_OPAQUE
+                  : pipe->graphics.fs_depth_feedback ? VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK
+                  : pipe->graphics.fs_isp_discard ? VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH
+                  : pipe->graphics.is_translucent ? VOLCANIC_TA_PASSTYPE_TRANSLUCENT
+                                                  : VOLCANIC_TA_PASSTYPE_OPAQUE,
       .tag_write_disable = bisect_tagwrite_disable,
       .depth_write_disable = !depth_enable || !(BITSET_TEST(dynamic, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE)
          ? dyn->ds.depth.write_enable : pipe->graphics.depth_write_enable),
