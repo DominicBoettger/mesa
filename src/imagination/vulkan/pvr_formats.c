@@ -360,8 +360,10 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
    }
 
    if (flags & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) {
-      flags |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
-               VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+      flags |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+      /* Volcanic cannot encode image stores (smp.wrt) yet (R-047). */
+      if (pdevice->dev_info.ident.arch != PVR_DEVICE_ARCH_VOLCANIC)
+         flags |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
    }
 
    return flags;

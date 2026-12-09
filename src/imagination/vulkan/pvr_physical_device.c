@@ -302,7 +302,8 @@ static void pvr_physical_device_get_supported_features(
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
       .shaderStorageImageReadWithoutFormat = true,
-      .shaderStorageImageWriteWithoutFormat = true,
+      /* Volcanic cannot encode image stores (smp.wrt) yet (R-047). */
+      .shaderStorageImageWriteWithoutFormat = !is_volcanic,
       .shaderUniformBufferArrayDynamicIndexing = true,
       .shaderSampledImageArrayDynamicIndexing = true,
       .shaderStorageBufferArrayDynamicIndexing = true,
