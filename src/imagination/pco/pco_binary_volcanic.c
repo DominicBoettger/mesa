@@ -9226,17 +9226,25 @@ imadd64_unfolded:
    case PCO_OP_SMP_WRT: {
       /* Volcanic has no SMP write. pco_nir_tex.c builds one fixed form for
        * image stores, which becomes ISA_TAP plus the DMA texel store (op 10),
-       * as in the shipping compiler: data = (x, y, p0..p3) in consecutive
-       * TEMPs, integer coordinates, 2D, no LOD. Anything else fails closed.
+       * as in the shipping compiler: data = (coordinates, p0..p3) in
+       * consecutive TEMPs, integer coordinates, no LOD. The coordinates are
+       * one per dimension (1D, 2D, 3D; a cube comes as 3D), plus the layer
+       * of a 1D or 2D array. Anything else fails closed.
        */
-      if (vc->shader->stage != MESA_SHADER_COMPUTE ||
-          pco_instr_get_dim(instr) != PCO_DIM_2D ||
-          !pco_instr_get_integer(instr) || pco_instr_get_array(instr) ||
+      const enum pco_dim dim = pco_instr_get_dim(instr);
+      const bool array = pco_instr_get_array(instr);
+      const unsigned num_coords =
+         (dim == PCO_DIM_1D ? 1U : dim == PCO_DIM_2D ? 2U : 3U) +
+         (array ? 1U : 0U);
+      if ((vc->shader->stage != MESA_SHADER_COMPUTE &&
+           vc->shader->stage != MESA_SHADER_FRAGMENT) ||
+          (array && dim == PCO_DIM_3D) ||
+          !pco_instr_get_integer(instr) ||
           pco_instr_get_nncoords(instr) || pco_instr_get_proj(instr) ||
           pco_instr_get_pplod(instr) || pco_instr_get_tao(instr) ||
           pco_instr_get_soo(instr) || pco_instr_get_sno(instr) ||
           pco_instr_get_lod_mode(instr) != PCO_LOD_MODE_NORMAL ||
-          pco_ref_get_chans(instr->src[2]) != 6U ||
+          pco_ref_get_chans(instr->src[2]) != num_coords + 4U ||
           !pco_ref_is_null(instr->src[4])) {
          mesa_loge("pco-volcanic: unsupported PCO op 'smp.wrt' (failing closed)");
          return false;
@@ -9247,7 +9255,8 @@ imadd64_unfolded:
           !vmap_ref(vc, instr->src[2], &data))
          return false;
       if (img.bank != PCO_VOLCANIC_BANK_SH ||
-          data.bank != PCO_VOLCANIC_BANK_TEMP || data.index > 255U - 5U) {
+          data.bank != PCO_VOLCANIC_BANK_TEMP ||
+          data.index > 255U - (num_coords + 3U)) {
          mesa_loge("pco-volcanic: smp.wrt needs SH image state and TEMP data");
          return false;
       }
@@ -9257,12 +9266,15 @@ imadd64_unfolded:
       /* The shipping form: offset #0, and the out-of-bounds predicate is
        * written to p0. p0 is not live here: PCO sets it only right before
        * the instruction that consumes it. The store is not predicated on it;
-       * the NIR lowering has already checked the bounds.
+       * the NIR lowering has already checked the bounds. The dimension
+       * flags are those of ConvertGTAToUseasm: W0[17] for an array or three
+       * coordinates, W1[2] for two or more.
        */
       if (!vemit_tap(vc, (struct pco_volcanic_tap){
              .cc = cc,
              .oob_pred = true,
-             .dim_2d = true,
+             .dim_hi = array || dim == PCO_DIM_3D,
+             .dim_2d = dim != PCO_DIM_1D,
              .dst = addr,
              .coord = data,
              .img_base = img,
@@ -9279,7 +9291,8 @@ imadd64_unfolded:
          .fence_set = 0U,
          .cache_bypass = !vc->st_cached,
          .cache_coherent = vc->ld_coherent || !vc->st_cached,
-         .data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)(data.index + 2U)),
+         .data = pco_vreg(PCO_VOLCANIC_BANK_TEMP,
+                          (uint16_t)(data.index + num_coords)),
          .index = pco_vreg_none(),
          .addr_base = addr,
          .addr_off = pco_vreg_none(),
