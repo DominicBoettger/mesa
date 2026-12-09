@@ -46,6 +46,23 @@
 #include "vk_util.h"
 #include "wsi_common.h"
 
+/* Volcanic optimal images that stay linear.
+ *
+ * Images shared through external memory: the only layout their consumers
+ * can be told about (DRM_FORMAT_MOD_LINEAR) is linear.
+ *
+ * Depth/stencil and multisampled images: still linear until the ZLS and
+ * the sample order within twiddled memory follow the stock layout. The
+ * SPM depth path requires linear depth today.
+ */
+static bool pvr_volcanic_optimal_image_is_linear(const struct pvr_image *image)
+{
+   return image->vk.external_handle_types != 0 ||
+          (image->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT) ||
+          vk_format_is_depth_or_stencil(image->vk.format) ||
+          image->vk.samples > VK_SAMPLE_COUNT_1_BIT;
+}
+
 static void pvr_image_init_memlayout(struct pvr_device *device,
                                      struct pvr_image *image)
 {
@@ -57,9 +74,9 @@ static void pvr_image_init_memlayout(struct pvr_device *device,
           vk_format_get_ycbcr_info(image->vk.format))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       else if (device->pdevice->dev_info.ident.arch ==
-               PVR_DEVICE_ARCH_VOLCANIC &&
-               (image->vk.image_type == VK_IMAGE_TYPE_1D ||
-                image->vk.image_type == VK_IMAGE_TYPE_2D))
+                  PVR_DEVICE_ARCH_VOLCANIC &&
+               image->vk.image_type != VK_IMAGE_TYPE_3D &&
+               pvr_volcanic_optimal_image_is_linear(image))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       else if (image->vk.image_type == VK_IMAGE_TYPE_3D)
          image->memlayout = PVR_MEMLAYOUT_3DTWIDDLED;
