@@ -30,6 +30,7 @@ static uint32_t *quirks = NULL;
 #define PVR_LAGUNA_QUIRK_ZLS_FORMATS 0x4c474133U
 #define PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS 0x4c474134U
 #define PVR_LAGUNA_QUIRK_MULTISAMPLE 0x4c474135U
+#define PVR_LAGUNA_QUIRK_TDM 0x4c474136U
 static bool laguna = false;
 static struct pvr_laguna_quirks laguna_quirks;
 
@@ -653,6 +654,7 @@ static void init_overrides(void)
       laguna_quirks.zls_formats |= quirks[u] == PVR_LAGUNA_QUIRK_ZLS_FORMATS;
       laguna_quirks.color_attachments |= quirks[u] == PVR_LAGUNA_QUIRK_COLOR_ATTACHMENTS;
       laguna_quirks.multisample |= quirks[u] == PVR_LAGUNA_QUIRK_MULTISAMPLE;
+      laguna_quirks.tdm |= quirks[u] == PVR_LAGUNA_QUIRK_TDM;
    }
 
    const char *enhancement_list =

@@ -352,6 +352,34 @@ static int check_frag_job(const struct drm_pvr_job *job, const struct pvr_laguna
    return 0;
 }
 
+/* pvr_laguna_tdm_job_fw_cmd_init(): the LGA6 TDM stream, 8-byte header and
+ * ctx_store_base, ctrl_stream_base, eot_pds_info/code/data, reserved. The
+ * shim tracks no GPU mappings, so the kernel's mapping checks are not
+ * mirrored here.
+ */
+#define LAGUNA_TDM_STREAM_BYTES 40U
+#define LAGUNA_TDM_EOT_INFO_VALID (BITFIELD_RANGE(0, 7) | BITFIELD_RANGE(17, 5) | BITFIELD_RANGE(27, 5))
+
+static int check_transfer_job(const struct drm_pvr_job *job, const struct pvr_laguna_quirks *q)
+{
+   const uint8_t *s = (const uint8_t *)(uintptr_t)job->cmd_stream;
+
+   if (job->flags & ~DRM_PVR_SUBMIT_JOB_TRANSFER_CMD_FLAGS_MASK)
+      return refuse_what("transfer job", EINVAL, "flags");
+   if (!q->tdm)
+      return refuse_what("transfer job", EOPNOTSUPP, "transfer job without the TDM quirk (LGA6)");
+   if (job->cmd_stream_len != LAGUNA_TDM_STREAM_BYTES || rd32(s, 0) != LAGUNA_TDM_STREAM_BYTES || rd32(s, 4))
+      return refuse_what("transfer job", EINVAL, "stream length is not 40 bytes, or stream header");
+
+   const uint64_t ctx_store = rd64(s, 8), ctrl_stream = rd64(s, 16);
+   const uint32_t info = rd32(s, 24), code = rd32(s, 28), data = rd32(s, 32);
+   if (rd32(s, 36) || (info & ~LAGUNA_TDM_EOT_INFO_VALID))
+      return refuse_what("transfer job", EINVAL, "reserved word or reserved PDS info bits");
+   if (!ctx_store || (ctx_store & 127) || !ctrl_stream || (ctrl_stream & 3) || (code & 15) || (data & 15))
+      return refuse_what("transfer job", EINVAL, "context store, control stream or PDS offset alignment");
+   return 0;
+}
+
 int pvr_laguna_check_job(const struct drm_pvr_job *job, const struct pvr_laguna_quirks *q)
 {
    switch (job->type) {
@@ -359,6 +387,8 @@ int pvr_laguna_check_job(const struct drm_pvr_job *job, const struct pvr_laguna_
       return check_geom_job(job, q);
    case DRM_PVR_JOB_TYPE_FRAGMENT:
       return check_frag_job(job, q);
+   case DRM_PVR_JOB_TYPE_TRANSFER_FRAG:
+      return check_transfer_job(job, q);
    default:
       return 0;
    }
