@@ -251,6 +251,14 @@ struct pvr_device {
    simple_mtx_t memory_mtx;
    struct list_head memory_objects;
 
+   /* Diagnostics (R-048 soak-2): every live view of a whole-object mapping
+    * (see pvr_bind_memory()), under memory_mtx, the number of lines logged,
+    * and the queues' state when vkDestroyDevice started.
+    */
+   struct list_head diag_views;
+   uint32_t diag_lines;
+   char diag_destroy_pending[64];
+
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
 };
@@ -279,6 +287,7 @@ struct pvr_device_memory {
 
 void pvr_device_memory_init(struct pvr_device *device);
 void pvr_device_memory_finish(struct pvr_device *device);
+void pvr_diag_queue_state(struct pvr_device *device, char *out, size_t size);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
                                vk.base,

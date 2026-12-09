@@ -805,6 +805,9 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    if (!device)
       return;
 
+   pvr_diag_queue_state(device,
+                        device->diag_destroy_pending,
+                        sizeof(device->diag_destroy_pending));
    pvr_volcanic_queues_destroy(device);
    pvr_device_memory_finish(device);
 

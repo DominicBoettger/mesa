@@ -27,6 +27,7 @@
  * SOFTWARE.
  */
 
+#include "pvr_queue.h"
 #include "pvr_device.h"
 
 #include <assert.h>
@@ -43,6 +44,7 @@
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_bo.h"
+#include "vk_sync.h"
 #include "vk_debug_utils.h"
 #include "pvr_buffer.h"
 #include "pvr_entrypoints.h"
@@ -384,6 +386,100 @@ void pvr_device_memory_init(struct pvr_device *device)
 {
    simple_mtx_init(&device->memory_mtx, mtx_plain);
    list_inithead(&device->memory_objects);
+   list_inithead(&device->diag_views);
+   device->diag_lines = 0;
+   device->diag_destroy_pending[0] = '\0';
+}
+
+/* Diagnostics (R-048 soak-2): a view with its link in
+ * pvr_device::diag_views. The behaviour does not depend on it.
+ */
+struct pvr_diag_view {
+   struct pvr_winsys_vma vma;
+   struct list_head link;
+};
+
+#define PVR_DIAG_MAX_LINES 256U
+
+/* Live views inside the whole-object mapping of mem. Called with
+ * memory_mtx held.
+ */
+static uint32_t pvr_diag_count_views(struct pvr_device *device,
+                                     const struct pvr_device_memory *mem)
+{
+   const uint64_t start = mem->vma->dev_addr.addr;
+   const uint64_t end = start + mem->vma->size;
+   uint32_t count = 0;
+
+   list_for_each_entry (struct pvr_diag_view, view, &device->diag_views, link) {
+      if (view->vma.bo == mem->bo && view->vma.dev_addr.addr >= start &&
+          view->vma.dev_addr.addr < end)
+         count++;
+   }
+
+   return count;
+}
+
+/* "q<i>=busy|idle|none" for every queue: whether its last submitted job has
+ * signalled (polled, no wait).
+ */
+void pvr_diag_queue_state(struct pvr_device *device, char *out, size_t size)
+{
+   size_t used = 0;
+
+   out[0] = '\0';
+   for (uint32_t i = 0; i < device->queue_count && used < size; i++) {
+      struct vk_sync *sync = device->queues[i].volcanic_wait_sync;
+      const char *state = "none";
+
+      if (sync) {
+         state = vk_sync_wait(&device->vk, sync, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+                       VK_SUCCESS
+                    ? "idle"
+                    : "busy";
+      }
+
+      used += snprintf(out + used, size - used, "%sq%u=%s", i ? "," : "", i,
+                       state);
+   }
+}
+
+static void pvr_diag_log_unmap(struct pvr_device *device,
+                               struct pvr_device_memory *mem,
+                               const char *what)
+{
+   uint32_t views;
+   char queues[64];
+
+   if (!mem->vma)
+      return;
+
+   simple_mtx_lock(&device->memory_mtx);
+   views = pvr_diag_count_views(device, mem);
+   simple_mtx_unlock(&device->memory_mtx);
+
+   /* A free with no view left is the normal case. */
+   if (!views && strcmp(what, "reap") != 0)
+      return;
+
+   if (device->diag_lines >= PVR_DIAG_MAX_LINES)
+      return;
+   device->diag_lines++;
+
+   if (strcmp(what, "reap") == 0) {
+      snprintf(queues, sizeof(queues), "%s", device->diag_destroy_pending);
+   } else {
+      pvr_diag_queue_state(device, queues, sizeof(queues));
+   }
+
+   mesa_logw("pvr-diag: %s unmaps va 0x%" PRIx64 "-0x%" PRIx64
+             " (%" PRIu64 " bytes) views=%u queues=%s",
+             what,
+             mem->vma->dev_addr.addr,
+             mem->vma->dev_addr.addr + mem->vma->size,
+             mem->vma->size,
+             views,
+             queues);
 }
 
 /* Remove the whole-object GPU mapping made at the first bind. */
@@ -400,7 +496,8 @@ static void pvr_device_memory_unmap_all(struct pvr_device *device,
 
 static void pvr_device_memory_release(struct pvr_device *device,
                                       struct pvr_device_memory *mem,
-                                      const VkAllocationCallbacks *pAllocator)
+                                      const VkAllocationCallbacks *pAllocator,
+                                      const char *diag_what)
 {
    const VkMemoryType *mem_type =
       &device->pdevice->memory.memoryTypes[mem->vk.memory_type_index];
@@ -418,6 +515,7 @@ static void pvr_device_memory_release(struct pvr_device *device,
    if (mem->host_mapped)
       device->ws->ops->buffer_unmap(mem->bo, false);
 
+   pvr_diag_log_unmap(device, mem, diag_what);
    pvr_device_memory_unmap_all(device, mem);
 
    /* Drops only this memory object's reference: an imported dma-buf stays
@@ -453,10 +551,11 @@ void pvr_device_memory_finish(struct pvr_device *device)
        * BO and its mapping are released either way.
        */
       if (mem->device_alloc) {
-         pvr_device_memory_release(device, mem, NULL);
+         pvr_device_memory_release(device, mem, NULL, "reap");
       } else {
          if (mem->host_mapped)
             device->ws->ops->buffer_unmap(mem->bo, false);
+         pvr_diag_log_unmap(device, mem, "reap");
          pvr_device_memory_unmap_all(device, mem);
          device->ws->ops->buffer_destroy(mem->bo);
       }
@@ -486,7 +585,7 @@ void pvr_FreeMemory(VkDevice _device,
    list_del(&mem->link);
    simple_mtx_unlock(&device->memory_mtx);
 
-   pvr_device_memory_release(device, mem, pAllocator);
+   pvr_device_memory_release(device, mem, pAllocator, "free");
 }
 
 VkResult pvr_MapMemory2(VkDevice _device,
@@ -682,12 +781,13 @@ VkResult pvr_bind_memory(struct pvr_device *device,
     * The memory object is now mapped once and binds are views of it.
     */
    if (alignment <= page_size && pvr_device_memory_map_all(device, mem)) {
-      vma = vk_zalloc(&device->vk.alloc,
-                      sizeof(*vma),
-                      8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (!vma)
+      struct pvr_diag_view *view = vk_zalloc(&device->vk.alloc,
+                                             sizeof(*view),
+                                             8,
+                                             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!view)
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      vma = &view->vma;
 
       /* The same fields a mapping of the range would have: the page that
        * holds the start, the bound offset in the BO and the mapped size.
@@ -701,6 +801,10 @@ VkResult pvr_bind_memory(struct pvr_device *device,
 
       *dev_addr_out = PVR_DEV_ADDR_OFFSET(mem->vma->dev_addr, offset);
       *vma_out = vma;
+
+      simple_mtx_lock(&device->memory_mtx);
+      list_addtail(&view->link, &device->diag_views);
+      simple_mtx_unlock(&device->memory_mtx);
 
       return VK_SUCCESS;
    }
@@ -731,7 +835,13 @@ err_out:
 void pvr_unbind_memory(struct pvr_device *device, struct pvr_winsys_vma *vma)
 {
    if (pvr_vma_is_view(vma)) {
-      vk_free(&device->vk.alloc, vma);
+      struct pvr_diag_view *view =
+         container_of(vma, struct pvr_diag_view, vma);
+
+      simple_mtx_lock(&device->memory_mtx);
+      list_del(&view->link);
+      simple_mtx_unlock(&device->memory_mtx);
+      vk_free(&device->vk.alloc, view);
       return;
    }
 
