@@ -558,6 +558,8 @@ struct pco_volcanic_smp {
    bool nncoords;     /* W2[25]: true for non-normalized float coordinates */
    bool proj;         /* W2[14]: true for projective coordinate divide (u/q, v/q) */
    bool pplod;        /* W2[12]: true for per-pixel LOD appended after (u, v) */
+   bool offsets;      /* W2[15]: a lookup word with texel offsets follows the data */
+   bool sample_index; /* W2[28]: a lookup word with the multisample index follows the data */
    struct pco_volcanic_reg img_base; /* SH (4..512 aligned conceptually) */
    struct pco_volcanic_reg smp_base; /* SH */
    struct pco_volcanic_reg coord;    /* TEMP/VI */
