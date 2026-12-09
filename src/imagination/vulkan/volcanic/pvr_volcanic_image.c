@@ -214,6 +214,19 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    else
       pvr_volcanic_pack_tex_image_words(&tex_info, words);
 
+   pvr_image_sparse_check_texture(
+      image,
+      tex_info.texaddr,
+      pCreateInfo->format,
+      image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED,
+      tex_info.width,
+      tex_info.height,
+      image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED ? tex_info.depth : 1,
+      image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED ? 1 : iview->vk.layer_count,
+      tex_info.baselevel,
+      tex_info.num_mip_levels,
+      tex_info.mipmaps_present);
+
    /* Volcanic TEXSTATE is 4x64b: WORD0..1 in words[], WORD2..3 in meta[] so
     * the 32-byte descriptor at offset 0 of the mapping is contiguous
     * (image at 0..31 B, sampler at 32..47 B for the FS DOUTD 12-dw copy).

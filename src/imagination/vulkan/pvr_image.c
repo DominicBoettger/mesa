@@ -24,12 +24,14 @@
 #include "pvr_image.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "drm-uapi/drm_fourcc.h"
 #include "pvr_buffer.h"
+#include "pvr_debug.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
 #include "pvr_entrypoints.h"
@@ -38,9 +40,11 @@
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
 #include "util/bitset.h"
+#include "util/log.h"
 #include "util/macros.h"
-#include "volcanic/pvr_volcanic_twiddle.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
+#include "volcanic/pvr_volcanic_twiddle.h"
 #include "vk_format.h"
 #include "vk_image.h"
 #include "vk_log.h"
@@ -656,6 +660,228 @@ static void pvr_image_unbind(struct pvr_device *device, struct pvr_image *image)
 
    image->vma = NULL;
    image->dev_addr = PVR_DEV_ADDR_INVALID;
+}
+
+static bool pvr_image_sparse_page_backed(const struct pvr_image *image,
+                                         uint64_t page_offset)
+{
+   uint32_t lo = 0, hi = image->sparse.run_count;
+
+   while (lo < hi) {
+      const uint32_t mid = lo + (hi - lo) / 2;
+      const struct pvr_image_sparse_run *run = &image->sparse.runs[mid];
+
+      if (page_offset < run->vma_offset)
+         hi = mid;
+      else if (page_offset - run->vma_offset >= run->size)
+         lo = mid + 1;
+      else
+         return true;
+   }
+
+   return false;
+}
+
+static uint32_t pvr_image_sparse_check_failures;
+
+/* Checks the blocks in [lo, hi) of a twiddled surface of tw blocks that
+ * starts offset bytes into the image. Like the page map, it visits one
+ * block per aligned group of up to a page of blocks.
+ */
+static bool pvr_image_sparse_check_rect(const struct pvr_image *image,
+                                        int64_t offset,
+                                        unsigned cpp,
+                                        bool is_3d,
+                                        const uint32_t tw[3],
+                                        const uint32_t lo[3],
+                                        const uint32_t hi[3],
+                                        const char *what,
+                                        uint32_t level,
+                                        uint32_t layer)
+{
+   const uint64_t page_size = image->alignment;
+   const uint64_t level_size = (uint64_t)tw[0] * tw[1] * tw[2] * cpp;
+   const unsigned chunk_bits =
+      cpp >= page_size ? 0 : util_logbase2(page_size / cpp);
+   const uint64_t chunk_bytes = ((uint64_t)1 << chunk_bits) * cpp;
+   uint32_t step[3];
+
+   for (unsigned a = 0; a < 3; a++) {
+      unsigned bit = 0;
+      while ((1U << bit) < tw[a]) {
+         uint32_t c[3] = { 0, 0, 0 };
+         c[a] = 1U << bit;
+         const uint64_t index =
+            is_3d ? pvr_volcanic_twiddle_index_3d(c[0], c[1], c[2], tw[0],
+                                                  tw[1], tw[2])
+                  : pvr_volcanic_twiddle_index_2d(c[0], c[1], tw[0], tw[1]);
+         if (index >> chunk_bits)
+            break;
+         bit++;
+      }
+      step[a] = 1U << bit;
+   }
+
+   for (unsigned a = 0; a < 3; a++) {
+      if (hi[a] > tw[a] || lo[a] >= hi[a]) {
+         if (p_atomic_inc_return(&pvr_image_sparse_check_failures) <= 32)
+            mesa_loge("pvr-sparse-check: %s level %u layer %u: axis %u "
+                      "[%u, %u) outside the %u-block level",
+                      what, level, layer, a, lo[a], hi[a], tw[a]);
+         return false;
+      }
+   }
+
+   uint32_t c[3];
+   for (c[2] = lo[2] & ~(step[2] - 1); c[2] < hi[2]; c[2] += step[2]) {
+      for (c[1] = lo[1] & ~(step[1] - 1); c[1] < hi[1]; c[1] += step[1]) {
+         for (c[0] = lo[0] & ~(step[0] - 1); c[0] < hi[0]; c[0] += step[0]) {
+            const uint64_t index =
+               is_3d ? pvr_volcanic_twiddle_index_3d(c[0], c[1], c[2], tw[0],
+                                                     tw[1], tw[2])
+                     : pvr_volcanic_twiddle_index_2d(c[0], c[1], tw[0],
+                                                     tw[1]);
+            const uint64_t start = (index >> chunk_bits) * chunk_bytes;
+            const uint64_t end = MIN2(start + chunk_bytes, level_size);
+            const int64_t first = offset + (int64_t)start;
+            const int64_t last = offset + (int64_t)end - 1;
+
+            for (int64_t p = first < 0 ? first : first & ~(int64_t)(page_size - 1);
+                 p <= last;
+                 p += page_size) {
+               if (p >= 0 && (uint64_t)p < image->total_size &&
+                   pvr_image_sparse_page_backed(image, p))
+                  continue;
+               if (p_atomic_inc_return(&pvr_image_sparse_check_failures) <=
+                   32)
+                  mesa_loge("pvr-sparse-check: %s level %u layer %u: block "
+                            "(%u, %u, %u) of [%u..%u)x[%u..%u) reaches "
+                            "unbacked offset 0x%" PRIx64 " (image %ux%u, "
+                            "%" PRIu64 " bytes)",
+                            what, level, layer, c[0], c[1], c[2], lo[0],
+                            hi[0], lo[1], hi[1], (uint64_t)p,
+                            image->vk.extent.width, image->vk.extent.height,
+                            image->total_size);
+               return false;
+            }
+         }
+      }
+   }
+
+   return true;
+}
+
+static bool pvr_image_sparse_check_wanted(const struct pvr_image *image)
+{
+   return PVR_IS_DEBUG_SET(SPARSE_CHECK) && pvr_image_is_sparse(image) &&
+          image->vma;
+}
+
+void pvr_image_sparse_check_texture(const struct pvr_image *image,
+                                    pvr_dev_addr_t texaddr,
+                                    VkFormat format,
+                                    bool is_3d,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t depth,
+                                    uint32_t layers,
+                                    uint32_t base_level,
+                                    uint32_t num_levels,
+                                    bool mipmaps_present)
+{
+   if (!pvr_image_sparse_check_wanted(image))
+      return;
+
+   const unsigned bw = vk_format_get_blockwidth(format);
+   const unsigned bh = vk_format_get_blockheight(format);
+   const unsigned cpp = vk_format_get_blocksize(format);
+   const uint32_t pw = util_next_power_of_two(DIV_ROUND_UP(width, bw));
+   const uint32_t ph = util_next_power_of_two(DIV_ROUND_UP(height, bh));
+   const uint32_t pd = is_3d ? util_next_power_of_two(depth) : 1;
+
+   /* The levels of one layer at power-of-two extents, 3D levels in whole
+    * 4x4x4 cubes; the layer stride is the whole chain down to 1x1 when the
+    * texture has mipmaps, aligned to 256 bytes for arrays.
+    */
+   uint64_t level_offset[16];
+   uint64_t chain = 0;
+   bool chain_done = false;
+   for (uint32_t l = 0; l < 16; l++) {
+      uint32_t x = MAX2(pw >> l, 1U), y = MAX2(ph >> l, 1U);
+      uint32_t z = MAX2(pd >> l, 1U);
+      if (is_3d) {
+         x = align(x, 4);
+         y = align(y, 4);
+         z = align(z, 4);
+      }
+      level_offset[l] = chain;
+      if (chain_done || (l && !mipmaps_present))
+         continue;
+      chain += (uint64_t)x * y * z * cpp;
+      chain_done = (pw >> l) <= 1 && (ph >> l) <= 1 && (pd >> l) <= 1;
+   }
+   const uint64_t layer_stride = layers > 1 ? align64(chain, 256) : chain;
+   const int64_t base = (int64_t)(texaddr.addr - image->dev_addr.addr);
+
+   for (uint32_t layer = 0; layer < layers; layer++) {
+      for (uint32_t l = base_level; l < MIN2(base_level + num_levels, 16U);
+           l++) {
+         uint32_t tw[3] = { MAX2(pw >> l, 1U), MAX2(ph >> l, 1U),
+                            MAX2(pd >> l, 1U) };
+         if (is_3d) {
+            for (unsigned a = 0; a < 3; a++)
+               tw[a] = align(tw[a], 4);
+         }
+         const uint32_t lo[3] = { 0, 0, 0 };
+         const uint32_t hi[3] = {
+            DIV_ROUND_UP(MAX2(width >> l, 1U), bw),
+            DIV_ROUND_UP(MAX2(height >> l, 1U), bh),
+            is_3d ? MAX2(depth >> l, 1U) : 1,
+         };
+         if (!pvr_image_sparse_check_rect(image,
+                                          base + layer * layer_stride +
+                                             level_offset[l],
+                                          cpp,
+                                          is_3d,
+                                          tw,
+                                          lo,
+                                          hi,
+                                          "texture",
+                                          l,
+                                          layer))
+            return;
+      }
+   }
+}
+
+void pvr_image_sparse_check_pbe(const struct pvr_image *image,
+                                pvr_dev_addr_t surface_addr,
+                                VkFormat format,
+                                uint32_t size_x_log2,
+                                uint32_t size_y_log2,
+                                uint32_t minclip_x,
+                                uint32_t maxclip_x,
+                                uint32_t minclip_y,
+                                uint32_t maxclip_y)
+{
+   if (!pvr_image_sparse_check_wanted(image))
+      return;
+
+   const uint32_t tw[3] = { 1U << size_x_log2, 1U << size_y_log2, 1 };
+   const uint32_t lo[3] = { minclip_x, minclip_y, 0 };
+   const uint32_t hi[3] = { maxclip_x + 1U, maxclip_y + 1U, 1 };
+
+   pvr_image_sparse_check_rect(image,
+                               (int64_t)(surface_addr.addr -
+                                         image->dev_addr.addr),
+                               vk_format_get_blocksize(format),
+                               false,
+                               tw,
+                               lo,
+                               hi,
+                               "pbe",
+                               0,
+                               0);
 }
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
