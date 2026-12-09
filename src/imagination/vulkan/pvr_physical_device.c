@@ -293,7 +293,10 @@ static void pvr_physical_device_get_supported_features(
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
       .vertexPipelineStoresAndAtomics = false,
-      .fragmentStoresAndAtomics = true,
+      /* Volcanic's PCO encoder cannot encode savmsk yet, so no fragment
+       * shader with a store or atomic compiles (R-047).
+       */
+      .fragmentStoresAndAtomics = !is_volcanic,
       .shaderTessellationAndGeometryPointSize = false,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
