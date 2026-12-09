@@ -860,6 +860,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_free_device;
 
+   pvr_device_memory_init(device);
+
    device->instance = instance;
    device->pdevice = pdevice;
    device->ws = ws;
@@ -1053,6 +1055,7 @@ err_dec_device_count:
    pvr_bo_store_destroy(device);
 
 err_vk_device_finish:
+   pvr_device_memory_finish(device);
    vk_device_finish(&device->vk);
 
 err_free_device:
@@ -1092,6 +1095,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_robustness_buffer_finish(device);
    pvr_spm_finish_scratch_buffer_store(device);
    pvr_arch_queues_destroy(device);
+   pvr_device_memory_finish(device);
    pvr_device_finish_tile_buffer_state(device);
    pvr_arch_device_finish_spm_load_state(device);
    pvr_device_finish_graphics_static_clear_state(device);

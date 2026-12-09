@@ -635,6 +635,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_free_device;
 
+   pvr_device_memory_init(device);
+
    device->vk.command_dispatch_table = &device->volcanic.command_dispatch;
    device->instance = instance;
    device->pdevice = pdevice;
@@ -788,6 +790,7 @@ err_dec_device_count:
    pvr_bo_suballocator_fini(&device->suballoc_general);
    pvr_bo_store_destroy(device);
 err_vk_device_finish:
+   pvr_device_memory_finish(device);
    vk_device_finish(&device->vk);
 err_free_device:
    vk_free2(&instance->vk.alloc, pAllocator, device);
@@ -803,6 +806,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       return;
 
    pvr_volcanic_queues_destroy(device);
+   pvr_device_memory_finish(device);
 
    pvr_volcanic_rt_cache_fini(device);
    pvr_device_free_tile_buffer_state(device);

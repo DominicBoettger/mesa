@@ -234,6 +234,12 @@ struct pvr_device {
    simple_mtx_t rs_mtx;
    struct list_head render_states;
 
+   /* Every live VkDeviceMemory, so that vkDestroyDevice can release what
+    * the application did not free (see pvr_device_memory_finish()).
+    */
+   simple_mtx_t memory_mtx;
+   struct list_head memory_objects;
+
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
 };
@@ -242,7 +248,15 @@ struct pvr_device_memory {
    struct vk_device_memory vk;
    bool host_mapped;
    struct pvr_winsys_bo *bo;
+
+   /* Link in pvr_device::memory_objects. */
+   struct list_head link;
+   /* Allocated with the device's allocator (pAllocator was NULL). */
+   bool device_alloc;
 };
+
+void pvr_device_memory_init(struct pvr_device *device);
+void pvr_device_memory_finish(struct pvr_device *device);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
                                vk.base,
