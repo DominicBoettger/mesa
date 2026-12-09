@@ -23,10 +23,12 @@
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
+#include "util/log.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_cmd_enqueue_entrypoints.h"
 #include "vk_common_entrypoints.h"
+#include "vk_enum_to_str.h"
 #include "vk_log.h"
 #include "wsi_common.h"
 
@@ -808,6 +810,21 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_diag_queue_state(device,
                         device->diag_destroy_pending,
                         sizeof(device->diag_destroy_pending));
+
+   /* VM_UNMAP removes a mapping at once, without waiting for the jobs that
+    * use it; keeping their addresses mapped is up to the driver. Destroying
+    * the queues does not wait for their jobs either, so release the memory
+    * objects the application did not free (pvr_device_memory_finish()) only
+    * after every submitted job has completed, as vkDeviceWaitIdle does. An
+    * application must be idle at vkDestroyDevice, but one that is not (or
+    * whose last submissions are still running when it tears down) would
+    * otherwise see its pending jobs fault on unmapped memory.
+    */
+   VkResult result = vk_common_DeviceWaitIdle(pvr_device_to_handle(device));
+   if (result != VK_SUCCESS)
+      mesa_logw("pvr: vkDestroyDevice could not wait for idle queues: %s",
+                vk_Result_to_str(result));
+
    pvr_volcanic_queues_destroy(device);
    pvr_device_memory_finish(device);
 
