@@ -83,17 +83,6 @@ static nir_def *array_elem_from_deref(nir_builder *b, nir_deref_instr *deref)
    return array_elem;
 }
 
-static inline bool is_comb_img_smp(unsigned desc_set,
-                                   unsigned binding,
-                                   const pco_common_data *common)
-{
-   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
-   assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
-
-   const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
-   return binding_data->is_img_smp;
-}
-
 static bool lower_tex_deref_to_binding(nir_builder *b,
                                        nir_tex_instr *tex,
                                        unsigned deref_index,
@@ -131,26 +120,15 @@ static bool lower_tex_deref_to_binding(nir_builder *b,
 static bool
 add_txf_sampler(nir_builder *b, nir_tex_instr *tex, pco_common_data *common)
 {
-   int deref_index = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
-   assert(deref_index >= 0);
-   nir_tex_src *deref_src = &tex->src[deref_index];
-
-   unsigned desc_set;
-   unsigned binding;
-   pco_unpack_desc(tex->texture_index, &desc_set, &binding);
-   nir_def *elem = deref_src->src.ssa;
-
-   /* If it's not a combined image/sampler, use the point sampler. */
-   if (!is_comb_img_smp(desc_set, binding, common)) {
-      desc_set = PCO_POINT_SAMPLER;
-      binding = PCO_POINT_SAMPLER;
-      elem = nir_imm_int(b, 0);
-
-      common->uses.point_sampler = true;
-   }
-
-   tex->sampler_index = pco_pack_desc(desc_set, binding);
-   nir_tex_instr_add_src(tex, nir_tex_src_backend2, elem);
+   /* A texel fetch ignores the sampler (Vulkan: OpImageFetch has no
+    * sampler), but the hardware fetch still runs through sampler state.
+    * Always use the point sampler, also for a combined image/sampler:
+    * that sampler's filter would otherwise apply to the fetch.
+    */
+   b->cursor = nir_before_instr(&tex->instr);
+   tex->sampler_index = pco_pack_desc(PCO_POINT_SAMPLER, PCO_POINT_SAMPLER);
+   nir_tex_instr_add_src(tex, nir_tex_src_backend2, nir_imm_int(b, 0));
+   common->uses.point_sampler = true;
    return true;
 }
 
