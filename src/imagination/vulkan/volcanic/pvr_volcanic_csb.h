@@ -309,6 +309,20 @@ struct pvr_volcanic_kmd_compute_stream_info {
    bool force_linear_morton;
 };
 
+/* TDM transfer job (Laguna LGA6), KMD_STREAM CMD_TRANSFER_TDM. */
+struct pvr_volcanic_kmd_transfer_tdm_stream_info {
+   /* 0x180 bytes per core, 128-byte aligned. */
+   pvr_dev_addr_t ctx_store_base;
+   /* First word of the TDM control stream, 4-byte aligned. */
+   pvr_dev_addr_t ctrl_stream_base;
+   /* End-of-tile PDS program: size info word, and code and data offsets
+    * from the PDS heap base (16-byte aligned).
+    */
+   uint32_t eot_pds_info;
+   uint32_t eot_pds_code_offset;
+   uint32_t eot_pds_data_offset;
+};
+
 struct pvr_volcanic_kmd_geom_stream_info {
    uint64_t vdm_ctrl_stream_base; /* (resident_desc_va & ~7) | (handle_count << 48) */
    pvr_dev_addr_t border_color_table_addr;
@@ -599,6 +613,11 @@ void pvr_volcanic_pack_pds_bgnd(uint64_t pds_shader_blob_offset,
 uint32_t pvr_volcanic_pack_kmd_compute_stream(
    const struct pvr_device_info *dev_info,
    const struct pvr_volcanic_kmd_compute_stream_info *info,
+   uint8_t *stream_out,
+   uint32_t stream_capacity);
+
+uint32_t pvr_volcanic_pack_kmd_transfer_tdm_stream(
+   const struct pvr_volcanic_kmd_transfer_tdm_stream_info *info,
    uint8_t *stream_out,
    uint32_t stream_capacity);
 
