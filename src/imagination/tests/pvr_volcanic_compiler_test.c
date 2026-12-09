@@ -421,6 +421,59 @@ static void test_volcanic_signed_dot8(pco_ctx *ctx)
    ralloc_free(b.shader);
 }
 
+/* Dynamically indexed shared register read (IIDXLOAD): an LDMOV with the
+ * shared base as the source and the index TEMP in HW IDX_ADDR. The IDX_ADDR
+ * bit positions and the mode bits are written out from the stock encoder's
+ * layout, independently of this encoder's tables.
+ */
+static void test_volcanic_indexed_load(void)
+{
+   static const struct { uint8_t w, b; } idx_addr_bits[15] = {
+      {0,27}, {0,26}, {0,28}, {1,0}, {1,2}, {1,6}, {1,8}, {1,14},
+      {1,23}, {1,1}, {1,30}, {0,6}, {0,15}, {0,16}, {0,17},
+   };
+   const struct pco_volcanic_mov m = {
+      .mov_mode = PCO_VOLCANIC_MOV_LDMOV,
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .sf = 1U,
+      .fence_set = 1U,
+      .elem_size = 0U,
+      .cs_mem_en = false,
+      .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
+      .src = pco_vreg(PCO_VOLCANIC_BANK_SH, 28),
+      .bst_len = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
+      .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+      .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+      .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+   };
+   uint32_t enc[4], w[4];
+   enum pco_volcanic_family fam;
+   unsigned len = pco_volcanic_encode_mov(&m, enc), ulen;
+   assert(len > 0U);
+   /* Elided trailing words take the family defaults. */
+   assert(pco_volcanic_unpack_words(enc, len, &fam, w, &ulen) && ulen == len);
+   for (unsigned i = 0; i < 4U; i++)
+      w[i] &= PCO_VOLCANIC_PAYLOAD_MASK;
+
+   /* TEMP r1 in the 15-bit IDX_ADDR operand (TEMP range at 0x7000). */
+   const uint32_t slot = 0x7000U | 1U;
+   for (unsigned i = 0; i < 15U; i++)
+      assert(((w[idx_addr_bits[i].w] >> idx_addr_bits[i].b) & 1U) ==
+             ((slot >> i) & 1U));
+   /* Mode 1 (LDMOV): W0[12] = 1, W1[10] = 0; no common store memory W2[7]. */
+   assert(((w[0] >> 12) & 1U) == 1U && ((w[1] >> 10) & 1U) == 0U);
+   assert(((w[2] >> 7) & 1U) == 0U);
+
+   struct pco_volcanic_mov dec;
+   unsigned dlen;
+   assert(pco_volcanic_decode_mov(enc, len, &dec, &dlen) && dlen == len);
+   assert(dec.mov_mode == PCO_VOLCANIC_MOV_LDMOV && !dec.cs_mem_en);
+   assert(dec.dst.bank == PCO_VOLCANIC_BANK_TEMP && dec.dst.index == 2U);
+   assert(dec.src.bank == PCO_VOLCANIC_BANK_SH && dec.src.index == 28U);
+   assert(dec.bst_len.bank == PCO_VOLCANIC_BANK_TEMP && dec.bst_len.index == 1U);
+   assert(dec.idx_mod.bank == PCO_VOLCANIC_BANK_IMM && dec.idx_mod.index == 1U);
+}
+
 static void test_volcanic_128wide_shuffle_rotate(pco_ctx *volcanic_ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -6642,6 +6695,7 @@ int main(void)
    assert(rogue_ctx && volcanic_ctx);
 
    test_volcanic_signed_dot8(volcanic_ctx);
+   test_volcanic_indexed_load();
    test_volcanic_128wide_ballot(volcanic_ctx);
    test_volcanic_128wide_shuffle_rotate(volcanic_ctx);
    test_volcanic_128wide_vote_and_reductions(volcanic_ctx);

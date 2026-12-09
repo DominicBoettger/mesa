@@ -638,10 +638,16 @@ static bool legalize_pseudo_post_ra(pco_instr *instr)
       return true;
 
    case PCO_OP_MOV_OFFSET:
-      return legalize_mov_offset(instr);
-
    case PCO_OP_DYNIDX:
-      return legalize_dynidx(instr);
+      /* Volcanic encodes an indexed register read as one instruction with
+       * the index in a temp register; it has no index register writes.
+       */
+      if (instr->parent_func->parent_shader->ctx->dev_info->ident.arch ==
+          PVR_DEVICE_ARCH_VOLCANIC)
+         return false;
+
+      return instr->op == PCO_OP_MOV_OFFSET ? legalize_mov_offset(instr)
+                                            : legalize_dynidx(instr);
 
    case PCO_OP_SMP_DYNIDX:
    case PCO_OP_SMP_WRT_DYNIDX:
