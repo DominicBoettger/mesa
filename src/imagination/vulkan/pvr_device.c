@@ -386,6 +386,8 @@ pvr_GetMemoryFdPropertiesKHR(VkDevice _device,
    }
 }
 
+static uint32_t pvr_diag_device_count;
+
 void pvr_device_memory_init(struct pvr_device *device)
 {
    simple_mtx_init(&device->memory_mtx, mtx_plain);
@@ -396,6 +398,9 @@ void pvr_device_memory_init(struct pvr_device *device)
    device->diag_dumped = false;
    device->diag_ring_closed = false;
    device->diag_destroy_pending[0] = '\0';
+   device->diag_low_lines = 0;
+   /* Before the first internal BO, so its low-heap lines carry the serial. */
+   device->diag_serial = p_atomic_inc_return(&pvr_diag_device_count);
 }
 
 /* Diagnostics (R-048 soak-2): a view with its link in
@@ -494,10 +499,8 @@ void pvr_diag_ring_add_bo(struct pvr_device *device, uint64_t va, uint64_t size)
  */
 void pvr_diag_device_created(struct pvr_device *device)
 {
-   static uint32_t count;
    char thread[16] = "";
 
-   device->diag_serial = p_atomic_inc_return(&count);
    pthread_getname_np(pthread_self(), thread, sizeof(thread));
    mesa_logw("pvr-diag: device %u created: pid %d thread %s fd %d vm %u "
              "queues %u",
@@ -509,6 +512,46 @@ void pvr_diag_device_created(struct pvr_device *device)
                 ? device->ws->ops->diag_vm_context(device->ws)
                 : 0,
              device->queue_count);
+}
+
+/* Diagnostics (R-048, soak-bisect-1 arm B): every GPU map and unmap in the
+ * lowest 128 MiB of the general heap, where soak-2 and arm B faulted, for
+ * every device. op is '+' (mapped) or '-' (unmapped); kind is 'm' a memory
+ * object's whole mapping, 'r' a range mapping of a bind and 'b' an
+ * internal BO. Views are not logged: they map nothing. Queues are not polled: BOs and memory are also
+ * released at vkDestroyDevice, after the queues. The behaviour does not
+ * depend on it.
+ */
+#define PVR_DIAG_LOW_SIZE (128ULL << 20)
+#define PVR_DIAG_LOW_MAX_LINES 2048U
+
+void pvr_diag_low(struct pvr_device *device,
+                  char op,
+                  char kind,
+                  uint64_t va,
+                  uint64_t size)
+{
+   const uint64_t base = device->heaps.general_heap->base_addr.addr;
+   uint32_t n;
+
+   if (va < base || va - base >= PVR_DIAG_LOW_SIZE)
+      return;
+
+   n = p_atomic_inc_return(&device->diag_low_lines);
+   if (n > PVR_DIAG_LOW_MAX_LINES) {
+      if (n == PVR_DIAG_LOW_MAX_LINES + 1)
+         mesa_logw("pvr-diag: device %u low: %u lines, no more",
+                   device->diag_serial,
+                   PVR_DIAG_LOW_MAX_LINES);
+      return;
+   }
+
+   mesa_logw("pvr-diag: device %u low %c%c 0x%" PRIx64 " %" PRIu64,
+             device->diag_serial,
+             op,
+             kind,
+             va,
+             size);
 }
 
 void pvr_diag_dump_unmaps(struct pvr_device *device, const char *why)
@@ -600,6 +643,7 @@ static void pvr_device_memory_unmap_all(struct pvr_device *device,
    if (!mem->vma)
       return;
 
+   pvr_diag_low(device, '-', 'm', mem->vma->dev_addr.addr, mem->vma->size);
    device->ws->ops->vma_unmap(mem->vma);
    device->ws->ops->heap_free(mem->vma);
    mem->vma = NULL;
@@ -834,9 +878,10 @@ static bool pvr_device_memory_map_all(struct pvr_device *device,
       if (result == VK_SUCCESS) {
          result =
             device->ws->ops->vma_map(vma, mem->bo, 0, mem->bo->size, NULL);
-         if (result == VK_SUCCESS)
+         if (result == VK_SUCCESS) {
             mem->vma = vma;
-         else
+            pvr_diag_low(device, '+', 'm', vma->dev_addr.addr, vma->size);
+         } else
             device->ws->ops->heap_free(vma);
       }
 
@@ -932,6 +977,8 @@ VkResult pvr_bind_memory(struct pvr_device *device,
    if (result != VK_SUCCESS)
       goto err_free_vma;
 
+   pvr_diag_low(device, '+', 'r', vma->dev_addr.addr, vma->size);
+
    *dev_addr_out = dev_addr;
    *vma_out = vma;
 
@@ -960,6 +1007,7 @@ void pvr_unbind_memory(struct pvr_device *device, struct pvr_winsys_vma *vma)
    simple_mtx_lock(&device->memory_mtx);
    pvr_diag_ring_add(device, vma->dev_addr.addr, vma->size, 0, 'u', '-');
    simple_mtx_unlock(&device->memory_mtx);
+   pvr_diag_low(device, '-', 'r', vma->dev_addr.addr, vma->size);
 
    device->ws->ops->vma_unmap(vma);
    device->ws->ops->heap_free(vma);

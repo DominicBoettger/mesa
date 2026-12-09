@@ -269,6 +269,7 @@ struct pvr_device {
    } diag_ring[128];
    uint32_t diag_ring_pos;
    uint32_t diag_serial;
+   uint32_t diag_low_lines;
    bool diag_dumped;
    bool diag_ring_closed;
 
@@ -304,6 +305,11 @@ void pvr_diag_queue_state(struct pvr_device *device, char *out, size_t size);
 void pvr_diag_dump_unmaps(struct pvr_device *device, const char *why);
 void pvr_diag_device_created(struct pvr_device *device);
 void pvr_diag_ring_add_bo(struct pvr_device *device, uint64_t va, uint64_t size);
+void pvr_diag_low(struct pvr_device *device,
+                  char op,
+                  char kind,
+                  uint64_t va,
+                  uint64_t size);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
                                vk.base,

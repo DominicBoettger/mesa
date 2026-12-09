@@ -399,6 +399,7 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    if (result != VK_SUCCESS)
       goto err_heap_free;
 
+   pvr_diag_low(device, '+', 'b', pvr_bo->vma->dev_addr.addr, size);
    pvr_bo_store_insert(device->bo_store, pvr_bo);
 
    simple_mtx_lock(&device->live_bos_mtx);
@@ -522,6 +523,7 @@ static void pvr_bo_release(struct pvr_device *device, struct pvr_bo *pvr_bo)
    pvr_bo_store_remove(device->bo_store, pvr_bo);
 
    pvr_diag_ring_add_bo(device, pvr_bo->vma->dev_addr.addr, pvr_bo->vma->size);
+   pvr_diag_low(device, '-', 'b', pvr_bo->vma->dev_addr.addr, pvr_bo->vma->size);
    device->ws->ops->vma_unmap(pvr_bo->vma);
    device->ws->ops->heap_free(pvr_bo->vma);
 
