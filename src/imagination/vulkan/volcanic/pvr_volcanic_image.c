@@ -201,10 +201,23 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    const uint32_t textype =
       pvr_volcanic_textype_from_view(iview->vk.view_type, image->memlayout);
 
+   /* WORD1.depth is the depth of a 3D image and the layer count of every
+    * other view: arrays clamp the layer to it. A cube array counts cubes,
+    * a single cube its six faces (stock IMG_vkCreateImageView and
+    * RGXPixFmtGetTAGState). Stride states have no depth field.
+    */
+   uint32_t depth;
+   if (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D)
+      depth = image->vk.extent.depth;
+   else if (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+      depth = iview->vk.layer_count / 6U;
+   else
+      depth = iview->vk.layer_count;
+
    struct pvr_volcanic_tex_image_info tex_info = {
       .width = MAX2(image->vk.extent.width, 1U),
       .height = MAX2(image->vk.extent.height, 1U),
-      .depth = MAX2(image->vk.extent.depth, 1U),
+      .depth = MAX2(depth, 1U),
       .stride = MAX2(plane->physical_extent.width, 1U),
       .texformat = texformat == VOLCANIC_TEXSTATE_FORMAT_INVALID
                       ? VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8
@@ -228,6 +241,19 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       pvr_volcanic_pack_tex_stride_image_words(&tex_info, words);
    else
       pvr_volcanic_pack_tex_image_words(&tex_info, words);
+
+   pvr_image_sparse_check_texture(
+      image,
+      tex_info.texaddr,
+      pCreateInfo->format,
+      image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED,
+      tex_info.width,
+      tex_info.height,
+      image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED ? tex_info.depth : 1,
+      image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED ? 1 : iview->vk.layer_count,
+      tex_info.baselevel,
+      tex_info.num_mip_levels,
+      tex_info.mipmaps_present);
 
    /* Volcanic TEXSTATE is 4x64b: WORD0..1 in words[], WORD2..3 in meta[] so
     * the 32-byte descriptor at offset 0 of the mapping is contiguous

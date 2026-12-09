@@ -3477,6 +3477,37 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       assert(smp_rt[0] == smp_out[0] && smp_rt[1] == smp_out[1] &&
              smp_rt[2] == smp_out[2]);
 
+      /* 1D and 3D (also cube) samples differ from 2D only in W1[23:22],
+       * which holds the coordinate count minus one (stock DMN table 0, 1, 2).
+       */
+      for (uint8_t dmn = 0U; dmn <= 2U; dmn++) {
+         struct pco_volcanic_smp smp_dim = smp_in;
+         smp_dim.dmn = dmn;
+         uint32_t dim_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_dim, dim_out) == 3U);
+         assert(dim_out[0] == smp_out[0] && dim_out[2] == smp_out[2]);
+         assert(dim_out[1] == ((smp_out[1] & ~(3U << 22)) | ((uint32_t)dmn << 22)));
+         struct pco_volcanic_smp dim_dec;
+         assert(pco_volcanic_decode_smp(dim_out, 3U, &dim_dec, &dlen) &&
+                dlen == 3U && dim_dec.dmn == dmn);
+      }
+
+      /* The array flag is W2[1] (stock sample parameter +0x22, ISA field
+       * 0x6a); it touches no other bit and is distinct from the projector.
+       */
+      {
+         struct pco_volcanic_smp smp_arr = smp_in;
+         smp_arr.array = true;
+         uint32_t arr_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_arr, arr_out) == 3U);
+         assert(arr_out[0] == smp_out[0] && arr_out[1] == smp_out[1] &&
+                arr_out[2] == (smp_out[2] | (1U << 1)));
+         struct pco_volcanic_smp arr_dec;
+         assert(pco_volcanic_decode_smp(arr_out, 3U, &arr_dec, &dlen) &&
+                dlen == 3U && arr_dec.array && !arr_dec.proj);
+         assert(smp_dec.array == false);
+      }
+
       /* Packet 54: explicit-LOD REPLACE with scalar SH lod (sh4), raw 1-dw,
        * img_off[0]=1 (+0x20), plus nncoords+pplod and int_coords+lod_imm_zero.
        */
@@ -3541,6 +3572,57 @@ static void test_volcanic_isa_roundtrip_vectors(void)
          assert(pco_volcanic_decode_smp(proj_out, 3U, &proj_dec, &dlen) &&
                 dlen == 3U && proj_dec.int_coords && proj_dec.proj &&
                 !proj_dec.pplod);
+
+         /* Texel offsets (W2[15]) and the multisample index (W2[28]) each
+          * flag the lookup word after the data, as the stock encoder does.
+          */
+         struct pco_volcanic_smp smp_look = smp_txf;
+         smp_look.offsets = true;
+         uint32_t look_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_look, look_out) == 3U);
+         assert(((look_out[2] >> 15) & 1U) == 1U &&
+                ((look_out[2] >> 28) & 1U) == 0U &&
+                (look_out[2] & ~((1U << 15) | (1U << 28))) ==
+                   (txf_out[2] & ~((1U << 15) | (1U << 28))));
+         smp_look.offsets = false;
+         smp_look.sample_index = true;
+         assert(pco_volcanic_encode_smp(&smp_look, look_out) == 3U);
+         assert(((look_out[2] >> 15) & 1U) == 0U &&
+                ((look_out[2] >> 28) & 1U) == 1U &&
+                look_out[0] == txf_out[0] && look_out[1] == txf_out[1]);
+         smp_look.offsets = true;
+         assert(pco_volcanic_encode_smp(&smp_look, look_out) == 3U);
+         struct pco_volcanic_smp look_dec;
+         assert(pco_volcanic_decode_smp(look_out, 3U, &look_dec, &dlen) &&
+                dlen == 3U && look_dec.offsets && look_dec.sample_index &&
+                look_dec.pplod && !look_dec.proj);
+
+         /* Gather: sample buffer mode 4 in W2[20:18], nothing else moves. */
+         struct pco_volcanic_smp smp_g4 = smp_txf;
+         smp_g4.sb_mode = 4U;
+         uint32_t g4_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_g4, g4_out) == 3U);
+         assert(((g4_out[2] >> 18) & 7U) == 4U && ((txf_out[2] >> 18) & 7U) == 3U &&
+                (g4_out[2] & ~(7U << 18)) == (txf_out[2] & ~(7U << 18)) &&
+                g4_out[0] == txf_out[0] && g4_out[1] == txf_out[1]);
+         struct pco_volcanic_smp g4_dec;
+         assert(pco_volcanic_decode_smp(g4_out, 3U, &g4_dec, &dlen) &&
+                dlen == 3U && g4_dec.sb_mode == 4U);
+
+         /* Explicit gradients: lodm 2 = {W0[23], W1[25]} = {1, 0}, no
+          * per-pixel LOD and no LOD operand.
+          */
+         struct pco_volcanic_smp smp_grad = smp_in;
+         smp_grad.lodm = 2U;
+         smp_grad.pplod = false;
+         smp_grad.lod = pco_vreg_none();
+         uint32_t grad_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_grad, grad_out) == 3U);
+         assert(((grad_out[0] >> 23) & 1U) == 1U && ((grad_out[1] >> 25) & 1U) == 0U &&
+                ((grad_out[2] >> 12) & 1U) == 0U);
+         struct pco_volcanic_smp grad_dec;
+         assert(pco_volcanic_decode_smp(grad_out, 3U, &grad_dec, &dlen) &&
+                dlen == 3U && grad_dec.lodm == 2U && !grad_dec.pplod);
 
          /* Hardware-invalid TEMP lod must fail closed in encoder. */
          struct pco_volcanic_smp smp_bad = smp_ref;

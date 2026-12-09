@@ -23,6 +23,7 @@
 #include "pvr_winsys.h"
 #include "pco/pco_volcanic_isa.h"
 #include "volcanic/pvr_volcanic_private.h"
+#include "volcanic/pvr_volcanic_twiddle.h"
 
 /*
  * spirv-val verified GLSL 450 compute shader:
@@ -152,33 +153,42 @@ static const uint32_t frag_spv[88] = {
    0x00000009u, 0x0000000cu, 0x000100fdu, 0x00010038u,
 };
 
-/* layout(set=0,binding=0) uniform sampler3D volume;
+/* layout(set=0,binding=0) uniform sampler2D tex;
  * layout(location=0) out vec4 color;
- * void main() { color = texture(volume, vec3(0.5)); }
+ * void main() {
+ *    color = textureGrad(tex, vec2(0.5), vec2(0.25, 0.0), vec2(0.0, 0.25));
+ * }
  *
- * The Volcanic encoder currently accepts only 2D SMP. This valid shader
- * exercises rejection after VS upload and fragment IR translation.
+ * Sampling with explicit gradients (lodm 2). Created in a batch after a
+ * valid pipeline: both must compile (the batch failure rule is checked with
+ * a failing allocation below).
  */
-static const uint32_t sample3d_frag_spv[] = {
-   0x07230203u, 0x00010300u, 0x0008000bu, 0x00000013u, 0x00000000u, 0x00020011u,
+static const uint32_t grad_frag_spv[] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000017u, 0x00000000u, 0x00020011u,
    0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
    0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000004u,
    0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00030010u, 0x00000004u,
-   0x00000007u, 0x00040047u, 0x00000009u, 0x0000001eu, 0x00000000u, 0x00040047u,
-   0x0000000du, 0x00000021u, 0x00000000u, 0x00040047u, 0x0000000du, 0x00000022u,
-   0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u,
-   0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u,
-   0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u, 0x00000007u, 0x0004003bu,
-   0x00000008u, 0x00000009u, 0x00000003u, 0x00090019u, 0x0000000au, 0x00000006u,
-   0x00000002u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u,
-   0x0003001bu, 0x0000000bu, 0x0000000au, 0x00040020u, 0x0000000cu, 0x00000000u,
-   0x0000000bu, 0x0004003bu, 0x0000000cu, 0x0000000du, 0x00000000u, 0x00040017u,
-   0x0000000fu, 0x00000006u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x00000010u,
-   0x3f000000u, 0x0006002cu, 0x0000000fu, 0x00000011u, 0x00000010u, 0x00000010u,
-   0x00000010u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
-   0x000200f8u, 0x00000005u, 0x0004003du, 0x0000000bu, 0x0000000eu, 0x0000000du,
-   0x00050057u, 0x00000007u, 0x00000012u, 0x0000000eu, 0x00000011u, 0x0003003eu,
-   0x00000009u, 0x00000012u, 0x000100fdu, 0x00010038u,
+   0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u,
+   0x6e69616du, 0x00000000u, 0x00040005u, 0x00000009u, 0x6f6c6f63u, 0x00000072u,
+   0x00030005u, 0x0000000du, 0x00786574u, 0x00040047u, 0x00000009u, 0x0000001eu,
+   0x00000000u, 0x00040047u, 0x0000000du, 0x00000021u, 0x00000000u, 0x00040047u,
+   0x0000000du, 0x00000022u, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u,
+   0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u,
+   0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u,
+   0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x00090019u,
+   0x0000000au, 0x00000006u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u,
+   0x00000001u, 0x00000000u, 0x0003001bu, 0x0000000bu, 0x0000000au, 0x00040020u,
+   0x0000000cu, 0x00000000u, 0x0000000bu, 0x0004003bu, 0x0000000cu, 0x0000000du,
+   0x00000000u, 0x00040017u, 0x0000000fu, 0x00000006u, 0x00000002u, 0x0004002bu,
+   0x00000006u, 0x00000010u, 0x3f000000u, 0x0005002cu, 0x0000000fu, 0x00000011u,
+   0x00000010u, 0x00000010u, 0x0004002bu, 0x00000006u, 0x00000012u, 0x3e800000u,
+   0x0004002bu, 0x00000006u, 0x00000013u, 0x00000000u, 0x0005002cu, 0x0000000fu,
+   0x00000014u, 0x00000012u, 0x00000013u, 0x0005002cu, 0x0000000fu, 0x00000015u,
+   0x00000013u, 0x00000012u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
+   0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x0000000bu, 0x0000000eu,
+   0x0000000du, 0x00080058u, 0x00000007u, 0x00000016u, 0x0000000eu, 0x00000011u,
+   0x00000004u, 0x00000014u, 0x00000015u, 0x0003003eu, 0x00000009u, 0x00000016u,
+   0x000100fdu, 0x00010038u,
 };
 
 #define LOAD_INST(fn)                                                \
@@ -773,6 +783,153 @@ make_test_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    return img;
 }
 
+struct layout_test_image {
+   VkImage image;
+   VkDeviceMemory memory;
+};
+
+static struct layout_test_image
+make_layout_test_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                       VkDevice device,
+                       const VkImageCreateInfo *info)
+{
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkBindImageMemory);
+
+   struct layout_test_image img;
+   assert(p_vkCreateImage(device, info, NULL, &img.image) == VK_SUCCESS);
+   VkMemoryRequirements req;
+   p_vkGetImageMemoryRequirements(device, img.image, &req);
+   VkMemoryAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex = (uint32_t)__builtin_ctz(req.memoryTypeBits),
+   };
+   assert(p_vkAllocateMemory(device, &alloc, NULL, &img.memory) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, img.image, img.memory, 0) == VK_SUCCESS);
+   return img;
+}
+
+/* Optimal colour images are twiddled as in the stock driver: layers step by
+ * the mip chain aligned to 256 bytes and WORD1.depth carries the layer
+ * count (cubes for a cube array, the depth for 3D). Images shared through
+ * external memory and depth images stay linear.
+ */
+static void check_image_layouts(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                VkDevice device)
+{
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkFreeMemory);
+
+   const struct {
+      VkImageType type;
+      VkImageCreateFlags flags;
+      VkFormat format;
+      VkExtent3D extent;
+      uint32_t mips, layers;
+      bool external;
+      enum pvr_memlayout memlayout;
+      VkDeviceSize layer_size;
+      VkImageViewType view_type;
+      uint32_t base_layer, layer_count;
+      uint32_t textype, depth_field;
+   } cases[] = {
+      /* 5x3 RGBA8 -> 8x4 texels, 128 bytes per layer, aligned to 256. */
+      { VK_IMAGE_TYPE_2D, 0, VK_FORMAT_R8G8B8A8_UNORM, { 5, 3, 1 }, 1, 4, false,
+        PVR_MEMLAYOUT_TWIDDLED, 256, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1, 3,
+        VOLCANIC_TEXSTATE_TEXTYPE_2D, 2 },
+      { VK_IMAGE_TYPE_2D, 0, VK_FORMAT_R8G8B8A8_UNORM, { 5, 3, 1 }, 1, 4, false,
+        PVR_MEMLAYOUT_TWIDDLED, 256, VK_IMAGE_VIEW_TYPE_2D, 2, 1,
+        VOLCANIC_TEXSTATE_TEXTYPE_2D, 0 },
+      /* 16x16 RGBA8 with a full chain: 1024+256+64+16+4 bytes -> 1536. */
+      { VK_IMAGE_TYPE_2D, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+        VK_FORMAT_R8G8B8A8_UNORM, { 16, 16, 1 }, 5, 12, false,
+        PVR_MEMLAYOUT_TWIDDLED, 1536, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 12,
+        VOLCANIC_TEXSTATE_TEXTYPE_CUBE, 1 },
+      { VK_IMAGE_TYPE_2D, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+        VK_FORMAT_R8G8B8A8_UNORM, { 16, 16, 1 }, 5, 12, false,
+        PVR_MEMLAYOUT_TWIDDLED, 1536, VK_IMAGE_VIEW_TYPE_CUBE, 6, 6,
+        VOLCANIC_TEXSTATE_TEXTYPE_CUBE, 5 },
+      { VK_IMAGE_TYPE_1D, 0, VK_FORMAT_R32_SFLOAT, { 100, 1, 1 }, 1, 3, false,
+        PVR_MEMLAYOUT_TWIDDLED, 512, VK_IMAGE_VIEW_TYPE_1D_ARRAY, 0, 3,
+        VOLCANIC_TEXSTATE_TEXTYPE_1D, 2 },
+      { VK_IMAGE_TYPE_3D, 0, VK_FORMAT_R8G8B8A8_UNORM, { 4, 4, 5 }, 1, 1, false,
+        PVR_MEMLAYOUT_3DTWIDDLED, 512, VK_IMAGE_VIEW_TYPE_3D, 0, 1,
+        VOLCANIC_TEXSTATE_TEXTYPE_3D, 4 },
+      { VK_IMAGE_TYPE_2D, 0, VK_FORMAT_R8G8B8A8_UNORM, { 64, 64, 1 }, 1, 1, true,
+        PVR_MEMLAYOUT_LINEAR, 0, VK_IMAGE_VIEW_TYPE_2D, 0, 1,
+        VOLCANIC_TEXSTATE_TEXTYPE_STRIDE, 0 },
+      { VK_IMAGE_TYPE_2D, 0, VK_FORMAT_D32_SFLOAT, { 64, 64, 1 }, 1, 1, false,
+        PVR_MEMLAYOUT_LINEAR, 0, VK_IMAGE_VIEW_TYPE_2D, 0, 1,
+        VOLCANIC_TEXSTATE_TEXTYPE_STRIDE, 0 },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const bool depth = cases[i].format == VK_FORMAT_D32_SFLOAT;
+      VkExternalMemoryImageCreateInfo external = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      VkImageCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = cases[i].external ? &external : NULL,
+         .flags = cases[i].flags,
+         .imageType = cases[i].type,
+         .format = cases[i].format,
+         .extent = cases[i].extent,
+         .mipLevels = cases[i].mips,
+         .arrayLayers = cases[i].layers,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                  (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                         : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+      };
+      struct layout_test_image img =
+         make_layout_test_image(p_vkGetDeviceProcAddr, device, &info);
+      const struct pvr_image *image = pvr_image_from_handle(img.image);
+      assert(image->memlayout == cases[i].memlayout);
+      if (cases[i].layer_size)
+         assert(image->planes[0].layer_size == cases[i].layer_size);
+
+      VkImageViewCreateInfo view_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = img.image,
+         .viewType = cases[i].view_type,
+         .format = cases[i].format,
+         .subresourceRange = { depth ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                     : VK_IMAGE_ASPECT_COLOR_BIT,
+                               0, cases[i].mips, cases[i].base_layer,
+                               cases[i].layer_count },
+      };
+      VkImageView view_handle;
+      assert(p_vkCreateImageView(device, &view_info, NULL, &view_handle) ==
+             VK_SUCCESS);
+      const struct pvr_image_view *view = pvr_image_view_from_handle(view_handle);
+      const uint64_t *words = view->image_state[PVR_TEXTURE_STATE_SAMPLE].words;
+      struct VOLCANIC_TEXSTATE_IMAGE_WORD0 w0 =
+         pvr_csb_unpack(&words[0], TEXSTATE_IMAGE_WORD0);
+      assert(w0.textype == cases[i].textype);
+      assert(w0.width == cases[i].extent.width - 1);
+      if (cases[i].textype != VOLCANIC_TEXSTATE_TEXTYPE_STRIDE) {
+         struct VOLCANIC_TEXSTATE_IMAGE_WORD1 w1 =
+            pvr_csb_unpack(&words[1], TEXSTATE_IMAGE_WORD1);
+         assert(w1.depth == cases[i].depth_field);
+         assert(w1.texaddr.addr ==
+                image->dev_addr.addr +
+                   cases[i].base_layer * image->planes[0].layer_size);
+      }
+      p_vkDestroyImageView(device, view_handle, NULL);
+      p_vkDestroyImage(device, img.image, NULL);
+      p_vkFreeMemory(device, img.memory, NULL);
+   }
+   printf("Verified twiddled image layouts and array texture states\n");
+}
+
 /* Inspect the recorded load shader on the shim, which does not execute USC. */
 static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice device,
                             const VkCommandBufferAllocateInfo *allocate)
@@ -1235,11 +1392,14 @@ check_transfer_regions(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    assert(bo->map_count == 2 && bo->map == mapped);
 
    /* Compare full allocations, including untouched mips, layers, padding
-    * and guard bytes on both sides of the binding.
+    * and guard bytes on both sides of the binding. Both images are optimal
+    * 2D colour images and therefore twiddled: 8x4 texels and 4x4 ETC2
+    * blocks (11x11 texels rounded up to 16x16).
     */
    for (unsigned i = 0; i < 2; i++) {
-      const struct pvr_image_plane *p =
-         &pvr_image_from_handle(images[i].image)->planes[0];
+      const struct pvr_image *img = pvr_image_from_handle(images[i].image);
+      const struct pvr_image_plane *p = &img->planes[0];
+      assert(img->memlayout == PVR_MEMLAYOUT_TWIDDLED);
       uint8_t *expected = malloc(images[i].size);
       assert(expected);
       memset(expected, 0xa5, images[i].size);
@@ -1248,11 +1408,13 @@ check_transfer_regions(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
          for (unsigned l = 1; l < 3; l++) {
             for (unsigned m = 1; m < 3; m++) {
                for (unsigned y = 0; y < (4u >> m); y++) {
-                  uint8_t *row = base + l * p->layer_size +
-                                 p->mip_levels[m].offset +
-                                 y * p->mip_levels[m].pitch;
+                  uint8_t *level = base + l * p->layer_size +
+                                   p->mip_levels[m].offset;
                   for (unsigned x = 0; x < (8u >> m); x++)
-                     memcpy(row + 16 * x, color.float32, 16);
+                     memcpy(level + 16 * pvr_volcanic_twiddle_index_2d(
+                                           x, y, 8u >> m, 4u >> m),
+                            color.float32,
+                            16);
                }
             }
          }
@@ -1261,10 +1423,11 @@ check_transfer_regions(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
          for (unsigned l = 0; l < 2; l++) {
             for (unsigned y = 0; y < 2; y++) {
                const uint8_t *upload = expected_buffer + 16 + l * 96 + y * 32;
-               memcpy(base + l * p->layer_size +
-                         (y + 1) * p->mip_levels[0].pitch + 8,
-                      upload,
-                      16);
+               for (unsigned x = 0; x < 2; x++)
+                  memcpy(base + l * p->layer_size +
+                            8 * pvr_volcanic_twiddle_index_2d(x + 1, y + 1, 4, 4),
+                         upload + 8 * x,
+                         8);
                memcpy(expected_buffer + 3960 + l * 96 + y * 24, upload, 16);
             }
          }
@@ -1938,8 +2101,8 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       VkPipelineLayout volume_layout;
       assert(p_vkCreatePipelineLayout(device, &layout_ci, NULL, &volume_layout) == VK_SUCCESS);
       VkShaderModuleCreateInfo module_ci = frag_sm_ci;
-      module_ci.codeSize = sizeof(sample3d_frag_spv);
-      module_ci.pCode = sample3d_frag_spv;
+      module_ci.codeSize = sizeof(grad_frag_spv);
+      module_ci.pCode = grad_frag_spv;
       VkPipelineShaderStageCreateInfo stages[] = { gfx_stages[0], gfx_stages[1] };
       assert(p_vkCreateShaderModule(device, &module_ci, NULL, &stages[1].module) == VK_SUCCESS);
       VkGraphicsPipelineCreateInfo batch[] = { gp_ci, gp_ci };
@@ -1947,8 +2110,9 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       batch[0].layout = volume_layout;
       VkPipeline results[] = { gfx_pipe, VK_NULL_HANDLE };
       res = p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 2, batch, NULL, results);
-      assert(res == VK_ERROR_INITIALIZATION_FAILED);
-      assert(results[0] == VK_NULL_HANDLE && results[1] != VK_NULL_HANDLE);
+      assert(res == VK_SUCCESS);
+      assert(results[0] != VK_NULL_HANDLE && results[1] != VK_NULL_HANDLE);
+      p_vkDestroyPipeline(device, results[0], NULL);
       p_vkDestroyPipeline(device, results[1], NULL);
       p_vkDestroyShaderModule(device, stages[1].module, NULL);
       p_vkDestroyPipelineLayout(device, volume_layout, NULL);
@@ -2329,6 +2493,7 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       }
       check_load_jobs(p_vkGetDeviceProcAddr, device, &cb_alloc);
       check_transfer_regions(p_vkGetDeviceProcAddr, device, queue, cpool, buf, buf_mem);
+      check_image_layouts(p_vkGetDeviceProcAddr, device);
    }
 
    if (mode == LEGACY && !test_wgid)

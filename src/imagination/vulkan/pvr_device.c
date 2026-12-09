@@ -1190,7 +1190,9 @@ void pvr_GetImageMemoryRequirements2(VkDevice _device,
     */
    pMemoryRequirements->memoryRequirements.alignment = image->alignment;
    pMemoryRequirements->memoryRequirements.size =
-      image->modifier_offset + align64(image->total_size, image->alignment);
+      pvr_image_is_sparse(image)
+         ? image->sparse.size
+         : image->modifier_offset + align64(image->total_size, image->alignment);
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
 
    vk_foreach_struct (sType, ext, pMemoryRequirements->pNext) {

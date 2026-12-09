@@ -1351,18 +1351,29 @@ pvr_volcanic_write_static_sampler(struct pvr_volcanic_cmd_buffer *cmd_buffer,
  * descriptor's shared registers, read by ISA_SMP), so the state words are not
  * in shared registers as on Rogue, where the descriptor is copied there as
  * is. Texture and image queries need some of them: copy IMAGE_WORD0 (width,
- * height) and the low half of IMAGE_WORD2 (base level, level count, sample
- * count) into the descriptor's state dwords 1..3, which nothing else reads.
- * The metadata dwords 4..7 are left alone. CreateImageView keeps IMAGE_WORD2
- * in the descriptor's meta dwords.
+ * height) and a query word (enum pco_volcanic_image_sh) with the IMAGE_WORD2
+ * fields (base level, level count, sample count) and the IMAGE_WORD1 depth
+ * into the descriptor's state dwords 1..3, which nothing else reads. The
+ * metadata dwords 4..7 are left alone. CreateImageView keeps IMAGE_WORD2 in
+ * the descriptor's meta dwords.
  */
 static void
 pvr_volcanic_sh_image_query_words(const struct pvr_image_descriptor *desc,
                                   uint32_t *shared)
 {
+   const struct VOLCANIC_TEXSTATE_IMAGE_WORD0 word0 =
+      pvr_csb_unpack(&desc->words[0], TEXSTATE_IMAGE_WORD0);
+   /* Stride states keep the row stride where other states keep the depth. */
+   const uint32_t word1_hi =
+      word0.textype == VOLCANIC_TEXSTATE_TEXTYPE_STRIDE
+         ? 0U
+         : (uint32_t)(desc->words[1] >> 32);
+
    shared[PCO_VOLCANIC_IMAGE_SH_WORD0_LO] = (uint32_t)desc->words[0];
    shared[PCO_VOLCANIC_IMAGE_SH_WORD0_HI] = (uint32_t)(desc->words[0] >> 32);
-   shared[PCO_VOLCANIC_IMAGE_SH_WORD2_LO] = desc->meta[0];
+   shared[PCO_VOLCANIC_IMAGE_SH_QUERY] =
+      (desc->meta[0] & PCO_VOLCANIC_IMAGE_SH_QUERY_WORD2_MASK) |
+      (word1_hi & PCO_VOLCANIC_IMAGE_SH_QUERY_DEPTH_MASK);
 }
 
 /* Volcanic binds images and samplers by texture state heap index: ISA_SMP
@@ -3107,8 +3118,21 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pbe_info.gamma = vk_format_is_srgb(format);
       pbe_info.gamma_reg = pbe_info.gamma ? 1U : 0U;
       pbe_info.linestride = layout.rowPitch / vk_format_get_blocksize(format);
-      pbe_info.size_x_log2 = util_logbase2_ceil(extent.width);
-      pbe_info.size_y_log2 = util_logbase2_ceil(extent.height);
+      if (img->memlayout == PVR_MEMLAYOUT_LINEAR) {
+         pbe_info.size_x_log2 = util_logbase2_ceil(extent.width);
+         pbe_info.size_y_log2 = util_logbase2_ceil(extent.height);
+      } else {
+         /* A twiddled level is laid out as the image's power-of-two extent
+          * shifted right by the level, which can exceed the power of two of
+          * the level's own extent.
+          */
+         const struct pvr_image_plane *plane = &img->planes[0];
+         const uint32_t level = color0_iview->vk.base_mip_level;
+         pbe_info.size_x_log2 =
+            util_logbase2(u_minify(plane->physical_extent.width, level));
+         pbe_info.size_y_log2 =
+            util_logbase2(u_minify(plane->physical_extent.height, level));
+      }
       pbe_info.memlayout = img->memlayout == PVR_MEMLAYOUT_LINEAR
                               ? VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE
                               : VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D;
@@ -3130,6 +3154,17 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pbe_info.swiz_chan3 = channels[3];
    }
 
+   if (color0_iview && !pbe_info.emptytile &&
+       pbe_info.memlayout == VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D)
+      pvr_image_sparse_check_pbe(pvr_image_view_get_image(color0_iview),
+                                 pbe_info.surface_addr,
+                                 sub_cmd->color_format,
+                                 pbe_info.size_x_log2,
+                                 pbe_info.size_y_log2,
+                                 pbe_info.minclip_x,
+                                 pbe_info.maxclip_x,
+                                 pbe_info.minclip_y,
+                                 pbe_info.maxclip_y);
    pvr_volcanic_pack_pbe_state_words(&pbe_info, sub_cmd->pbe_state_words);
    pvr_volcanic_pack_pbe_reg_words(&pbe_info, sub_cmd->pbe_reg_words);
 

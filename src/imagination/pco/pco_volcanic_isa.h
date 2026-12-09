@@ -549,22 +549,25 @@ struct pco_volcanic_itr {
    struct pco_volcanic_reg fsc;         /* SH or NONE */
 };
 
-/* ---- ISA_SMP (0x3e, SMP2D, always 3 dwords) ---- */
+/* ---- ISA_SMP (0x3e, always 3 dwords) ---- */
 
 struct pco_volcanic_smp {
    enum pco_volcanic_cc cc;
    enum pco_volcanic_sf sf;
    uint8_t fence_wait;
    uint8_t fence_set;
-   uint8_t dmn;  /* W1[23:22]: 0=1D, 1=2D, 2=3D */
+   uint8_t dmn;  /* W1[23:22]: coordinates - 1: 0=1D, 1=2D, 2=3D or cube */
    uint8_t lodm; /* {W0[23], W1[25]}: 0=BIAS, 1=REPLACE, 2=GRAD, 3=NORMAL */
    uint8_t chan; /* 0..3 = channels - 1, 3 for RGBA */
-   uint8_t sb_mode; /* W2[20:18]: 3=NONE */
+   uint8_t sb_mode; /* W2[20:18]: 3=NONE (filtered), 4=gather (2x2 footprint) */
    bool fcnorm;  /* W1[30]: true for float-normalized sample, false for raw integer */
    bool int_coords;   /* W1[27]: true for integer texel coordinates (texelFetch) */
    bool nncoords;     /* W2[25]: true for non-normalized float coordinates */
    bool proj;         /* W2[14]: true for projective coordinate divide (u/q, v/q) */
+   bool array;        /* W2[1]: an array layer follows the coordinates (and the projector) */
    bool pplod;        /* W2[12]: true for per-pixel LOD appended after (u, v) */
+   bool offsets;      /* W2[15]: a lookup word with texel offsets follows the data */
+   bool sample_index; /* W2[28]: a lookup word with the multisample index follows the data */
    struct pco_volcanic_reg img_base; /* SH (4..512 aligned conceptually) */
    struct pco_volcanic_reg smp_base; /* SH */
    struct pco_volcanic_reg coord;    /* TEMP/VI */

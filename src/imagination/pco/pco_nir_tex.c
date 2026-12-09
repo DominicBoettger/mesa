@@ -45,11 +45,12 @@ static inline bool is_volcanic(const struct pvr_device_info *dev_info)
 
 /* Volcanic binds images by texture state heap index: dword 0 of an image
  * descriptor's shared registers holds the index ISA_SMP takes, and the state
- * words themselves are in the heap. The driver copies the words that queries
- * need into the descriptor's state dwords 1..3 (enum pco_volcanic_image_sh):
- * IMAGE_WORD0 (width, height) and the low half of IMAGE_WORD2 (base level,
- * level count, sample count). IMAGE_WORD1 (depth) is not available; it reads
- * as zero, so depth queries return 1.
+ * words themselves are in the heap. The driver copies what queries need into
+ * the descriptor's state dwords 1..3 (enum pco_volcanic_image_sh):
+ * IMAGE_WORD0 (width, height) and a query word with the IMAGE_WORD2 fields
+ * (base level, level count, sample count) and the IMAGE_WORD1 depth (layer
+ * count - 1, or the depth of a 3D image). Rebuild the words from them, with
+ * the other fields zero.
  */
 static inline nir_def *volcanic_tex_word(nir_builder *b,
                                          nir_def *tex_state,
@@ -61,10 +62,16 @@ static inline nir_def *volcanic_tex_word(nir_builder *b,
                       nir_channel(b, tex_state, PCO_VOLCANIC_IMAGE_SH_WORD0_LO),
                       nir_channel(b, tex_state, PCO_VOLCANIC_IMAGE_SH_WORD0_HI));
    case 1:
-      return nir_imm_ivec2(b, 0, 0);
+      return nir_vec2(b,
+                      nir_imm_int(b, 0),
+                      nir_iand_imm(b,
+                                   nir_channel(b, tex_state, PCO_VOLCANIC_IMAGE_SH_QUERY),
+                                   PCO_VOLCANIC_IMAGE_SH_QUERY_DEPTH_MASK));
    case 2:
       return nir_vec2(b,
-                      nir_channel(b, tex_state, PCO_VOLCANIC_IMAGE_SH_WORD2_LO),
+                      nir_iand_imm(b,
+                                   nir_channel(b, tex_state, PCO_VOLCANIC_IMAGE_SH_QUERY),
+                                   PCO_VOLCANIC_IMAGE_SH_QUERY_WORD2_MASK),
                       nir_imm_int(b, 0));
    default:
       UNREACHABLE("");
@@ -556,7 +563,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    unsigned smp_binding;
    pco_unpack_desc(tex->sampler_index, &smp_desc_set, &smp_binding);
 
-   bool hw_array_support = false;
+   /* Volcanic samples arrays in hardware (see pco_emit_nir_smp()). */
+   bool hw_array_support = is_volcanic(dev_info);
    bool hw_int_support =
       PCO_DEBUG(INT_SMP)
          ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
@@ -603,13 +611,18 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
       return lower_tex_query_basic(b, tex, tex_state, tex_meta, data, dev_info);
 
+   /* Rogue gathers with a sampler state of its own that follows the
+    * sampler's. Volcanic samples by heap index and gathers with the
+    * sampler's own state, as the stock compiler does.
+    */
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
                              ROGUE_NUM_TEXSTATE_DWORDS,
                              smp_elem,
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
-                             .flags = tex->op == nir_texop_tg4);
+                             .flags = tex->op == nir_texop_tg4 &&
+                                      !is_volcanic(dev_info));
 
    params.tex_state = tex_state;
    params.smp_state = smp_state;
@@ -754,8 +767,13 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    if (tex->is_array && tex->op != nir_texop_lod) {
       if (hw_array_support) {
-         params.array_index = int_array_index;
-         UNREACHABLE("Hardware support for array indexing not implemented");
+         /* The layer goes to the hardware in the coordinates' format, as
+          * the stock compiler passes it (unrounded for float coordinates);
+          * the hardware rounds and clamps it with the texture state's layer
+          * count. A cube array's layer is the cube index.
+          */
+         params.array_index =
+            use_int_coords ? int_array_index : float_array_index;
       } else {
          nir_def *array_index = int_array_index;
          assert(array_index);
@@ -1295,7 +1313,8 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                             ? intr->src[3].ssa
                             : NULL;
 
-   bool hw_array_support = false;
+   /* Volcanic samples arrays in hardware (see pco_emit_nir_smp()). */
+   bool hw_array_support = is_volcanic(dev_info);
    bool hw_int_support =
       PCO_DEBUG(INT_SMP)
          ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
@@ -1811,8 +1830,9 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    if (is_array) {
       if (hw_array_support) {
-         params.array_index = int_array_index;
-         UNREACHABLE("Hardware support for array indexing not implemented");
+         /* The layer in the coordinates' format; the hardware clamps it. */
+         params.array_index =
+            hw_int_support ? int_array_index : float_array_index;
       } else {
          nir_def *array_index = int_array_index;
          assert(array_index);

@@ -6,9 +6,9 @@
  * Volcanic queue-ordered UMA coherent transfers: copies, clears, fills and
  * blits are recorded on a PVR_SUB_CMD_TYPE_TRANSFER sub-command and executed
  * on the CPU at queue-submit time (see pvr_volcanic_queue.c), after waiting
- * for prior GPU work. All Volcanic 1D/2D optimal images are linear, so every
- * image transfer reduces to exact linear row copies via the image plane
- * layouts. Optimal 3D images use twiddled block addresses.
+ * for prior GPU work. Linear images are copied by rows; twiddled images
+ * (optimal 1D, 2D and 3D colour images) by block, through the shared block
+ * order of pvr_volcanic_twiddle.h.
  */
 
 #include "util/rango_submit_trace.h"
@@ -26,6 +26,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_volcanic_private.h"
+#include "pvr_volcanic_twiddle.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/texcompress_etc.h"
@@ -244,7 +245,42 @@ struct transfer_map {
    VkBufferUsageFlags2 buffer_usage;
    uint8_t *data;
    VkDeviceSize size;
+   /* The image's sparse CPU view (transfer_map_sparse), owned by the image;
+    * false for a mapping of the whole BO.
+    */
+   bool sparse;
 };
+
+/* A sparse image's memory holds only the pages with blocks, back to back.
+ * The copies use the image's CPU view instead, which lays the runs out as
+ * the GPU sees them; the gaps hold no blocks and are never touched.
+ */
+static VkResult transfer_map_sparse(const struct pvr_winsys_ops *ops,
+                                    struct pvr_image *image,
+                                    bool write,
+                                    struct transfer_map *map)
+{
+   struct pvr_winsys_bo *bo = image->sparse.mapped[0].bo;
+   uint8_t *base;
+   VkResult result;
+
+   result = pvr_image_sparse_cpu_map(image, &base);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (ops->buffer_cpu_sync) {
+      result = ops->buffer_cpu_sync(bo, true, !write, write);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   map->bo = bo;
+   map->image = image;
+   map->sparse = true;
+   map->data = base;
+   map->size = image->total_size;
+   return VK_SUCCESS;
+}
 
 static VkResult transfer_map(const struct pvr_winsys_ops *ops,
                              VkBuffer buffer_handle,
@@ -258,6 +294,9 @@ static VkResult transfer_map(const struct pvr_winsys_ops *ops,
       return VK_SUCCESS;
    if (buffer && buffer->cached_upload)
       return VK_ERROR_DEVICE_LOST;
+
+   if (image && image->vma && pvr_image_is_sparse(image))
+      return transfer_map_sparse(ops, image, write, map);
 
    struct pvr_winsys_vma *vma = image ? image->vma : buffer->vma;
    if (!vma || !vma->bo || vma->bo->size > SIZE_MAX ||
@@ -297,6 +336,9 @@ static VkResult transfer_unmap(const struct transfer_map *map, bool write)
    if (ops->buffer_cpu_sync)
       sync = ops->buffer_cpu_sync(map->bo, false, !write, write);
 
+   if (map->sparse)
+      return sync;
+
    VkResult result = ops->buffer_unmap(map->bo, false);
    return sync != VK_SUCCESS ? sync : result;
 }
@@ -326,7 +368,9 @@ struct transfer_surface {
    uint32_t layers;
    unsigned bw, bh, bytes, copy_bytes, component_offset;
    uint64_t row_pitch, depth_pitch, layer_pitch, sample_pitch;
-   bool twiddled;
+   bool twiddled, twiddled_3d;
+   /* Power-of-two allocation of the mip level in blocks (twiddled only). */
+   uint32_t tw_width, tw_height, tw_depth;
 };
 
 static bool image_surface(const struct transfer_map *map,
@@ -391,7 +435,9 @@ static bool image_surface(const struct transfer_map *map,
    s->depth_pitch = layout.depthPitch;
    s->layer_pitch = layout.arrayPitch;
    s->sample_pitch = layout.size / image->vk.samples;
-   s->twiddled = image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+   s->twiddled = image->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
+                 image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+   s->twiddled_3d = image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
 
    if (!range_fits(layout.offset, layout.size, map->size) ||
        !layout.arrayPitch || layout.size > layout.arrayPitch ||
@@ -403,12 +449,26 @@ static bool image_surface(const struct transfer_map *map,
       return false;
 
    if (s->twiddled) {
-      /* Twiddling rounds each block dimension up to a power of two and
-       * allocates a minimum 4x4x4 cube, including for small mips.
+      /* The level is allocated as the image's power-of-two extent shifted
+       * right by the level (pvr_image_plane_init_physical_extent), 3D
+       * images in whole 4x4x4 cubes.
        */
-      uint64_t width = MAX2(util_next_power_of_two(s->extent.width), 4);
-      uint64_t height = MAX2(util_next_power_of_two(s->extent.height), 4);
-      uint64_t depth = MAX2(util_next_power_of_two(s->extent.depth), 4);
+      const VkExtent3D phys = plane->physical_extent;
+      s->tw_width = block_count(u_minify(phys.width, sub->mipLevel), s->bw);
+      s->tw_height = block_count(u_minify(phys.height, sub->mipLevel), s->bh);
+      s->tw_depth = u_minify(phys.depth, sub->mipLevel);
+      if (!util_is_power_of_two_nonzero(s->tw_width) ||
+          !util_is_power_of_two_nonzero(s->tw_height) ||
+          !util_is_power_of_two_nonzero(s->tw_depth) ||
+          s->extent.width > s->tw_width || s->extent.height > s->tw_height ||
+          s->extent.depth > s->tw_depth)
+         return false;
+      uint64_t width = s->tw_width, height = s->tw_height, depth = s->tw_depth;
+      if (s->twiddled_3d) {
+         width = align64(width, 4);
+         height = align64(height, 4);
+         depth = align64(depth, 4);
+      }
       if (width * height > s->sample_pitch / s->bytes / depth)
          return false;
    }
@@ -417,39 +477,22 @@ static bool image_surface(const struct transfer_map *map,
    return true;
 }
 
-/* Same ordering as usclib_twiddle3d: 4x4 slices inside a 4x4x4 cube,
- * followed by interleaved cube coordinates on the remaining active axes.
- */
-static uint64_t twiddled_block(const struct transfer_surface *s,
-                               uint32_t x,
-                               uint32_t y,
-                               uint32_t z)
-{
-   uint64_t index = (y & 1) | ((x & 1) << 1) | ((y & 2) << 1) | ((x & 2) << 2) |
-                    ((z & 3) << 4);
-   unsigned shift = 6;
-   for (uint64_t bit = 4;
-        bit < MAX3(s->extent.width, s->extent.height, s->extent.depth);
-        bit <<= 1) {
-      if (bit < s->extent.height)
-         index |= (uint64_t)!!(y & bit) << shift++;
-      if (bit < s->extent.width)
-         index |= (uint64_t)!!(x & bit) << shift++;
-      if (bit < s->extent.depth)
-         index |= (uint64_t)!!(z & bit) << shift++;
-   }
-   return index;
-}
-
 static uint8_t *surface_ptr(const struct transfer_surface *s,
                             uint32_t layer,
                             uint32_t z,
                             uint32_t y,
                             uint32_t x)
 {
-   uint64_t offset = s->twiddled ? twiddled_block(s, x, y, z) * s->bytes
-                                 : z * s->depth_pitch + y * s->row_pitch +
-                                      (uint64_t)x * s->bytes;
+   uint64_t offset;
+   if (s->twiddled_3d)
+      offset = pvr_volcanic_twiddle_index_3d(x, y, z, s->tw_width, s->tw_height,
+                                             s->tw_depth) * s->bytes;
+   else if (s->twiddled)
+      offset = (z * s->depth_pitch) +
+               pvr_volcanic_twiddle_index_2d(x, y, s->tw_width, s->tw_height) *
+                  s->bytes;
+   else
+      offset = z * s->depth_pitch + y * s->row_pitch + (uint64_t)x * s->bytes;
    return s->base + layer * s->layer_pitch + offset + s->component_offset;
 }
 
@@ -467,6 +510,40 @@ static bool copy_origin(const struct transfer_surface *s,
           range_fits(origin->z, extent.depth, s->extent.depth);
 }
 
+/* Copies n bytes; constant sizes let the compiler inline the copy. */
+static inline void copy_texel(uint8_t *dst, const uint8_t *src, unsigned n)
+{
+   switch (n) {
+   case 1: memcpy(dst, src, 1); break;
+   case 2: memcpy(dst, src, 2); break;
+   case 4: memcpy(dst, src, 4); break;
+   case 8: memcpy(dst, src, 8); break;
+   case 16: memcpy(dst, src, 16); break;
+   default: memcpy(dst, src, n); break;
+   }
+}
+
+/* Byte offsets of count blocks from origin along one axis, relative to
+ * block (0, 0) of the slice. Every layout here is separable: the linear
+ * offset is a sum over the axes, and a twiddled index ORs disjoint bits of
+ * x, y and z, so the address of (x, y) is the slice base plus an x term
+ * plus a y term. Deriving the terms from surface_ptr() keeps one
+ * definition of each layout.
+ */
+static void axis_offsets(const struct transfer_surface *s,
+                         bool y_axis,
+                         uint32_t origin,
+                         uint32_t count,
+                         uint64_t *out)
+{
+   const uint8_t *base = surface_ptr(s, 0, 0, 0, 0);
+   for (uint32_t i = 0; i < count; i++) {
+      out[i] = surface_ptr(s, 0, 0, y_axis ? origin + i : 0,
+                           y_axis ? 0 : origin + i) -
+               base;
+   }
+}
+
 static void copy_slice(const struct transfer_surface *src,
                        const struct transfer_surface *dst,
                        VkOffset3D so,
@@ -475,18 +552,52 @@ static void copy_slice(const struct transfer_surface *src,
                        uint32_t dl,
                        VkExtent3D extent)
 {
-   const uint32_t step = src->twiddled || dst->twiddled ||
-                               src->copy_bytes != src->bytes ||
-                               dst->copy_bytes != dst->bytes
-                            ? 1
-                            : extent.width;
-   for (uint32_t y = 0; y < extent.height; y++) {
-      for (uint32_t x = 0; x < extent.width; x += step) {
-         memcpy(surface_ptr(dst, dl, doff.z, doff.y + y, doff.x + x),
-                surface_ptr(src, sl, so.z, so.y + y, so.x + x),
-                (size_t)step * src->copy_bytes);
+   const unsigned n = src->copy_bytes;
+
+   if (!src->twiddled && !dst->twiddled && src->copy_bytes == src->bytes &&
+       dst->copy_bytes == dst->bytes) {
+      for (uint32_t y = 0; y < extent.height; y++) {
+         memcpy(surface_ptr(dst, dl, doff.z, doff.y + y, doff.x),
+                surface_ptr(src, sl, so.z, so.y + y, so.x),
+                (size_t)extent.width * n);
       }
+      return;
    }
+
+   /* Twiddled or one component of a packed depth/stencil texel: copy block
+    * by block, addressed through per-axis offset tables instead of a full
+    * address computation per block.
+    */
+   const size_t count = 2 * ((size_t)extent.width + extent.height);
+   uint64_t *table = malloc(count * sizeof(*table));
+   if (!table) {
+      for (uint32_t y = 0; y < extent.height; y++) {
+         for (uint32_t x = 0; x < extent.width; x++) {
+            memcpy(surface_ptr(dst, dl, doff.z, doff.y + y, doff.x + x),
+                   surface_ptr(src, sl, so.z, so.y + y, so.x + x),
+                   n);
+         }
+      }
+      return;
+   }
+
+   uint64_t *sx = table, *dx = sx + extent.width;
+   uint64_t *sy = dx + extent.width, *dy = sy + extent.height;
+   axis_offsets(src, false, so.x, extent.width, sx);
+   axis_offsets(dst, false, doff.x, extent.width, dx);
+   axis_offsets(src, true, so.y, extent.height, sy);
+   axis_offsets(dst, true, doff.y, extent.height, dy);
+
+   const uint8_t *sbase = surface_ptr(src, sl, so.z, 0, 0);
+   uint8_t *dbase = surface_ptr(dst, dl, doff.z, 0, 0);
+   for (uint32_t y = 0; y < extent.height; y++) {
+      const uint8_t *srow = sbase + sy[y];
+      uint8_t *drow = dbase + dy[y];
+      for (uint32_t x = 0; x < extent.width; x++)
+         copy_texel(drow + dx[x], srow + sx[x], n);
+   }
+
+   free(table);
 }
 
 static VkResult exec_image_copy(const VkImageCopy2 *r,

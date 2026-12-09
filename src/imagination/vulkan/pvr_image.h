@@ -16,6 +16,7 @@
 
 #include <stdint.h>
 
+#include "util/simple_mtx.h"
 #include "vk_image.h"
 
 #include "pvr_common.h"
@@ -50,6 +51,15 @@ struct pvr_image_plane {
    struct pvr_mip_level mip_levels[14];
 };
 
+/* A run of backed pages of a sparse NPOT image (see pvr_image::sparse). */
+struct pvr_image_sparse_run {
+   /* Offset in the image's address range. */
+   uint64_t vma_offset;
+   /* Offset in the image's memory, after the bind offset. */
+   uint64_t mem_offset;
+   uint64_t size;
+};
+
 struct pvr_image {
    struct vk_image vk;
 
@@ -70,7 +80,66 @@ struct pvr_image {
 
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+
+   /* A twiddled image is laid out at power-of-two extents. When that
+    * leaves pages without a block, the image backs only the pages that
+    * hold blocks, as the stock driver does for NPOT images: its memory
+    * holds those pages back to back (size bytes) and binding maps each run
+    * at its place in a reservation of total_size. vma is then that
+    * reservation and mapped[] its run mappings.
+    */
+   struct {
+      uint32_t run_count;
+      struct pvr_image_sparse_run *runs;
+      struct pvr_winsys_vma_run *mapped;
+      VkDeviceSize size;
+      /* Bound memory offset; mapped[] is valid while vma is set. */
+      VkDeviceSize mem_offset;
+      /* CPU layout of the runs (pvr_image_sparse_cpu_map), made at the
+       * first CPU copy and kept until the image is unbound.
+       */
+      simple_mtx_t cpu_mtx;
+      void *cpu_map;
+   } sparse;
 };
+
+static inline bool pvr_image_is_sparse(const struct pvr_image *image)
+{
+   return image->sparse.run_count != 0;
+}
+
+/* Returns the CPU view of a bound sparse image: its runs at their places
+ * in a PROT_NONE reservation of total_size bytes. It stays valid until
+ * the image is unbound.
+ */
+VkResult pvr_image_sparse_cpu_map(struct pvr_image *image, uint8_t **map_out);
+
+/* PVR_DEBUG=sparse: check that the blocks a texture state (levels
+ * base_level up to num_levels, layers from texaddr) or a PBE state (clip
+ * rectangle of the surface) reaches lie in backed pages of a sparse image.
+ * The address model is derived from the state alone. Violations are
+ * logged with "pvr-sparse-check".
+ */
+void pvr_image_sparse_check_texture(const struct pvr_image *image,
+                                    pvr_dev_addr_t texaddr,
+                                    VkFormat format,
+                                    bool is_3d,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t depth,
+                                    uint32_t layers,
+                                    uint32_t base_level,
+                                    uint32_t num_levels,
+                                    bool mipmaps_present);
+void pvr_image_sparse_check_pbe(const struct pvr_image *image,
+                                pvr_dev_addr_t surface_addr,
+                                VkFormat format,
+                                uint32_t size_x_log2,
+                                uint32_t size_y_log2,
+                                uint32_t minclip_x,
+                                uint32_t maxclip_x,
+                                uint32_t minclip_y,
+                                uint32_t maxclip_y);
 
 /* Gets the first plane and asserts we only have one plane. For use in areas
  * where we never want to deal with multiplanar images.

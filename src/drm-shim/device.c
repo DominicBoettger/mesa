@@ -440,11 +440,12 @@ drm_shim_init_iomem_region(off64_t offset, size_t size,
 }
 
 /* For mmap() on the DRM fd, look up the BO from the "offset" and map the BO's
- * fd.
+ * fd. Like a GEM mmap, the offset may point inside the BO and the mapping
+ * goes at addr when the caller asks for MAP_FIXED.
  */
 void *
-drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
-              int fd, off64_t offset)
+drm_shim_mmap_at(struct shim_fd *shim_fd, void *addr, size_t length, int prot,
+                 int flags, int fd, off64_t offset)
 {
    if (shim_device.iomem_region.mmap &&
        offset >= shim_device.iomem_region.start &&
@@ -454,16 +455,36 @@ drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
 
    mtx_lock(&shim_device.lock);
    struct shim_bo *bo = _mesa_hash_table_u64_search(shim_device.offset_map, offset);
+   if (!bo) {
+      hash_table_u64_foreach(shim_device.offset_map, entry) {
+         struct shim_bo *candidate = entry.data;
+         if (offset > candidate->mem_addr &&
+             offset - candidate->mem_addr < candidate->size) {
+            bo = candidate;
+            break;
+         }
+      }
+   }
    mtx_unlock(&shim_device.lock);
 
    if (!bo)
       return MAP_FAILED;
 
-   if (length > bo->size)
+   const uint64_t bo_offset = offset - bo->mem_addr;
+   if (length > bo->size - bo_offset)
       return MAP_FAILED;
 
    /* The offset we pass to mmap must be aligned to the page size */
    assert((bo->mem_addr & (shim_page_size - 1)) == 0);
 
-   return mmap(NULL, length, prot, flags, shim_device.mem_fd, bo->mem_addr);
+   return mmap((flags & MAP_FIXED) ? addr : NULL, length, prot, flags,
+               shim_device.mem_fd, offset);
+}
+
+void *
+drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
+              int fd, off64_t offset)
+{
+   return drm_shim_mmap_at(shim_fd, NULL, length, prot, flags & ~MAP_FIXED,
+                           fd, offset);
 }

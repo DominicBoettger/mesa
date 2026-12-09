@@ -2032,9 +2032,10 @@ static const struct vbit_pos smp_smpoff_bits[3] = { {2,16}, {2,24}, {2,27} };
 unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
                                  uint32_t out[4])
 {
-   /* 2D SMP supports NORMAL (3), REPLACE (1), and BIAS (0) LOD modes. */
-   assert(in->dmn == 1U &&
-          (in->lodm == 3U || in->lodm == 1U || in->lodm == 0U));
+   /* SMP supports 1D, 2D and 3D (0..2) and the NORMAL (3), REPLACE (1),
+    * BIAS (0) and GRADIENTS (2) LOD modes.
+    */
+   assert(in->dmn <= 2U && in->lodm <= 3U);
 
    uint32_t im, sm, co, ds, lo;
    if (!vslot_encode(smp_sh_ranges, ARRAY_SIZE(smp_sh_ranges), in->img_base, &im) ||
@@ -2057,7 +2058,10 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
    vbit_set(w, 1, 27, in->int_coords ? 1U : 0U);
    vbit_set(w, 2, 25, in->nncoords ? 1U : 0U);
    vbit_set(w, 2, 14, in->proj ? 1U : 0U);
+   vbit_set(w, 2, 1, in->array ? 1U : 0U);
    vbit_set(w, 2, 12, in->pplod ? 1U : 0U);
+   vbit_set(w, 2, 15, in->offsets ? 1U : 0U);
+   vbit_set(w, 2, 28, in->sample_index ? 1U : 0U);
    vbits_put(w, smp_img_bits, 9, im);
    vbits_put(w, smp_smp_bits, 9, sm);
    vbits_put(w, smp_dst_bits, 8, ds);
@@ -2100,7 +2104,10 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    out->int_coords = vbit_get(w, 1, 27) != 0;
    out->nncoords = vbit_get(w, 2, 25) != 0;
    out->proj = vbit_get(w, 2, 14) != 0;
+   out->array = vbit_get(w, 2, 1) != 0;
    out->pplod = vbit_get(w, 2, 12) != 0;
+   out->offsets = vbit_get(w, 2, 15) != 0;
+   out->sample_index = vbit_get(w, 2, 28) != 0;
    out->lod_mode = (uint8_t)((w[0] >> 24) & 3U);
    out->lod_high = vbit_get(w, 0, 24) != 0;
    out->pcf = vbit_get(w, 2, 7) != 0;
@@ -9162,15 +9169,50 @@ imadd64_unfolded:
    }
 
    case PCO_OP_SMP: {
-      /* Volcanic ISA_SMP 2D: supports NORMAL (3), REPLACE (1), and BIAS (0)
+      /* Volcanic ISA_SMP: supports NORMAL (3), REPLACE (1), and BIAS (0)
        * LOD modes with optional nncoords / pplod / int_coords / lod_imm_zero.
+       *
+       * The dimension field holds the coordinate count minus one, as in the
+       * stock compiler: 1D, 2D and 3D take one, two and three coordinates,
+       * and a cube map is sampled as 3D with its three direction
+       * coordinates against a CUBE texture state.
        */
-      if (pco_instr_get_dim(instr) != PCO_DIM_2D) {
-         mesa_loge("pco-volcanic: BRN68994: only 2D SMP is supported");
+      uint8_t dmn;
+      switch (pco_instr_get_dim(instr)) {
+      case PCO_DIM_1D:
+         dmn = 0U;
+         break;
+      case PCO_DIM_2D:
+         dmn = 1U;
+         break;
+      case PCO_DIM_3D:
+         dmn = 2U;
+         break;
+      default:
+         mesa_loge("pco-volcanic: unsupported SMP dimension");
          return false;
       }
-      if (pco_instr_get_sb_mode(instr) != PCO_SB_MODE_NONE)
+      /* Sample buffer mode, W2[20:18]: 3 returns the filtered texel; 4
+       * returns the four texels of the bilinear footprint, unfiltered, each
+       * with all requested channels: (i0, j0), (i1, j0), (i0, j1), (i1, j1)
+       * (stock: textureGather is a sample with mode 4 whose destination is
+       * four times the channel count, ConvertSamplerInstructionCore and
+       * buildgather4.c; ISA_SMP_ENC_SBMODE_fromCanonicalMapping maps the
+       * mode as is). PCO's raw-data sample is that gather. Coefficient
+       * modes are not encoded.
+       */
+      uint8_t sb_mode;
+      switch (pco_instr_get_sb_mode(instr)) {
+      case PCO_SB_MODE_NONE:
+         sb_mode = 3U;
+         break;
+      case PCO_SB_MODE_RAWDATA:
+         sb_mode = 4U;
+         break;
+      default:
+         mesa_loge("pco-volcanic: SMP coefficient modes are not encodable");
          return false;
+      }
 
       (void)pco_instr_get_mcu_cache_mode_ld(instr);
 
@@ -9178,6 +9220,28 @@ imadd64_unfolded:
       const bool int_coords = pco_instr_get_integer(instr);
       const bool nncoords = pco_instr_get_nncoords(instr);
       const bool proj = pco_instr_get_proj(instr);
+      /* The array flag says that the layer follows the coordinates (and the
+       * projector), in their format (stock: SetupImageArrayParameters,
+       * sample parameter +0x22, W2[1]). The hardware clamps the layer with
+       * the texture state's layer count. There is no texture address
+       * override on Volcanic, so a sample that still carries one fails
+       * closed instead of reading the image base.
+       */
+      const bool array = pco_instr_get_array(instr);
+      if (pco_instr_get_tao(instr)) {
+         mesa_loge("pco-volcanic: SMP texture address override is not encodable");
+         return false;
+      }
+      /* Texel offsets and the multisample index travel in one lookup word
+       * after the data (and after the LOD or gradients): u, v and w offsets
+       * in bits 0-5, 6-11 and 12-15, the sample index from bit 16, as PCO
+       * packs it. Two flags tell the hardware that the word is there (stock:
+       * sample parameter +0x21 for offsets, W2[15]; +0x2c for the sample
+       * index, W2[28]; BaseEmitSampleInstructionWithState packs the same
+       * word).
+       */
+      const bool offsets = pco_instr_get_soo(instr);
+      const bool sample_index = pco_instr_get_sno(instr);
       const bool fcnorm = pco_instr_get_fcnorm(instr);
       bool pplod = pco_instr_get_pplod(instr);
       uint8_t lodm = 3U;
@@ -9206,6 +9270,17 @@ imadd64_unfolded:
             mesa_loge("pco-volcanic: SMP REPLACE/BIAS missing pplod or scalar lod");
             return false;
          }
+         break;
+      case PCO_LOD_MODE_GRADIENTS:
+         /* Explicit gradients follow the coordinates (and the layer) as
+          * d/dx and d/dy of each coordinate in turn, as PCO lays them out
+          * (stock: lodm 2 for the gradient sample opcode, the table at
+          * libusc 0x2e880; GetGradientsF32 interleaves the two axes per
+          * component). No LOD operand.
+          */
+         if (pplod || !pco_ref_is_null(instr->src[4]))
+            return false;
+         lodm = 2U;
          break;
       default:
          mesa_loge("pco-volcanic: unsupported SMP lod_mode %u", pco_lod);
@@ -9251,15 +9326,18 @@ imadd64_unfolded:
          .sf = PCO_VOLCANIC_SF_1,
          .fence_wait = 0U,
          .fence_set = 2U,
-         .dmn = 1U,
+         .dmn = dmn,
          .lodm = lodm,
          .chan = chan,
-         .sb_mode = 3U,
+         .sb_mode = sb_mode,
          .fcnorm = fcnorm,
          .int_coords = int_coords,
          .nncoords = nncoords,
          .proj = proj,
+         .array = array,
          .pplod = pplod,
+         .offsets = offsets,
+         .sample_index = sample_index,
          .img_base = img,
          .smp_base = smpb,
          .coord = coord,
