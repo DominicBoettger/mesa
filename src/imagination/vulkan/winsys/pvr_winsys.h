@@ -146,6 +146,16 @@ struct pvr_winsys_vma {
    uint64_t mapped_size;
 };
 
+/* One GPU mapping of a BO range inside a reservation: a vma that maps
+ * nothing itself (see pvr_winsys_ops.vma_map_run). The caller owns the
+ * struct; the run holds a BO reference while it is mapped.
+ */
+struct pvr_winsys_vma_run {
+   struct pvr_winsys_bo *bo;
+   pvr_dev_addr_t dev_addr;
+   uint64_t size;
+};
+
 struct pvr_winsys_free_list {
    struct pvr_winsys *ws;
 };
@@ -428,6 +438,30 @@ struct pvr_winsys_ops {
                        uint64_t size,
                        pvr_dev_addr_t *dev_addr_out);
    void (*vma_unmap)(struct pvr_winsys_vma *vma);
+
+   /* Optional. Map size bytes of bo from bo_offset at vma_offset inside
+    * reservation, a vma from heap_alloc that is never mapped with vma_map.
+    * Offsets and size are page aligned and runs must not overlap. Unmap
+    * every run before heap_free of the reservation. If vma_unmap_run fails,
+    * the address range may still be mapped: keep the reservation.
+    */
+   VkResult (*vma_map_run)(struct pvr_winsys_vma *reservation,
+                           uint64_t vma_offset,
+                           struct pvr_winsys_bo *bo,
+                           uint64_t bo_offset,
+                           uint64_t size,
+                           struct pvr_winsys_vma_run *run_out);
+   VkResult (*vma_unmap_run)(struct pvr_winsys_vma *reservation,
+                             struct pvr_winsys_vma_run *run);
+
+   /* Optional. Map size bytes of bo from bo_offset for the CPU at addr,
+    * replacing what is mapped there (MAP_FIXED). offset and size are page
+    * aligned. The caller unmaps it with munmap.
+    */
+   VkResult (*buffer_map_fixed)(struct pvr_winsys_bo *bo,
+                                uint64_t bo_offset,
+                                uint64_t size,
+                                void *addr);
 
    VkResult (*free_list_create)(
       struct pvr_winsys *ws,
