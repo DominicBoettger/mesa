@@ -481,6 +481,23 @@ struct pco_volcanic_dma {
 /* ---- ISA_EMI (0x3a) ---- */
 
 enum pco_volcanic_emi_op {
+   /* ISP feedback, sub-ops 0..11 (stock ConvertISPFEEDBACKToUscasm). The low
+    * bit adds the coverage mask carried in src0. src1 holds the depth value.
+    * The ISP keeps the lanes whose P0 is set; the group itself runs with
+    * cc ALWAYS and reads P0 implicitly.
+    */
+   PCO_VOLCANIC_EMI_ISP_FB_INHIBITED = 0,
+   PCO_VOLCANIC_EMI_ISP_FB_INHIBITED_COV = 1,
+   PCO_VOLCANIC_EMI_ISP_CFB = 2,
+   PCO_VOLCANIC_EMI_ISP_CFB_COV = 3,
+   PCO_VOLCANIC_EMI_ISP_FB = 4,
+   PCO_VOLCANIC_EMI_ISP_FB_COV = 5,
+   PCO_VOLCANIC_EMI_ISP_FB_DEPTH = 6,
+   PCO_VOLCANIC_EMI_ISP_FB_DEPTH_COV = 7,
+   PCO_VOLCANIC_EMI_ISP_FB_ALPHA = 8,
+   PCO_VOLCANIC_EMI_ISP_FB_ALPHA_COV = 9,
+   PCO_VOLCANIC_EMI_ISP_FB_ALPHA_DEPTH = 10,
+   PCO_VOLCANIC_EMI_ISP_FB_ALPHA_DEPTH_COV = 11,
    PCO_VOLCANIC_EMI_ISP_READ_DEPTH = 12,
    PCO_VOLCANIC_EMI_ISP_READ_STENCIL = 13,
    PCO_VOLCANIC_EMI_UVSW_WRITE = 14,
