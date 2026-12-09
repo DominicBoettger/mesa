@@ -541,6 +541,14 @@ struct pvr_volcanic_sub_cmd {
    uint64_t pds_bgnd[3];
    uint64_t spm_bgnd[3];
    bool spm_color_store;
+   /* Partial render through a scratch buffer (multisampled colour, as
+    * stock and Rogue): the partial-render fragment stream stores the tiles
+    * with its own PBE words and end-of-tile program, spm_bgnd reloads them.
+    */
+   bool spm_scratch;
+   uint32_t pr_pbe_state_words[3];
+   uint64_t pr_pbe_reg_words[3];
+   uint32_t pr_eot_pds_data_offset;
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
    uint32_t eot_usc_words[16];
