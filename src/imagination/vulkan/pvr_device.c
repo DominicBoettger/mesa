@@ -307,6 +307,11 @@ VkResult pvr_AllocateMemory(VkDevice _device,
          goto err_vk_device_memory_destroy;
    }
 
+   mem->device_alloc = pAllocator == NULL;
+   simple_mtx_lock(&device->memory_mtx);
+   list_addtail(&mem->link, &device->memory_objects);
+   simple_mtx_unlock(&device->memory_mtx);
+
    *pMem = pvr_device_memory_to_handle(mem);
 
    vk_device_memory_report_emit(&device->vk, VK_SUCCESS, /* is_alloc */ true,
@@ -372,16 +377,16 @@ pvr_GetMemoryFdPropertiesKHR(VkDevice _device,
    }
 }
 
-void pvr_FreeMemory(VkDevice _device,
-                    VkDeviceMemory _mem,
-                    const VkAllocationCallbacks *pAllocator)
+void pvr_device_memory_init(struct pvr_device *device)
 {
-   VK_FROM_HANDLE(pvr_device, device, _device);
-   VK_FROM_HANDLE(pvr_device_memory, mem, _mem);
+   simple_mtx_init(&device->memory_mtx, mtx_plain);
+   list_inithead(&device->memory_objects);
+}
 
-   if (!mem)
-      return;
-
+static void pvr_device_memory_release(struct pvr_device *device,
+                                      struct pvr_device_memory *mem,
+                                      const VkAllocationCallbacks *pAllocator)
+{
    const VkMemoryType *mem_type =
       &device->pdevice->memory.memoryTypes[mem->vk.memory_type_index];
 
@@ -398,9 +403,71 @@ void pvr_FreeMemory(VkDevice _device,
    if (mem->host_mapped)
       device->ws->ops->buffer_unmap(mem->bo, false);
 
+   /* Drops only this memory object's reference: an imported dma-buf stays
+    * valid for its other holders.
+    */
    device->ws->ops->buffer_destroy(mem->bo);
 
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+}
+
+/* Release the memory objects the application did not free before
+ * vkDestroyDevice. That is an application error, but a memory object that
+ * is still mapped keeps its mapping of the DRM file after the device is gone,
+ * and with it the file, its GPU VM context and every BO of the device, until
+ * the process exits.
+ */
+void pvr_device_memory_finish(struct pvr_device *device)
+{
+   uint64_t bytes = 0;
+   unsigned count = 0;
+
+   list_for_each_entry_safe (struct pvr_device_memory,
+                             mem,
+                             &device->memory_objects,
+                             link) {
+      list_del(&mem->link);
+      bytes += mem->bo->size;
+      count++;
+
+      /* The host allocation can only be returned to the device allocator;
+       * one made with the application's callbacks is left to it, but the
+       * BO and its mapping are released either way.
+       */
+      if (mem->device_alloc) {
+         pvr_device_memory_release(device, mem, NULL);
+      } else {
+         if (mem->host_mapped)
+            device->ws->ops->buffer_unmap(mem->bo, false);
+         device->ws->ops->buffer_destroy(mem->bo);
+      }
+   }
+
+   if (count) {
+      mesa_logw("pvr: vkDestroyDevice released %u device memory object(s) "
+                "(%" PRIu64 " bytes) that the application did not free",
+                count,
+                bytes);
+   }
+
+   simple_mtx_destroy(&device->memory_mtx);
+}
+
+void pvr_FreeMemory(VkDevice _device,
+                    VkDeviceMemory _mem,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   VK_FROM_HANDLE(pvr_device_memory, mem, _mem);
+
+   if (!mem)
+      return;
+
+   simple_mtx_lock(&device->memory_mtx);
+   list_del(&mem->link);
+   simple_mtx_unlock(&device->memory_mtx);
+
+   pvr_device_memory_release(device, mem, pAllocator);
 }
 
 VkResult pvr_MapMemory2(VkDevice _device,
