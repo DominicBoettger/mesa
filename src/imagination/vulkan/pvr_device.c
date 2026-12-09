@@ -218,6 +218,8 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    if (!mem)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   simple_mtx_init(&mem->vma_mtx, mtx_plain);
+
    vk_foreach_struct_const (sType, ext, pAllocateInfo->pNext) {
       switch ((unsigned)sType) {
       case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
@@ -331,6 +333,7 @@ err_vk_device_memory_destroy:
                                 VK_OBJECT_TYPE_DEVICE_MEMORY,
                                 (uintptr_t)mem, mem_type->heapIndex);
 
+   simple_mtx_destroy(&mem->vma_mtx);
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
 
    return result;
@@ -383,6 +386,18 @@ void pvr_device_memory_init(struct pvr_device *device)
    list_inithead(&device->memory_objects);
 }
 
+/* Remove the whole-object GPU mapping made at the first bind. */
+static void pvr_device_memory_unmap_all(struct pvr_device *device,
+                                        struct pvr_device_memory *mem)
+{
+   if (!mem->vma)
+      return;
+
+   device->ws->ops->vma_unmap(mem->vma);
+   device->ws->ops->heap_free(mem->vma);
+   mem->vma = NULL;
+}
+
 static void pvr_device_memory_release(struct pvr_device *device,
                                       struct pvr_device_memory *mem,
                                       const VkAllocationCallbacks *pAllocator)
@@ -403,11 +418,14 @@ static void pvr_device_memory_release(struct pvr_device *device,
    if (mem->host_mapped)
       device->ws->ops->buffer_unmap(mem->bo, false);
 
+   pvr_device_memory_unmap_all(device, mem);
+
    /* Drops only this memory object's reference: an imported dma-buf stays
     * valid for its other holders.
     */
    device->ws->ops->buffer_destroy(mem->bo);
 
+   simple_mtx_destroy(&mem->vma_mtx);
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
 }
 
@@ -439,6 +457,7 @@ void pvr_device_memory_finish(struct pvr_device *device)
       } else {
          if (mem->host_mapped)
             device->ws->ops->buffer_unmap(mem->bo, false);
+         pvr_device_memory_unmap_all(device, mem);
          device->ws->ops->buffer_destroy(mem->bo);
       }
    }
@@ -581,6 +600,54 @@ void pvr_GetDeviceMemoryCommitment(VkDevice device,
    *pCommittedMemoryInBytes = 0;
 }
 
+/* Map the whole memory object into the general heap once, at its first
+ * bind. Returns false if it cannot be mapped in one piece; the caller then
+ * maps only the bound range, as before.
+ */
+static bool pvr_device_memory_map_all(struct pvr_device *device,
+                                      struct pvr_device_memory *mem)
+{
+   struct pvr_winsys_heap *const heap = device->heaps.general_heap;
+   bool mapped;
+
+   simple_mtx_lock(&mem->vma_mtx);
+
+   if (!mem->vma && !mem->vma_unavailable) {
+      struct pvr_winsys_vma *vma;
+      VkResult result;
+
+      result = device->ws->ops->heap_alloc(heap,
+                                           mem->bo->size,
+                                           heap->page_size,
+                                           &vma);
+      if (result == VK_SUCCESS) {
+         result =
+            device->ws->ops->vma_map(vma, mem->bo, 0, mem->bo->size, NULL);
+         if (result == VK_SUCCESS)
+            mem->vma = vma;
+         else
+            device->ws->ops->heap_free(vma);
+      }
+
+      mem->vma_unavailable = !mem->vma;
+   }
+
+   mapped = mem->vma != NULL;
+
+   simple_mtx_unlock(&mem->vma_mtx);
+
+   return mapped;
+}
+
+/* A view is a pvr_winsys_vma that the winsys did not allocate and that maps
+ * nothing itself: it describes a bound range of its memory object's
+ * whole-object mapping. It has no heap.
+ */
+static bool pvr_vma_is_view(const struct pvr_winsys_vma *vma)
+{
+   return !vma->heap;
+}
+
 VkResult pvr_bind_memory(struct pvr_device *device,
                          struct pvr_device_memory *mem,
                          VkDeviceSize offset,
@@ -589,8 +656,8 @@ VkResult pvr_bind_memory(struct pvr_device *device,
                          struct pvr_winsys_vma **const vma_out,
                          pvr_dev_addr_t *const dev_addr_out)
 {
-   VkDeviceSize virt_size =
-      size + (offset & (device->heaps.general_heap->page_size - 1));
+   const uint64_t page_size = device->heaps.general_heap->page_size;
+   VkDeviceSize virt_size = size + (offset & (page_size - 1));
    struct pvr_winsys_vma *vma;
    pvr_dev_addr_t dev_addr;
    VkResult result;
@@ -607,6 +674,36 @@ VkResult pvr_bind_memory(struct pvr_device *device,
     */
    assert(offset % alignment == 0);
    assert(offset < mem->bo->size);
+
+   /* Binding used to map the bound range at a new address and unbinding
+    * unmapped it again. Zink binds a fresh staging buffer for every texture
+    * upload, so each upload cost a VM_MAP and a VM_UNMAP of its size, page
+    * by page in the kernel, on the compositor's render thread (R-048).
+    * The memory object is now mapped once and binds are views of it.
+    */
+   if (alignment <= page_size && pvr_device_memory_map_all(device, mem)) {
+      vma = vk_zalloc(&device->vk.alloc,
+                      sizeof(*vma),
+                      8,
+                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!vma)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      /* The same fields a mapping of the range would have: the page that
+       * holds the start, the bound offset in the BO and the mapped size.
+       */
+      vma->bo = mem->bo;
+      vma->bo_offset = offset;
+      vma->dev_addr =
+         PVR_DEV_ADDR_OFFSET(mem->vma->dev_addr, offset & ~(page_size - 1));
+      vma->size = ALIGN_POT(virt_size, page_size);
+      vma->mapped_size = vma->size;
+
+      *dev_addr_out = PVR_DEV_ADDR_OFFSET(mem->vma->dev_addr, offset);
+      *vma_out = vma;
+
+      return VK_SUCCESS;
+   }
 
    result = device->ws->ops->heap_alloc(device->heaps.general_heap,
                                         virt_size,
@@ -633,6 +730,11 @@ err_out:
 
 void pvr_unbind_memory(struct pvr_device *device, struct pvr_winsys_vma *vma)
 {
+   if (pvr_vma_is_view(vma)) {
+      vk_free(&device->vk.alloc, vma);
+      return;
+   }
+
    device->ws->ops->vma_unmap(vma);
    device->ws->ops->heap_free(vma);
 }
