@@ -820,6 +820,14 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    case nir_texop_txf:
    case nir_texop_txf_ms:
       params.nncoords = !use_int_coords;
+      /* Non-normalised coordinates put the centre of texel i at i + 0.5. A
+       * texel fetch through a combined image sampler runs with that
+       * sampler's filter, so at i itself a linear filter returns the mean
+       * of texels i - 1 and i. Fetch at the centre instead: exact for
+       * nearest and linear filters alike.
+       */
+      if (tex->op == nir_texop_txf && params.nncoords)
+         params.coords = nir_fadd_imm(b, params.coords, 0.5f);
       FALLTHROUGH;
 
    case nir_texop_tex:
