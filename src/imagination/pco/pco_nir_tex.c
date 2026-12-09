@@ -45,11 +45,12 @@ static inline bool is_volcanic(const struct pvr_device_info *dev_info)
 
 /* Volcanic binds images by texture state heap index: dword 0 of an image
  * descriptor's shared registers holds the index ISA_SMP takes, and the state
- * words themselves are in the heap. The driver copies the words that queries
- * need into the descriptor's state dwords 1..3 (enum pco_volcanic_image_sh):
- * IMAGE_WORD0 (width, height) and the low half of IMAGE_WORD2 (base level,
- * level count, sample count). IMAGE_WORD1 (depth) is not available; it reads
- * as zero, so depth queries return 1.
+ * words themselves are in the heap. The driver copies what queries need into
+ * the descriptor's state dwords 1..3 (enum pco_volcanic_image_sh):
+ * IMAGE_WORD0 (width, height) and a query word with the IMAGE_WORD2 fields
+ * (base level, level count, sample count) and the IMAGE_WORD1 depth (layer
+ * count - 1, or the depth of a 3D image). Rebuild the words from them, with
+ * the other fields zero.
  */
 static inline nir_def *volcanic_tex_word(nir_builder *b,
                                          nir_def *tex_state,
@@ -61,10 +62,16 @@ static inline nir_def *volcanic_tex_word(nir_builder *b,
                       nir_channel(b, tex_state, PCO_VOLCANIC_IMAGE_SH_WORD0_LO),
                       nir_channel(b, tex_state, PCO_VOLCANIC_IMAGE_SH_WORD0_HI));
    case 1:
-      return nir_imm_ivec2(b, 0, 0);
+      return nir_vec2(b,
+                      nir_imm_int(b, 0),
+                      nir_iand_imm(b,
+                                   nir_channel(b, tex_state, PCO_VOLCANIC_IMAGE_SH_QUERY),
+                                   PCO_VOLCANIC_IMAGE_SH_QUERY_DEPTH_MASK));
    case 2:
       return nir_vec2(b,
-                      nir_channel(b, tex_state, PCO_VOLCANIC_IMAGE_SH_WORD2_LO),
+                      nir_iand_imm(b,
+                                   nir_channel(b, tex_state, PCO_VOLCANIC_IMAGE_SH_QUERY),
+                                   PCO_VOLCANIC_IMAGE_SH_QUERY_WORD2_MASK),
                       nir_imm_int(b, 0));
    default:
       UNREACHABLE("");
