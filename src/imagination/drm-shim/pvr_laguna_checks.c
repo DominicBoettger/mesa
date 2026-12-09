@@ -160,6 +160,7 @@ static const struct hwrt_entry *hwrt_lookup(uint32_t handle)
    return handle && e->handle == handle ? e : NULL;
 }
 
+#define ZLSCTL_ZONLY BITFIELD64_BIT(0)
 #define ZLSCTL_SLOAD BITFIELD64_BIT(8)
 #define ZLSCTL_ZLOAD BITFIELD64_BIT(9)
 #define ZLSCTL_SSTORE BITFIELD64_BIT(12)
@@ -174,7 +175,7 @@ enum { ZLS_F32Z, ZLS_D24S8, ZLS_U16, ZLS_EXT };
  * the shared D24S8 of the D24S8 quirk.
  */
 static int validate_zls(const uint8_t *s, const uint64_t words[3], uint32_t screen_max,
-                        uint32_t samples, bool has_zls_formats_quirk)
+                        uint32_t samples, const struct pvr_laguna_quirks *q, bool has_colour)
 {
    const uint64_t ctl = rd64(s, OFF_ZLSCTL);
    const uint64_t zbase = rd64(s, OFF_ZLS_BASE), sbase = rd64(s, OFF_SLS_BASE);
@@ -188,11 +189,17 @@ static int validate_zls(const uint8_t *s, const uint64_t words[3], uint32_t scre
    const uint32_t height_log = (words[0] >> 29) & 31;
    uint32_t bytes_px, depth_max;
 
-   if (ctl & ~(ZLSCTL_ZFORMAT | ZLSCTL_ZSTORE | ZLSCTL_SSTORE | ZLSCTL_ZLOAD | ZLSCTL_SLOAD))
-      return refuse(EINVAL, "ZLS: ZLSCTL other than zformat and the four load/store enables");
+   if (ctl & ~(ZLSCTL_ZFORMAT | ZLSCTL_ZSTORE | ZLSCTL_SSTORE | ZLSCTL_ZLOAD | ZLSCTL_SLOAD |
+               ZLSCTL_ZONLY))
+      return refuse(EINVAL, "ZLS: ZLSCTL other than zformat, the four load/store enables and depth-only");
+   /* CP4A SetupTAKick sets the depth-only render bit for a pass with no
+    * colour attachment, which needs LGA4.
+    */
+   if ((ctl & ZLSCTL_ZONLY) && (!q->color_attachments || has_colour))
+      return refuse(EINVAL, "ZLS: depth-only render bit without LGA4 or with PBE state");
    if (depth && stencil && zbase != sbase)
       return refuse(EINVAL, "ZLS: depth and stencil bases differ");
-   if ((zformat != ZLS_D24S8 || !depth || !stencil) && !has_zls_formats_quirk)
+   if ((zformat != ZLS_D24S8 || !depth || !stencil) && !q->zls_formats)
       return refuse(EINVAL, "ZLS: a format other than the shared D24S8 without the ZLS formats quirk");
 
    switch (zformat) {
@@ -311,7 +318,7 @@ static int check_frag_job(const struct drm_pvr_job *job, const struct pvr_laguna
 
    if (d24s8) {
       const uint32_t screen_max = ((rt->height - 1) << 16) | (rt->width - 1);
-      int err = validate_zls(s, words, screen_max, rt->samples, q->zls_formats);
+      int err = validate_zls(s, words, screen_max, rt->samples, q, pbe0 || pbe_rest);
       if (err)
          return err;
    } else if (rd64(s, OFF_ZLSCTL) || rd64(s, OFF_ZLS_BASE) || rd64(s, OFF_SLS_BASE) ||
