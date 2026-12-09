@@ -535,7 +535,7 @@ struct pco_volcanic_smp {
    uint8_t dmn;  /* W1[23:22]: coordinates - 1: 0=1D, 1=2D, 2=3D or cube */
    uint8_t lodm; /* {W0[23], W1[25]}: 0=BIAS, 1=REPLACE, 2=GRAD, 3=NORMAL */
    uint8_t chan; /* 0..3 = channels - 1, 3 for RGBA */
-   uint8_t sb_mode; /* W2[20:18]: 3=NONE */
+   uint8_t sb_mode; /* W2[20:18]: 3=NONE (filtered), 4=gather (2x2 footprint) */
    bool fcnorm;  /* W1[30]: true for float-normalized sample, false for raw integer */
    bool int_coords;   /* W1[27]: true for integer texel coordinates (texelFetch) */
    bool nncoords;     /* W2[25]: true for non-normalized float coordinates */

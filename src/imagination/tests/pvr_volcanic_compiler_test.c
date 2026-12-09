@@ -3435,6 +3435,18 @@ static void test_volcanic_isa_roundtrip_vectors(void)
                 dlen == 3U && look_dec.offsets && look_dec.sample_index &&
                 look_dec.pplod && !look_dec.proj);
 
+         /* Gather: sample buffer mode 4 in W2[20:18], nothing else moves. */
+         struct pco_volcanic_smp smp_g4 = smp_txf;
+         smp_g4.sb_mode = 4U;
+         uint32_t g4_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_g4, g4_out) == 3U);
+         assert(((g4_out[2] >> 18) & 7U) == 4U && ((txf_out[2] >> 18) & 7U) == 3U &&
+                (g4_out[2] & ~(7U << 18)) == (txf_out[2] & ~(7U << 18)) &&
+                g4_out[0] == txf_out[0] && g4_out[1] == txf_out[1]);
+         struct pco_volcanic_smp g4_dec;
+         assert(pco_volcanic_decode_smp(g4_out, 3U, &g4_dec, &dlen) &&
+                dlen == 3U && g4_dec.sb_mode == 4U);
+
          /* Hardware-invalid TEMP lod must fail closed in encoder. */
          struct pco_volcanic_smp smp_bad = smp_ref;
          smp_bad.lod = (struct pco_volcanic_reg){ PCO_VOLCANIC_BANK_TEMP, 2U };

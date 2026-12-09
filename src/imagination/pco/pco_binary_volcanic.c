@@ -8957,8 +8957,27 @@ imadd64_unfolded:
          mesa_loge("pco-volcanic: unsupported SMP dimension");
          return false;
       }
-      if (pco_instr_get_sb_mode(instr) != PCO_SB_MODE_NONE)
+      /* Sample buffer mode, W2[20:18]: 3 returns the filtered texel; 4
+       * returns the four texels of the bilinear footprint, unfiltered, each
+       * with all requested channels: (i0, j0), (i1, j0), (i0, j1), (i1, j1)
+       * (stock: textureGather is a sample with mode 4 whose destination is
+       * four times the channel count, ConvertSamplerInstructionCore and
+       * buildgather4.c; ISA_SMP_ENC_SBMODE_fromCanonicalMapping maps the
+       * mode as is). PCO's raw-data sample is that gather. Coefficient
+       * modes are not encoded.
+       */
+      uint8_t sb_mode;
+      switch (pco_instr_get_sb_mode(instr)) {
+      case PCO_SB_MODE_NONE:
+         sb_mode = 3U;
+         break;
+      case PCO_SB_MODE_RAWDATA:
+         sb_mode = 4U;
+         break;
+      default:
+         mesa_loge("pco-volcanic: SMP coefficient modes are not encodable");
          return false;
+      }
 
       (void)pco_instr_get_mcu_cache_mode_ld(instr);
 
@@ -9064,7 +9083,7 @@ imadd64_unfolded:
          .dmn = dmn,
          .lodm = lodm,
          .chan = chan,
-         .sb_mode = 3U,
+         .sb_mode = sb_mode,
          .fcnorm = fcnorm,
          .int_coords = int_coords,
          .nncoords = nncoords,
