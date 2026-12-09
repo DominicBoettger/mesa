@@ -9,7 +9,8 @@
  * firmware command and accepts only the subset it can express. The no-op
  * shim used to accept everything, so a submit that the phone answers with
  * -EOPNOTSUPP or -EINVAL looked fine offline. This file mirrors the
- * render-job checks of linux rango-wip/gpu-cleanup-log-1 (6359c12f8),
+ * render-job checks of linux rango-wip/gpu-cleanup-log-1 (6359c12f8), with
+ * the depth/stencil checks of rango-wip/pvr-laguna-zls-1 (1c0d378ac),
  * drivers/gpu/drm/imagination/:
  *   - pvr_hwrt.c, laguna_hwrt_init_registers(): the dataset's size,
  *     layers (1..256) and samples (a power of two up to 8);
@@ -24,8 +25,10 @@
  *     attachment, no occlusion query or view index, the depth/stencil
  *     state with and without the extension, the background PDS words, and
  *     the pipe width and tile count;
- *   - pvr_laguna_validate_d24s8(): the extension's ZLS words, bases and
- *     strides.
+ *   - pvr_laguna_validate_zls(): the extension's format (ZFORMAT and the
+ *     bases that are set), enables, background depth, ZLS words, bases and
+ *     strides; formats other than the shared D24S8 only with the ZLS
+ *     formats quirk (LGA3).
  * Not mirrored: the geometry stream contents, the partial-render consistency
  * check, and the checks on buffer addresses against the kernel's heaps
  * (the shim has no VM).
@@ -156,35 +159,86 @@ static const struct hwrt_entry *hwrt_lookup(uint32_t handle)
    return handle && e->handle == handle ? e : NULL;
 }
 
-/* pvr_laguna_validate_d24s8() */
-static int validate_d24s8(const uint8_t *s, const uint64_t words[3], uint32_t screen_max)
+#define ZLSCTL_SLOAD BITFIELD64_BIT(8)
+#define ZLSCTL_ZLOAD BITFIELD64_BIT(9)
+#define ZLSCTL_SSTORE BITFIELD64_BIT(12)
+#define ZLSCTL_ZSTORE BITFIELD64_BIT(13)
+#define ZLSCTL_ZFORMAT_SHIFT 17
+#define ZLSCTL_ZFORMAT BITFIELD64_RANGE(17, 2)
+
+enum { ZLS_F32Z, ZLS_D24S8, ZLS_U16, ZLS_EXT };
+
+/* pvr_laguna_validate_zls(): one linear plane per format, ZFORMAT and the
+ * bases that are set name the format. Without the ZLS formats quirk only
+ * the shared D24S8 of the D24S8 quirk.
+ */
+static int validate_zls(const uint8_t *s, const uint64_t words[3], uint32_t screen_max,
+                        bool has_zls_formats_quirk)
 {
-   const uint64_t base = rd64(s, OFF_ZLS_BASE);
+   const uint64_t ctl = rd64(s, OFF_ZLSCTL);
+   const uint64_t zbase = rd64(s, OFF_ZLS_BASE), sbase = rd64(s, OFF_SLS_BASE);
+   const uint64_t base = zbase ? zbase : sbase;
+   const bool depth = zbase, stencil = sbase;
+   const unsigned zformat = (ctl & ZLSCTL_ZFORMAT) >> ZLSCTL_ZFORMAT_SHIFT;
    const uint32_t stride = rd32(s, OFF_ZLS_STRIDE);
    const uint32_t xmin = words[1] >> 48, xmax = (words[1] >> 32) & UINT16_MAX;
    const uint32_t ymin = (words[1] >> 16) & UINT16_MAX, ymax = words[1] & UINT16_MAX;
    const uint32_t pixels = ((words[2] >> 32) & UINT16_MAX) + 1;
-   const uint32_t row_bytes = pixels * 4;
    const uint32_t height_log = (words[0] >> 29) & 31;
-   const uint64_t enables = BITFIELD64_RANGE(12, 2) | BITFIELD64_RANGE(8, 2);
+   uint32_t bytes_px, depth_max;
 
-   if ((rd64(s, OFF_ZLSCTL) & ~enables) != BITFIELD64_BIT(17))
-      return refuse(EINVAL, "D24S8: ZLSCTL other than zformat D24S8 and the four load/store enables");
-   if (rd32(s, OFF_BGOBJDEPTH) > BITFIELD_MASK(24))
-      return refuse(EINVAL, "D24S8: background depth wider than 24 bits");
+   if (ctl & ~(ZLSCTL_ZFORMAT | ZLSCTL_ZSTORE | ZLSCTL_SSTORE | ZLSCTL_ZLOAD | ZLSCTL_SLOAD))
+      return refuse(EINVAL, "ZLS: ZLSCTL other than zformat and the four load/store enables");
+   if (depth && stencil && zbase != sbase)
+      return refuse(EINVAL, "ZLS: depth and stencil bases differ");
+   if ((zformat != ZLS_D24S8 || !depth || !stencil) && !has_zls_formats_quirk)
+      return refuse(EINVAL, "ZLS: a format other than the shared D24S8 without the ZLS formats quirk");
+
+   switch (zformat) {
+   case ZLS_F32Z:
+      if (depth == stencil)
+         return refuse(EINVAL, "ZLS: F32Z with both or no bases (D32F has depth, S8 stencil)");
+      bytes_px = depth ? 4 : 1;
+      depth_max = UINT32_MAX;
+      break;
+   case ZLS_D24S8:
+      if (!depth)
+         return refuse(EINVAL, "ZLS: D24S8 without a depth base");
+      bytes_px = 4;
+      depth_max = BITFIELD_MASK(24);
+      break;
+   case ZLS_U16:
+      if (!depth || stencil)
+         return refuse(EINVAL, "ZLS: U16 needs a depth base and no stencil base");
+      bytes_px = 2;
+      depth_max = UINT16_MAX;
+      break;
+   default:
+      if (!depth || !stencil)
+         return refuse(EINVAL, "ZLS: EXT (D32S8) needs both bases");
+      bytes_px = 8;
+      depth_max = UINT32_MAX;
+      break;
+   }
+
+   if ((!depth && (ctl & (ZLSCTL_ZLOAD | ZLSCTL_ZSTORE))) ||
+       (!stencil && (ctl & (ZLSCTL_SLOAD | ZLSCTL_SSTORE))))
+      return refuse(EINVAL, "ZLS: load/store enable for an aspect the format does not have");
+   if (rd32(s, OFF_BGOBJDEPTH) > depth_max)
+      return refuse(EINVAL, "ZLS: background depth wider than the format");
    if ((rd32(s, OFF_BGOBJVALS) & ~BITFIELD_MASK(8)) != LAGUNA_BGOBJVALS_TAG)
-      return refuse(EINVAL, "D24S8: background values other than the tag enable and a stencil byte");
-   if ((base & 15) || base != rd64(s, OFF_SLS_BASE) || !stride || stride != rd32(s, OFF_SLS_STRIDE))
-      return refuse(EINVAL, "D24S8: base not 16-aligned, depth and stencil bases or strides differ, or no stride");
+      return refuse(EINVAL, "ZLS: background values other than the tag enable and a stencil byte");
+   if ((base & 15) || !stride || stride != rd32(s, OFF_SLS_STRIDE))
+      return refuse(EINVAL, "ZLS: base not 16-aligned, depth and stencil strides differ, or no stride");
    if ((words[0] & ~BITFIELD64_RANGE(24, 10)) || (words[2] & ~BITFIELD64_RANGE(32, 16)))
-      return refuse(EINVAL, "D24S8: ZLS word bits outside size_x/y_log2 and the stride");
+      return refuse(EINVAL, "ZLS: ZLS word bits outside size_x/y_log2 and the stride");
    if (((words[0] >> 24) & 31) != ilog2_u32(pixels))
-      return refuse(EINVAL, "D24S8: size_x_log2 is not log2 of the row pitch in pixels");
+      return refuse(EINVAL, "ZLS: size_x_log2 is not log2 of the row pitch in pixels");
    if (xmin > xmax || ymin > ymax || xmax > (screen_max & UINT16_MAX) || ymax > (screen_max >> 16) ||
        xmax >= pixels || ilog2_u32(ymax + 1) > height_log)
-      return refuse(EINVAL, "D24S8: render rectangle outside the screen or the image");
-   if ((uint64_t)row_bytes * MAX2((uint64_t)1 << height_log, (uint64_t)ymax + 1) > stride)
-      return refuse(EINVAL, "D24S8: the image is larger than the layer stride");
+      return refuse(EINVAL, "ZLS: render rectangle outside the screen or the image");
+   if ((uint64_t)pixels * bytes_px * MAX2((uint64_t)1 << height_log, (uint64_t)ymax + 1) > stride)
+      return refuse(EINVAL, "ZLS: the plane is larger than the layer stride");
    return 0;
 }
 
@@ -203,7 +257,8 @@ static int check_geom_job(const struct drm_pvr_job *job)
    return 0;
 }
 
-static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk)
+static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
+                          bool has_zls_formats_quirk)
 {
    const struct hwrt_entry *rt = hwrt_lookup(job->hwrt.set_handle);
    const uint8_t *s = (const uint8_t *)(uintptr_t)job->cmd_stream;
@@ -252,14 +307,14 @@ static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk)
 
    if (d24s8) {
       const uint32_t screen_max = ((rt->height - 1) << 16) | (rt->width - 1);
-      int err = validate_d24s8(s, words, screen_max);
+      int err = validate_zls(s, words, screen_max, has_zls_formats_quirk);
       if (err)
          return err;
    } else if (rd64(s, OFF_ZLSCTL) || rd64(s, OFF_ZLS_BASE) || rd64(s, OFF_SLS_BASE) ||
               rd32(s, OFF_ZLS_STRIDE) || rd32(s, OFF_SLS_STRIDE)) {
       return refuse(EOPNOTSUPP, "depth/stencil load or store without the D24S8 extension");
-   } else if (rd32(s, OFF_BGOBJVALS) != LAGUNA_BGOBJVALS_TAG) {
-      return refuse(EOPNOTSUPP, "background values other than the tag enable without the D24S8 extension (a stencil clear value)");
+   } else if ((rd32(s, OFF_BGOBJVALS) & ~BITFIELD_MASK(8)) != LAGUNA_BGOBJVALS_TAG) {
+      return refuse(EOPNOTSUPP, "background values other than the tag enable and a stencil byte without the extension");
    }
 
    const uint64_t bg0 = rd64(s, OFF_PDS_BGND), pr0 = rd64(s, OFF_PDS_PR_BGND);
@@ -282,13 +337,14 @@ static int check_frag_job(const struct drm_pvr_job *job, bool has_d24s8_quirk)
    return 0;
 }
 
-int pvr_laguna_check_job(const struct drm_pvr_job *job, bool has_d24s8_quirk)
+int pvr_laguna_check_job(const struct drm_pvr_job *job, bool has_d24s8_quirk,
+                         bool has_zls_formats_quirk)
 {
    switch (job->type) {
    case DRM_PVR_JOB_TYPE_GEOMETRY:
       return check_geom_job(job);
    case DRM_PVR_JOB_TYPE_FRAGMENT:
-      return check_frag_job(job, has_d24s8_quirk);
+      return check_frag_job(job, has_d24s8_quirk, has_zls_formats_quirk);
    default:
       return 0;
    }
