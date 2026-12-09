@@ -736,6 +736,39 @@ void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx);
 
 struct pvr_image;
 struct pvr_volcanic_pbe_info;
+struct pvr_winsys_heap;
+
+/* Command buffer uploads, retained until the command buffer is reset. */
+void *pvr_volcanic_cmd_upload_in_heap(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                      struct pvr_winsys_heap *heap,
+                                      size_t size,
+                                      uint32_t alignment,
+                                      const void *init_data,
+                                      pvr_dev_addr_t *addr_out);
+void *pvr_volcanic_cmd_upload(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                              size_t size,
+                              uint32_t alignment,
+                              const void *init_data,
+                              pvr_dev_addr_t *addr_out);
+bool pvr_volcanic_tex_state_index(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                  const struct pvr_winsys_heap *heap,
+                                  pvr_dev_addr_t addr,
+                                  uint32_t extra_slots,
+                                  uint32_t *index_out);
+
+/* End-of-tile USC: emit the tile through the PBE, once per emit with the
+ * given state words.
+ */
+uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[3],
+                                           unsigned emits,
+                                           uint32_t out[static 32]);
+/* Pixel USC: fetch the texel at the pixel position (or, with per_sample,
+ * each sample) from the image state named by shared register 0 and write
+ * it to the pixel output.
+ */
+uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
+                                          bool per_sample,
+                                          uint32_t out[static 32]);
 
 void pvr_volcanic_pbe_info_for_image(const struct pvr_image *img,
                                      VkFormat format,
