@@ -429,6 +429,9 @@ struct pvr_winsys_ops {
                        pvr_dev_addr_t *dev_addr_out);
    void (*vma_unmap)(struct pvr_winsys_vma *vma);
 
+   /* Optional, diagnostics: the kernel VM context handle of this winsys. */
+   uint32_t (*diag_vm_context)(struct pvr_winsys *ws);
+
    VkResult (*free_list_create)(
       struct pvr_winsys *ws,
       struct pvr_winsys_vma *free_list_vma,

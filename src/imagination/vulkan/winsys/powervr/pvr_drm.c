@@ -561,6 +561,11 @@ static void pvr_drm_winsys_get_heaps_info(struct pvr_winsys *ws,
       heaps->texture_state_heap = NULL;
 }
 
+static uint32_t pvr_drm_winsys_diag_vm_context(struct pvr_winsys *ws)
+{
+   return to_pvr_drm_winsys(ws)->vm_context;
+}
+
 static const struct pvr_winsys_ops drm_winsys_ops = {
    .destroy = pvr_drm_winsys_destroy,
    .device_info_init = pvr_drm_winsys_device_info_init,
@@ -576,6 +581,7 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .heap_free = pvr_drm_winsys_heap_free,
    .vma_map = pvr_drm_winsys_vma_map,
    .vma_unmap = pvr_drm_winsys_vma_unmap,
+   .diag_vm_context = pvr_drm_winsys_diag_vm_context,
    .free_list_create = pvr_drm_winsys_free_list_create,
    .free_list_destroy = pvr_drm_winsys_free_list_destroy,
    .render_target_dataset_create = pvr_drm_render_target_dataset_create,

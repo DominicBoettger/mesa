@@ -33,12 +33,14 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "hwdef/pvr_hw_utils.h"
@@ -66,6 +68,7 @@
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "vk_device_memory.h"
 #include "vk_extensions.h"
@@ -484,6 +487,30 @@ void pvr_diag_ring_add_bo(struct pvr_device *device, uint64_t va, uint64_t size)
    simple_mtx_unlock(&device->memory_mtx);
 }
 
+/* Name a device in the diagnostics: a serial per process, with the
+ * thread that created it, its DRM fd and its kernel VM context, so the
+ * unmaps of one device can be told from another's (a compositor may run
+ * several Zink devices).
+ */
+void pvr_diag_device_created(struct pvr_device *device)
+{
+   static uint32_t count;
+   char thread[16] = "";
+
+   device->diag_serial = p_atomic_inc_return(&count);
+   pthread_getname_np(pthread_self(), thread, sizeof(thread));
+   mesa_logw("pvr-diag: device %u created: pid %d thread %s fd %d vm %u "
+             "queues %u",
+             device->diag_serial,
+             (int)getpid(),
+             thread,
+             device->ws->render_fd,
+             device->ws->ops->diag_vm_context
+                ? device->ws->ops->diag_vm_context(device->ws)
+                : 0,
+             device->queue_count);
+}
+
 void pvr_diag_dump_unmaps(struct pvr_device *device, const char *why)
 {
    const uint32_t n = ARRAY_SIZE(device->diag_ring);
@@ -499,8 +526,9 @@ void pvr_diag_dump_unmaps(struct pvr_device *device, const char *why)
    }
    device->diag_dumped = true;
    const uint32_t count = MIN2(device->diag_ring_pos, n);
-   mesa_logw("pvr-diag: %s: the last %u of %u GPU unmaps (age ms, what, va, "
-             "bytes, live views, queues)",
+   mesa_logw("pvr-diag: device %u: %s: the last %u of %u GPU unmaps (age ms, "
+             "what, va, bytes, live views, queues)",
+             device->diag_serial,
              why,
              count,
              device->diag_ring_pos);
@@ -554,8 +582,9 @@ static void pvr_diag_log_unmap(struct pvr_device *device,
       return;
    device->diag_lines++;
 
-   mesa_logw("pvr-diag: %s unmaps va 0x%" PRIx64 "-0x%" PRIx64
+   mesa_logw("pvr-diag: device %u %s unmaps va 0x%" PRIx64 "-0x%" PRIx64
              " (%" PRIu64 " bytes) views=%u queues=%s",
+             device->diag_serial,
              what,
              mem->vma->dev_addr.addr,
              mem->vma->dev_addr.addr + mem->vma->size,

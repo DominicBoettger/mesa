@@ -767,6 +767,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    device->global_cmd_buffer_submit_count = 0;
    device->global_queue_present_count = 0;
+   pvr_diag_device_created(device);
 
    *pDevice = pvr_device_to_handle(device);
    return VK_SUCCESS;
@@ -813,9 +814,12 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    /* Work still queued here outlives the device: its memory is unmapped
     * below while jobs may still read it. Log it with the unmaps so far.
     */
+   mesa_logw("pvr-diag: device %u destroyed (queues %s)",
+             device->diag_serial,
+             device->diag_destroy_pending);
    if (strstr(device->diag_destroy_pending, "busy")) {
-      mesa_logw("pvr-diag: vkDestroyDevice with unfinished work (%s)",
-                device->diag_destroy_pending);
+      mesa_logw("pvr-diag: device %u: vkDestroyDevice with unfinished work",
+                device->diag_serial);
       pvr_diag_dump_unmaps(device, "vkDestroyDevice with unfinished work");
    }
    pvr_volcanic_queues_destroy(device);
