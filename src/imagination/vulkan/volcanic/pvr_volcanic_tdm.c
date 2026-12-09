@@ -1,0 +1,538 @@
+/*
+ * Copyright © 2026 Omamobile Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Volcanic transfers on the TDM (transfer data master).
+ *
+ * Stock Volcanic runs every transfer as a TDM job: the kick names a control
+ * stream and an end-of-tile program. Per transfer the stream holds a STATE
+ * object (the PBE register words and the PBE state words of the
+ * destination), one DRAW object per destination rectangle and a terminator.
+ * For every tile of a DRAW rectangle the TDM runs the object's shader-SA PDS
+ * program (DMA of the shared registers), then its pixel PDS program (kick of
+ * the pixel USC shader); at the end of the tile it runs the end-of-tile PDS
+ * and USC programs, which emit the tile through the PBE.
+ *
+ * The objects follow libsrv_um TQ_Blit, TQ_Objects and TQ_CreateEoTPrograms;
+ * the PDS and USC programs are the ones of the Volcanic render path: the
+ * pixel shader is the background load shader (texel at the pixel position),
+ * the end-of-tile shader the render pass one.
+ *
+ * Copies are raw: source and destination use the unsigned integer format of
+ * the texel size, so no format conversion or swizzle applies, and the PBE
+ * writes linear and twiddled destinations alike. Transfers the TDM path does
+ * not cover keep the CPU path of pvr_volcanic_transfer.c.
+ */
+
+#include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+
+#include "hwdef/pvr_hw_utils.h"
+#include "hwdef/volcanic_hw_defs.h"
+#include "pvr_buffer.h"
+#include "pvr_csb.h"
+#include "pvr_debug.h"
+#include "pvr_device.h"
+#include "pvr_formats.h"
+#include "pvr_image.h"
+#include "pvr_physical_device.h"
+#include "pvr_volcanic_csb.h"
+#include "pvr_queue.h"
+#include "pvr_volcanic_private.h"
+#include "util/u_atomic.h"
+#include "util/u_math.h"
+#include "vk_format.h"
+#include "vk_log.h"
+
+/* Control stream object headers (TQ_Objects, TQ_Fence). */
+#define PVR_TDM_STATE_HEADER 0x20000000U
+#define PVR_TDM_STATE_ONE_EMIT 0x1U
+#define PVR_TDM_STATE_ONE_STATE 0x4U
+#define PVR_TDM_STATE_64BPP 0x1000000U
+#define PVR_TDM_STATE_128BPP 0x2000000U
+#define PVR_TDM_DRAW_HEADER 0x44000000U
+#define PVR_TDM_OBJECT_LAST 0x10000000U
+#define PVR_TDM_TERMINATE 0x00000008U
+
+#define PVR_TDM_STATE_DWORDS (1U + 6U + 3U)
+#define PVR_TDM_DRAW_DWORDS 8U
+#define PVR_TDM_STREAM_DWORDS (PVR_TDM_STATE_DWORDS + PVR_TDM_DRAW_DWORDS + 1U)
+
+/* Shared registers of the pixel shader: sh0 = texture state index (image
+ * at +2 slots, sampler at +0), sh4 = LOD 0. As the render path's background
+ * load.
+ */
+#define PVR_TDM_PIXEL_SHAREDS 8U
+#define PVR_TDM_PIXEL_TEMPS 6U
+
+/* Point sampling with non-normalised coordinates, clamped; the background
+ * load's sampler.
+ */
+static const uint64_t pvr_tdm_sampler_words[2] = { 0x0112401fffffefffULL,
+                                                   0ULL };
+
+/* Size info word of a TDM PDS program (CMDTDM end of tile, DRAW w7): USC
+ * shared size in 64-byte units, PDS temps, PDS data size in 4-dword units.
+ */
+static uint32_t pvr_tdm_pds_info(uint32_t usc_shared_dwords,
+                                 uint32_t pds_temps,
+                                 uint32_t pds_data_dwords)
+{
+   return ((pds_temps & 0x3eU) << 16) |
+          (((usc_shared_dwords * 4U + 63U) >> 6) & 0x7fU) |
+          ((((pds_data_dwords + 3U) >> 2) & 0x1fU) << 27);
+}
+
+/* Unsigned integer format of a texel size: the TDM copies raw. */
+static bool pvr_tdm_raw_format(uint32_t bytes,
+                               VkFormat *vk_format_out,
+                               uint32_t *texformat_out)
+{
+   switch (bytes) {
+   case 1:
+      *vk_format_out = VK_FORMAT_R8_UINT;
+      *texformat_out = VOLCANIC_TEXSTATE_FORMAT_U8;
+      return true;
+   case 2:
+      *vk_format_out = VK_FORMAT_R16_UINT;
+      *texformat_out = VOLCANIC_TEXSTATE_FORMAT_U16;
+      return true;
+   case 4:
+      *vk_format_out = VK_FORMAT_R32_UINT;
+      *texformat_out = VOLCANIC_TEXSTATE_FORMAT_U32;
+      return true;
+   case 8:
+      *vk_format_out = VK_FORMAT_R32G32_UINT;
+      *texformat_out = VOLCANIC_TEXSTATE_FORMAT_U32U32;
+      return true;
+   case 16:
+      *vk_format_out = VK_FORMAT_R32G32B32A32_UINT;
+      *texformat_out = VOLCANIC_TEXSTATE_FORMAT_U32U32U32U32;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+pvr_tdm_track_upload(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                     VkResult result,
+                     struct pvr_suballoc_bo *bo)
+{
+   if (result != VK_SUCCESS) {
+      cmd_buffer->status = result;
+      return false;
+   }
+   list_addtail(&bo->link, &cmd_buffer->suballoc_bo_list);
+   return true;
+}
+
+static uint32_t pvr_tdm_usc_offset(const struct pvr_device *device,
+                                   const struct pvr_suballoc_bo *bo)
+{
+   return (uint32_t)(bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
+}
+
+/* End-of-tile programs: USC emit with the destination's PBE state words, and
+ * the PDS program that kicks it.
+ */
+static bool pvr_tdm_build_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                              const uint32_t pbe_state_words[3],
+                              struct pvr_volcanic_tdm_kick *kick)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   uint32_t usc_words[16];
+   const uint32_t usc_dwords =
+      pvr_volcanic_build_eot_usc_path_a(pbe_state_words, usc_words);
+
+   struct pvr_suballoc_bo *usc_bo = NULL;
+   VkResult result = pvr_gpu_upload_usc(device,
+                                        usc_words,
+                                        usc_dwords * sizeof(uint32_t),
+                                        cache_line_size,
+                                        &usc_bo);
+   if (!pvr_tdm_track_upload(cmd_buffer, result, usc_bo))
+      return false;
+
+   struct pvr_volcanic_compute_pds_prog pds = { 0 };
+   pvr_volcanic_emit_eot_pds(PVR_DEV_ADDR(pvr_tdm_usc_offset(device, usc_bo)),
+                             0U,
+                             &pds);
+
+   struct pvr_pds_upload upload = { 0 };
+   result = pvr_gpu_upload_pds(device,
+                               pds.data,
+                               pds.data_size_dw,
+                               16U,
+                               pds.code,
+                               pds.code_size_dw,
+                               16U,
+                               16U,
+                               &upload);
+   if (!pvr_tdm_track_upload(cmd_buffer, result, upload.pvr_bo))
+      return false;
+
+   /* One USC shared dword, as stock's single-emit end-of-tile program. */
+   kick->eot_pds_info = pvr_tdm_pds_info(1U, pds.temps_used, pds.data_size_dw);
+   kick->eot_pds_code_offset = upload.code_offset;
+   kick->eot_pds_data_offset = upload.data_offset;
+   return true;
+}
+
+/* Pixel programs of a DRAW object reading the source through a stride
+ * texture: words 3..7 of the object.
+ */
+static bool pvr_tdm_build_pixel(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                const uint64_t image_words[4],
+                                uint32_t bytes,
+                                uint32_t draw_words[5])
+{
+   struct pvr_device *device = cmd_buffer->device;
+   struct pvr_winsys_heap *tex_heap = device->heaps.texture_state_heap;
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+
+   /* Texture state block: sampler at +0x00, image at +0x20. */
+   uint64_t tex_block[8] = { 0 };
+   memcpy(&tex_block[0], pvr_tdm_sampler_words, sizeof(pvr_tdm_sampler_words));
+   memcpy(&tex_block[4], image_words, 4U * sizeof(uint64_t));
+
+   pvr_dev_addr_t tex_addr;
+   if (!pvr_volcanic_cmd_upload_in_heap(cmd_buffer,
+                                        tex_heap,
+                                        sizeof(tex_block),
+                                        32U,
+                                        tex_block,
+                                        &tex_addr))
+      return false;
+
+   uint32_t shareds[PVR_TDM_PIXEL_SHAREDS] = { 0 };
+   if (!pvr_volcanic_tex_state_index(cmd_buffer, tex_heap, tex_addr, 0U,
+                                     &shareds[0]))
+      return false;
+
+   pvr_dev_addr_t sh_addr;
+   if (!pvr_volcanic_cmd_upload(cmd_buffer,
+                                sizeof(shareds),
+                                16U,
+                                shareds,
+                                &sh_addr))
+      return false;
+
+   struct pvr_volcanic_compute_pds_prog sa_pds = { 0 };
+   pvr_volcanic_emit_sh_dma_pds(sh_addr, PVR_TDM_PIXEL_SHAREDS, &sa_pds);
+
+   struct pvr_pds_upload sa_upload = { 0 };
+   VkResult result = pvr_gpu_upload_pds(device,
+                                        sa_pds.data,
+                                        sa_pds.data_size_dw,
+                                        16U,
+                                        sa_pds.code,
+                                        sa_pds.code_size_dw,
+                                        16U,
+                                        16U,
+                                        &sa_upload);
+   if (!pvr_tdm_track_upload(cmd_buffer, result, sa_upload.pvr_bo))
+      return false;
+
+   uint32_t usc_words[32];
+   const uint32_t usc_dwords =
+      pvr_volcanic_build_bgnd_load_usc(bytes, true, usc_words);
+   struct pvr_suballoc_bo *usc_bo = NULL;
+   result = pvr_gpu_upload_usc(device,
+                               usc_words,
+                               usc_dwords * sizeof(uint32_t),
+                               cache_line_size,
+                               &usc_bo);
+   if (!pvr_tdm_track_upload(cmd_buffer, result, usc_bo))
+      return false;
+
+   /* Pixel kick program: DOUTU data, code at dword 8, one address. As the
+    * background program of the render path.
+    */
+   struct pvr_volcanic_compute_pds_prog pixel_pds = { 0 };
+   pvr_volcanic_emit_fragment_pds(PVR_DEV_ADDR(pvr_tdm_usc_offset(device, usc_bo)),
+                                  PVR_TDM_PIXEL_TEMPS,
+                                  false,
+                                  &pixel_pds);
+   uint32_t pixel_blob[9] = { 0 };
+   memcpy(pixel_blob, pixel_pds.data, 3U * sizeof(uint32_t));
+   pixel_blob[8] = pixel_pds.code[0];
+
+   struct pvr_pds_upload pixel_upload = { 0 };
+   result = pvr_gpu_upload_pds(device,
+                               pixel_blob,
+                               ARRAY_SIZE(pixel_blob),
+                               16U,
+                               NULL,
+                               0U,
+                               0U,
+                               16U,
+                               &pixel_upload);
+   if (!pvr_tdm_track_upload(cmd_buffer, result, pixel_upload.pvr_bo))
+      return false;
+
+   draw_words[0] = sa_upload.code_offset & ~0xfU;
+   draw_words[1] = pixel_upload.data_offset & ~0xfU;
+   draw_words[2] = 0U; /* No varyings: the mapping is 1:1. */
+   draw_words[3] = sa_upload.data_offset & ~0xfU;
+   draw_words[4] = pvr_tdm_pds_info(PVR_TDM_PIXEL_SHAREDS,
+                                    sa_pds.temps_used,
+                                    sa_pds.data_size_dw);
+   return true;
+}
+
+/* Control stream of one transfer: STATE, one DRAW over [x0, x1) x [y0, y1)
+ * of the destination, terminator.
+ */
+static bool pvr_tdm_build_stream(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                 const struct pvr_volcanic_pbe_info *pbe_info,
+                                 uint32_t bytes,
+                                 const uint32_t draw_pds_words[5],
+                                 uint32_t x0,
+                                 uint32_t y0,
+                                 uint32_t x1,
+                                 uint32_t y1,
+                                 struct pvr_volcanic_tdm_kick *kick)
+{
+   uint32_t pbe_state_words[3];
+   uint64_t pbe_reg_words[3];
+   pvr_volcanic_pack_pbe_state_words(pbe_info, pbe_state_words);
+   pvr_volcanic_pack_pbe_reg_words(pbe_info, pbe_reg_words);
+
+   uint32_t stream[PVR_TDM_STREAM_DWORDS];
+   uint32_t n = 0U;
+
+   stream[n] = PVR_TDM_STATE_HEADER | PVR_TDM_STATE_ONE_EMIT |
+               PVR_TDM_STATE_ONE_STATE;
+   if (bytes == 8U)
+      stream[n] |= PVR_TDM_STATE_64BPP;
+   else if (bytes == 16U)
+      stream[n] |= PVR_TDM_STATE_128BPP;
+   n++;
+   memcpy(&stream[n], pbe_reg_words, sizeof(pbe_reg_words));
+   n += 6U;
+   memcpy(&stream[n], pbe_state_words, sizeof(pbe_state_words));
+   n += 3U;
+
+   stream[n++] = PVR_TDM_DRAW_HEADER | PVR_TDM_OBJECT_LAST;
+   stream[n++] = ((x1 - 1U) & 0xffffU) | (x0 << 16);
+   stream[n++] = ((y1 - 1U) & 0xffffU) | (y0 << 16);
+   memcpy(&stream[n], draw_pds_words, 5U * sizeof(uint32_t));
+   n += 5U;
+
+   stream[n++] = PVR_TDM_TERMINATE;
+   assert(n == PVR_TDM_STREAM_DWORDS);
+
+   if (!pvr_volcanic_cmd_upload(cmd_buffer,
+                                sizeof(stream),
+                                16U,
+                                stream,
+                                &kick->ctrl_stream))
+      return false;
+
+   if (!pvr_tdm_build_eot(cmd_buffer, pbe_state_words, kick))
+      return false;
+
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+      fprintf(stderr,
+              "[pvr-volcanic] TDM stream 0x%" PRIx64 " eot info=%08x"
+              " code=%08x data=%08x:",
+              kick->ctrl_stream.addr,
+              kick->eot_pds_info,
+              kick->eot_pds_code_offset,
+              kick->eot_pds_data_offset);
+      for (uint32_t i = 0U; i < n; i++)
+         fprintf(stderr, " %08x", stream[i]);
+      fprintf(stderr, "\n");
+   }
+
+   return true;
+}
+
+bool pvr_volcanic_tdm_record_buffer_to_image(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_buffer *buffer,
+   const struct pvr_image *image,
+   const VkBufferImageCopy2 *region,
+   struct pvr_volcanic_tdm_kick *kick)
+{
+   const struct pvr_device *device = cmd_buffer->device;
+   const VkImageSubresourceLayers *sub = &region->imageSubresource;
+
+   if (!device->pdevice->dev_info.quirks.has_laguna_tdm ||
+       !device->heaps.texture_state_heap)
+      return false;
+
+   /* Single-plane, single-sample colour images, one 2D slice. */
+   if (sub->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || sub->layerCount != 1U ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       image->vk.image_type == VK_IMAGE_TYPE_3D ||
+       vk_format_get_plane_count(image->vk.format) != 1U ||
+       vk_format_is_compressed(image->vk.format) ||
+       vk_format_is_depth_or_stencil(image->vk.format) ||
+       region->imageOffset.z != 0 || region->imageExtent.depth != 1U ||
+       region->imageExtent.width == 0U || region->imageExtent.height == 0U)
+      return false;
+
+   const uint32_t bytes = vk_format_get_blocksize(image->vk.format);
+   VkFormat raw_format;
+   uint32_t texformat;
+   if (!pvr_tdm_raw_format(bytes, &raw_format, &texformat))
+      return false;
+
+   const uint32_t level = sub->mipLevel;
+   const VkExtent3D level_extent = {
+      .width = u_minify(image->vk.extent.width, level),
+      .height = u_minify(image->vk.extent.height, level),
+      .depth = 1U,
+   };
+   const uint32_t x0 = region->imageOffset.x;
+   const uint32_t y0 = region->imageOffset.y;
+   const uint32_t x1 = x0 + region->imageExtent.width;
+   const uint32_t y1 = y0 + region->imageExtent.height;
+   if (region->imageOffset.x < 0 || region->imageOffset.y < 0 ||
+       x1 > level_extent.width || y1 > level_extent.height ||
+       x1 > 0x10000U || y1 > 0x10000U)
+      return false;
+
+   /* Source: the buffer as a stride texture whose texel (x, y) is the
+    * region's texel at the destination pixel (x, y), so the pixel shader
+    * fetches at the pixel position.
+    */
+   const uint64_t row_texels =
+      region->bufferRowLength ? region->bufferRowLength
+                              : region->imageExtent.width;
+   const uint64_t layer_offset = region->bufferOffset;
+   const uint64_t origin_bytes = ((uint64_t)y0 * row_texels + x0) * bytes;
+   const uint64_t last_byte =
+      layer_offset +
+      (((uint64_t)region->imageExtent.height - 1U) * row_texels +
+       region->imageExtent.width) * bytes;
+   if (row_texels > 0x8000U || x1 > 0x8000U || y1 > 0x8000U ||
+       last_byte > buffer->vk.size ||
+       buffer->dev_addr.addr + layer_offset < origin_bytes)
+      return false;
+
+   const pvr_dev_addr_t tex_addr =
+      PVR_DEV_ADDR(buffer->dev_addr.addr + layer_offset - origin_bytes);
+   /* Texel-aligned base, as for any stride texture. */
+   if (tex_addr.addr % MIN2(bytes, 16U))
+      return false;
+
+   struct pvr_volcanic_tex_image_info tex_info = {
+      .width = x1,
+      .height = y1,
+      .depth = 1U,
+      .stride = (uint32_t)row_texels,
+      .texformat = texformat,
+      .num_mip_levels = 1U,
+      .baselevel = 0U,
+      .mipmaps_present = false,
+      .has_swizzle = false,
+      .texaddr = tex_addr,
+   };
+   uint64_t image_words[4];
+   pvr_volcanic_pack_tex_stride_image_words(&tex_info, image_words);
+
+   /* Destination: the subresource through the PBE, clipped to the region. */
+   struct pvr_volcanic_pbe_info pbe_info = { 0 };
+   pvr_volcanic_pbe_info_for_image(image,
+                                   raw_format,
+                                   VK_IMAGE_ASPECT_COLOR_BIT,
+                                   level,
+                                   sub->baseArrayLayer,
+                                   level_extent,
+                                   x0,
+                                   y0,
+                                   x1,
+                                   y1,
+                                   &pbe_info);
+
+   uint32_t draw_pds_words[5];
+   if (!pvr_tdm_build_pixel(cmd_buffer, image_words, bytes, draw_pds_words))
+      return false;
+
+   return pvr_tdm_build_stream(cmd_buffer,
+                               &pbe_info,
+                               bytes,
+                               draw_pds_words,
+                               x0,
+                               y0,
+                               x1,
+                               y1,
+                               kick);
+}
+
+VkResult pvr_volcanic_tdm_submit(struct pvr_device *device,
+                                 struct pvr_queue *queue,
+                                 const struct pvr_volcanic_tdm_kick *kick)
+{
+   struct pvr_volcanic_transfer_ctx *ctx =
+      (struct pvr_volcanic_transfer_ctx *)queue->transfer_ctx;
+   struct pvr_winsys_transfer_submit_info submit_info = { 0 };
+   struct vk_sync *signal_sync = NULL;
+   VkResult result;
+
+   if (!ctx || !ctx->tdm_ctx_store_bo)
+      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   const struct pvr_volcanic_kmd_transfer_tdm_stream_info kmd_info = {
+      .ctx_store_base = ctx->tdm_ctx_store_bo->vma->dev_addr,
+      .ctrl_stream_base = kick->ctrl_stream,
+      .eot_pds_info = kick->eot_pds_info,
+      .eot_pds_code_offset = kick->eot_pds_code_offset,
+      .eot_pds_data_offset = kick->eot_pds_data_offset,
+   };
+
+   submit_info.frame_num = device->global_queue_present_count;
+   submit_info.job_num =
+      p_atomic_fetch_add(&device->global_cmd_buffer_submit_count, 1);
+   submit_info.wait = queue->volcanic_wait_sync;
+   submit_info.cmd_count = 1U;
+   submit_info.cmds[0].fw_stream_len = pvr_volcanic_pack_kmd_transfer_tdm_stream(
+      &kmd_info,
+      submit_info.cmds[0].fw_stream,
+      sizeof(submit_info.cmds[0].fw_stream));
+   /* The context store buffer holds one core's state. */
+   submit_info.cmds[0].flags.use_single_core = true;
+
+   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+      const uint32_t *fw = (const uint32_t *)submit_info.cmds[0].fw_stream;
+      fprintf(stderr, "[pvr-volcanic] TDM submit job=%u fw_stream:",
+              submit_info.job_num);
+      for (uint32_t i = 0U; i < submit_info.cmds[0].fw_stream_len / 4U; i++)
+         fprintf(stderr, " %08x", fw[i]);
+      fprintf(stderr, "\n");
+   }
+
+   result = vk_sync_create(&device->vk,
+                           &device->pdevice->ws->syncobj_type,
+                           0U,
+                           0UL,
+                           &signal_sync);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = device->ws->ops->transfer_submit(ctx->ws_ctx,
+                                             &submit_info,
+                                             &device->pdevice->dev_info,
+                                             signal_sync);
+   if (result != VK_SUCCESS) {
+      vk_sync_destroy(&device->vk, signal_sync);
+      return result;
+   }
+
+   if (queue->volcanic_wait_sync)
+      vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
+   queue->volcanic_wait_sync = signal_sync;
+
+   return VK_SUCCESS;
+}
