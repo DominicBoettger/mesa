@@ -112,6 +112,53 @@ static unsigned pvr_descriptor_size(VkDescriptorType type)
    }
 }
 
+/* Fills vk.blake3, which the common pipeline code and the pipeline cache
+ * keys rely on to tell layouts apart. Hashes everything shader compilation
+ * may depend on: the per-binding type, flags, count, stages and placement,
+ * and the YCbCr conversions of immutable samplers.
+ */
+static void
+pvr_descriptor_set_layout_hash(struct pvr_descriptor_set_layout *layout)
+{
+   struct mesa_blake3 ctx;
+
+   _mesa_blake3_init(&ctx);
+
+#define HASH(x) _mesa_blake3_update(&ctx, &(x), sizeof(x))
+   HASH(layout->flags);
+   HASH(layout->descriptor_count);
+   HASH(layout->dynamic_buffer_count);
+   HASH(layout->binding_count);
+   HASH(layout->stage_flags);
+   HASH(layout->size);
+
+   for (uint32_t b = 0; b < layout->binding_count; b++) {
+      const struct pvr_descriptor_set_layout_binding *binding =
+         &layout->bindings[b];
+
+      HASH(binding->type);
+      HASH(binding->flags);
+      HASH(binding->stage_flags);
+      HASH(binding->descriptor_count);
+      HASH(binding->immutable_sampler_count);
+      HASH(binding->offset);
+      HASH(binding->dynamic_buffer_idx);
+      HASH(binding->stride);
+
+      for (uint32_t s = 0; s < binding->immutable_sampler_count; s++) {
+         const struct pvr_sampler *sampler = binding->immutable_samplers[s];
+         const bool has_ycbcr = sampler->vk.ycbcr_conversion != NULL;
+
+         HASH(has_ycbcr);
+         if (has_ycbcr)
+            HASH(sampler->vk.ycbcr_conversion->state);
+      }
+   }
+#undef HASH
+
+   _mesa_blake3_final(&ctx, layout->vk.blake3);
+}
+
 VkResult pvr_CreateDescriptorSetLayout(
    VkDevice _device,
    const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
@@ -223,6 +270,8 @@ VkResult pvr_CreateDescriptorSetLayout(
    assert(dynamic_buffer_count == dynamic_buffer_idx);
 
    vk_destroy_sorted_bindings(&device->vk, pAllocator, sorted);
+
+   pvr_descriptor_set_layout_hash(layout);
 
    *pSetLayout = pvr_descriptor_set_layout_to_handle(layout);
 
