@@ -5,6 +5,7 @@
  */
 
 #include "pvr_formats.h"
+#include "pvr_device_info.h"
 
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_csb.h"
@@ -178,4 +179,48 @@ uint32_t PVR_PER_ARCH(get_tex_format)(VkFormat vk_format)
    }
 
    return VOLCANIC_TEXSTATE_FORMAT_INVALID;
+}
+
+/* Formats the PBE may resolve at the end of tile by averaging the samples.
+ * As stock (IsSurfacePBEDownscalable) and Rogue: never integer formats
+ * (Vulkan resolves them by picking one sample), never 32-bit or 16-bit
+ * integer-sized channels; F16 only where the PBE filters F16.
+ */
+bool PVR_PER_ARCH(format_is_pbe_downscalable)(
+   const struct pvr_device_info *dev_info,
+   VkFormat vk_format)
+{
+   if (vk_format_is_int(vk_format))
+      return false;
+
+   switch (PVR_PER_ARCH(get_pbe_packmode)(vk_format)) {
+   default:
+      return true;
+   case VOLCANIC_PBESTATE_PACKMODE_F16:
+   case VOLCANIC_PBESTATE_PACKMODE_F16F16:
+   case VOLCANIC_PBESTATE_PACKMODE_F16F16F16:
+   case VOLCANIC_PBESTATE_PACKMODE_F16F16F16F16:
+      return PVR_HAS_FEATURE(dev_info, pbe_filterable_f16);
+   case VOLCANIC_PBESTATE_PACKMODE_U16U16U16U16:
+   case VOLCANIC_PBESTATE_PACKMODE_S16S16S16S16:
+   case VOLCANIC_PBESTATE_PACKMODE_U32U32U32U32:
+   case VOLCANIC_PBESTATE_PACKMODE_S32S32S32S32:
+   case VOLCANIC_PBESTATE_PACKMODE_F32F32F32F32:
+   case VOLCANIC_PBESTATE_PACKMODE_U16U16U16:
+   case VOLCANIC_PBESTATE_PACKMODE_S16S16S16:
+   case VOLCANIC_PBESTATE_PACKMODE_U32U32U32:
+   case VOLCANIC_PBESTATE_PACKMODE_S32S32S32:
+   case VOLCANIC_PBESTATE_PACKMODE_F32F32F32:
+   case VOLCANIC_PBESTATE_PACKMODE_U16U16:
+   case VOLCANIC_PBESTATE_PACKMODE_S16S16:
+   case VOLCANIC_PBESTATE_PACKMODE_U32U32:
+   case VOLCANIC_PBESTATE_PACKMODE_S32S32:
+   case VOLCANIC_PBESTATE_PACKMODE_F32F32:
+   case VOLCANIC_PBESTATE_PACKMODE_U16:
+   case VOLCANIC_PBESTATE_PACKMODE_S16:
+   case VOLCANIC_PBESTATE_PACKMODE_U32:
+   case VOLCANIC_PBESTATE_PACKMODE_S32:
+   case VOLCANIC_PBESTATE_PACKMODE_F32:
+      return false;
+   }
 }

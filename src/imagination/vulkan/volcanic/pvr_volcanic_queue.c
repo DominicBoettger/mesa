@@ -902,6 +902,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    memcpy(frag_info.pbe_word[0],
           sub_cmd->pbe_reg_words,
           sizeof(sub_cmd->pbe_reg_words));
+   memcpy(frag_info.pbe_word[1],
+          sub_cmd->resolve_pbe_reg_words,
+          sizeof(sub_cmd->resolve_pbe_reg_words));
    memcpy(frag_info.pds_bgnd, sub_cmd->pds_bgnd, sizeof(sub_cmd->pds_bgnd));
    memcpy(frag_info.pds_pr_bgnd,
           dev_info->quirks.has_laguna_geom_shared_regs ? sub_cmd->spm_bgnd : sub_cmd->pds_bgnd,
@@ -955,6 +958,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       memcpy(pr_info.pbe_word[0],
              sub_cmd->pr_pbe_reg_words,
              sizeof(sub_cmd->pr_pbe_reg_words));
+      /* The partial render stores the samples; only the last job resolves. */
+      memset(pr_info.pbe_word[1], 0, sizeof(pr_info.pbe_word[1]));
       pr_info.event_pixel_pds_data = sub_cmd->pr_eot_pds_data_offset;
       pr_stream_len = pvr_volcanic_pack_kmd_frag_stream(dev_info,
                                                         &pr_info,

@@ -294,6 +294,8 @@ struct pvr_volcanic_subpass {
    bool ds_multiview_or_resolve;
    uint32_t color_attachment_count;
    uint32_t color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   /* Resolve attachment of colour attachment 0, VK_ATTACHMENT_UNUSED if none. */
+   uint32_t color_resolve_attachment;
    uint32_t depth_stencil_attachment;
 };
 
@@ -529,6 +531,11 @@ struct pvr_volcanic_sub_cmd {
    uint32_t color_clear_mask;
    uint32_t color_load_mask;
    uint32_t color_store_mask;
+   /* Colour attachment 0 resolves into this view at the end of tile: the
+    * PBE writes the average of the samples (downscale), as stock does for
+    * VK_RESOLVE_MODE_AVERAGE when the format allows it.
+    */
+   const struct pvr_image_view *color_resolve_view;
    bool depth_clear;
    bool stencil_clear;
    uint8_t stencil_clear_value;
@@ -545,6 +552,10 @@ struct pvr_volcanic_sub_cmd {
    uint32_t isp_xtp_pipe_enable;
    uint32_t pbe_state_words[3];
    uint64_t pbe_reg_words[3];
+   /* PBE words of the resolve emit (colour attachment 1's slot), zero
+    * without one.
+    */
+   uint64_t resolve_pbe_reg_words[3];
    uint64_t pds_bgnd[3];
    uint64_t spm_bgnd[3];
    bool spm_color_store;
@@ -558,7 +569,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t pr_eot_pds_data_offset;
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
-   uint32_t eot_usc_words[16];
+   uint32_t eot_usc_words[32];
    uint32_t eot_usc_dwords;
    uint32_t bgnd_usc_words[32];
    uint32_t bgnd_usc_dwords;
