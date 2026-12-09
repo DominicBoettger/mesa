@@ -437,6 +437,10 @@ enum pco_volcanic_dma_op {
    PCO_VOLCANIC_DMA_ATOM32 = 6,
    PCO_VOLCANIC_DMA_ATOM64 = 7,
    PCO_VOLCANIC_DMA_IDF = 8,
+   /* Store of packed data to a texel address computed by ISA_TAP. Op 9 is
+    * the shipping compiler's tiled store, which is not used here.
+    */
+   PCO_VOLCANIC_DMA_ST_TEXEL = 10,
 };
 
 enum pco_volcanic_dma_atomop {

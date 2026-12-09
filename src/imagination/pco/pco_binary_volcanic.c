@@ -1617,7 +1617,8 @@ static const struct vslot_range dma_aux_ranges[] = {
 unsigned pco_volcanic_encode_dma(const struct pco_volcanic_dma *in,
                                  uint32_t out[4])
 {
-   if (in->op > PCO_VOLCANIC_DMA_IDF || in->atomop > PCO_VOLCANIC_ATOM_XOR ||
+   if ((in->op > PCO_VOLCANIC_DMA_IDF && in->op != PCO_VOLCANIC_DMA_ST_TEXEL) ||
+       in->atomop > PCO_VOLCANIC_ATOM_XOR ||
        in->sf > 5 || in->persist > 3 || in->fence_wait > 3 || in->fence_set > 7)
       return 0;
 
@@ -3446,10 +3447,15 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
       ? DIV_ROUND_UP(d.burst_bytes.index, 4U) : 512U;
    const unsigned elems = d.elem_count.bank == PCO_VOLCANIC_BANK_IMM
       ? MAX2(d.elem_count.index, 1) : 256;
-   const bool store = d.op == PCO_VOLCANIC_DMA_ST;
+   const bool texel = d.op == PCO_VOLCANIC_DMA_ST_TEXEL;
+   const bool store = d.op == PCO_VOLCANIC_DMA_ST || texel;
    const bool atomic = d.op == PCO_VOLCANIC_DMA_ATOM32 || d.op == PCO_VOLCANIC_DMA_ATOM64;
+   /* A texel store reads the packed texel, at most four registers; its
+    * element count is NONE, which the generic size would read as 256.
+    */
+   const unsigned data_regs = texel ? 4U : burst * elems;
    const struct vwf_access access = {
-      .src = { { d.data, burst * elems }, VWF_REG(d.index), { d.addr_base, 2 },
+      .src = { { d.data, data_regs }, VWF_REG(d.index), { d.addr_base, 2 },
                VWF_REG(d.addr_off), VWF_REG(d.stride_src), VWF_REG(d.burst_bytes),
                VWF_REG(d.elem_count), VWF_REG(d.aux_state) },
       .dst = { { d.dst, atomic ? 1 + (d.op == PCO_VOLCANIC_DMA_ATOM64) : burst * elems } },
