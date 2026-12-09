@@ -340,6 +340,12 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
       smp_flags.array = true;
    }
 
+   /* Emit the PCF reference value (if present). */
+   if (params->pcf_ref) {
+      comps[count++] = params->pcf_ref;
+      smp_flags.pcf = true;
+   }
+
    /* Emit LOD (if present). */
    bool lod_present = false;
    assert(!!params->lod_ddx == !!params->lod_ddy);
@@ -799,8 +805,16 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    if (BITSET_TEST(tex_src_set, nir_tex_src_comparator)) {
       comparator = tex_srcs[nir_tex_src_comparator];
 
-      if (proj)
+      if (is_volcanic(dev_info)) {
+         /* Volcanic compares in the texture unit (PCF), as the stock
+          * compiler does: the reference value goes into the sample data
+          * unchanged, the projector divides it in hardware, and the
+          * compare op comes from the sampler state.
+          */
+         params.pcf_ref = comparator;
+      } else if (proj) {
          comparator = nir_fdiv(b, comparator, proj);
+      }
 
       BITSET_CLEAR(tex_src_set, nir_tex_src_comparator);
    }
@@ -844,7 +858,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    nir_intrinsic_set_access(smp, (enum gl_access_qualifier)tex->backend_flags);
 
-   if (tex->is_shadow) {
+   if (tex->is_shadow && !is_volcanic(dev_info)) {
       nir_def *compare_op =
          nir_load_smp_meta_pco(b,
                                1,
