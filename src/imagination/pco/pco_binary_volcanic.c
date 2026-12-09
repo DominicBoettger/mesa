@@ -2055,7 +2055,7 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
    vbit_set(w, 1, 30, in->fcnorm ? 1U : 0U);
    vbit_set(w, 1, 27, in->int_coords ? 1U : 0U);
    vbit_set(w, 2, 25, in->nncoords ? 1U : 0U);
-   vbit_set(w, 2, 14, in->proj ? 1U : 0U);
+   vbit_set(w, 2, 14, in->array ? 1U : 0U);
    vbit_set(w, 2, 12, in->pplod ? 1U : 0U);
    vbits_put(w, smp_img_bits, 9, im);
    vbits_put(w, smp_smp_bits, 9, sm);
@@ -2097,7 +2097,7 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    out->fcnorm = vbit_get(w, 1, 30) != 0;
    out->int_coords = vbit_get(w, 1, 27) != 0;
    out->nncoords = vbit_get(w, 2, 25) != 0;
-   out->proj = vbit_get(w, 2, 14) != 0;
+   out->array = vbit_get(w, 2, 14) != 0;
    out->pplod = vbit_get(w, 2, 12) != 0;
    out->lod_mode = (uint8_t)((w[0] >> 24) & 3U);
    out->lod_high = vbit_get(w, 0, 24) != 0;
@@ -8943,7 +8943,16 @@ imadd64_unfolded:
       const enum pco_lod_mode pco_lod = pco_instr_get_lod_mode(instr);
       const bool int_coords = pco_instr_get_integer(instr);
       const bool nncoords = pco_instr_get_nncoords(instr);
-      const bool proj = pco_instr_get_proj(instr);
+      /* W2[14] is the array flag: the stock compiler counts an SMP's
+       * coordinates as its dimension plus that flag, so the layer is the
+       * coordinate after (u, v). There is no projector bit; projectors are
+       * lowered in NIR on Volcanic.
+       */
+      const bool array = pco_instr_get_array(instr);
+      if (pco_instr_get_proj(instr)) {
+         mesa_loge("pco-volcanic: SMP with a projector is not encodable");
+         return false;
+      }
       const bool fcnorm = pco_instr_get_fcnorm(instr);
       bool pplod = pco_instr_get_pplod(instr);
       uint8_t lodm = 3U;
@@ -9024,7 +9033,7 @@ imadd64_unfolded:
          .fcnorm = fcnorm,
          .int_coords = int_coords,
          .nncoords = nncoords,
-         .proj = proj,
+         .array = array,
          .pplod = pplod,
          .img_base = img,
          .smp_base = smpb,

@@ -3362,12 +3362,13 @@ static void test_volcanic_isa_roundtrip_vectors(void)
          struct pco_volcanic_smp txf_dec;
          assert(pco_volcanic_decode_smp(txf_out, 3U, &txf_dec, &dlen) &&
                 dlen == 3U && txf_dec.lodm == 1U && txf_dec.nncoords &&
-                txf_dec.pplod && !txf_dec.proj && !txf_dec.int_coords &&
+                txf_dec.pplod && !txf_dec.array && !txf_dec.int_coords &&
                 txf_dec.lod.bank == PCO_VOLCANIC_BANK_NONE);
 
+         /* W2[14] is the array flag (stock: coordinates = dim + array). */
          struct pco_volcanic_smp smp_proj = smp_in;
          smp_proj.lodm = 3U;
-         smp_proj.proj = true;
+         smp_proj.array = true;
          smp_proj.int_coords = true;
          smp_proj.lod = pco_vreg_none();
          uint32_t proj_out[4] = { 0 };
@@ -3377,7 +3378,7 @@ static void test_volcanic_isa_roundtrip_vectors(void)
                 ((proj_out[2] >> 12) & 1U) == 0U);
          struct pco_volcanic_smp proj_dec;
          assert(pco_volcanic_decode_smp(proj_out, 3U, &proj_dec, &dlen) &&
-                dlen == 3U && proj_dec.int_coords && proj_dec.proj &&
+                dlen == 3U && proj_dec.int_coords && proj_dec.array &&
                 !proj_dec.pplod);
 
          /* Hardware-invalid TEMP lod must fail closed in encoder. */
