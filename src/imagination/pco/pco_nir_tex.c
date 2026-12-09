@@ -605,13 +605,18 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
       return lower_tex_query_basic(b, tex, tex_state, tex_meta, data, dev_info);
 
+   /* Rogue gathers with a sampler state of its own that follows the
+    * sampler's. Volcanic samples by heap index and gathers with the
+    * sampler's own state, as the stock compiler does.
+    */
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
                              ROGUE_NUM_TEXSTATE_DWORDS,
                              smp_elem,
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
-                             .flags = tex->op == nir_texop_tg4);
+                             .flags = tex->op == nir_texop_tg4 &&
+                                      !is_volcanic(dev_info));
 
    params.tex_state = tex_state;
    params.smp_state = smp_state;
