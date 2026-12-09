@@ -1781,6 +1781,266 @@ static VkResult pvr_volcanic_upload_compute_pds(
    return VK_SUCCESS;
 }
 
+/* Sets a compute pipeline up from its USC binary and the final shader data,
+ * whether just compiled or from the pipeline cache. The CDM bisect modes
+ * replace the binary here, after the cache.
+ */
+static VkResult pvr_volcanic_compute_finish(struct pvr_device *device,
+                                            const VkAllocationCallbacks *pAllocator,
+                                            struct pvr_volcanic_pipeline *pipeline,
+                                            const void *binary,
+                                            uint32_t binary_size,
+                                            const pco_data *cs_data)
+{
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   VkResult result;
+
+   const enum pvr_volcanic_cdm_bisect_mode bisect =
+      device->volcanic.cdm_bisect;
+   const bool use_nop_usc =
+      (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC_T6);
+   const bool use_min_dma_st =
+      (bisect == PVR_VOLCANIC_CDM_BISECT_MIN_DMA_ST);
+   const bool use_dump_probe =
+      (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI0 ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI1 ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI2 ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI3 ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CF0 ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CF1 ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_SH0 ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CS0);
+   static const uint32_t volcanic_ctrl_end_usc[1] = { 0x8000031cU };
+   uint32_t min_dma_st_usc[16];
+   unsigned min_dma_st_bytes = 0U;
+   if (use_min_dma_st || use_dump_probe) {
+      /* Minimal 4-instruction (10-11 dword = 40-44 B, temps=3) clean-room
+       * SSBO store shader v3 (min_dma_st) and ultra-minimal single-reg
+       * dump_* probes (100% bit-identical r1=sr14*4, DMA.ST, CTRL.END):
+       *   1. INT.MUL  r1 = sr14 * sc61(4)
+       *   2. r2 = sr14 + 1 (min_dma_st)
+       *        OR vi0/vi1/vi2/vi3 + sc0 (dump_vi0/vi1/vi2/vi3)
+       *        OR MOV cf0/cf1/sh0/cs0 (sf=4 W0) + CTRL.NOP fw=1 (dump_cf0/cf1/sh0/cs0)
+       *   3. DMA.ST   *(uint32_t *)(sh0:sh1 + r1) = r2 (4B, SF=4, fset=0, bypass+coh)
+       *   4. CTRL.END fence_wait=1 (0x8000071c)
+       */
+      unsigned off = 0U;
+      struct pco_volcanic_int imul = {
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .pred_out_en = false,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 61), /* 4 */
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      };
+      off += pco_volcanic_encode_int(&imul, min_dma_st_usc + off);
+
+      if (use_min_dma_st ||
+          bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI0 ||
+          bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI1 ||
+          bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI2 ||
+          bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI3) {
+         struct pco_volcanic_reg s0 =
+            pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM);
+         uint16_t sc_idx = 33U; /* 1 for min_dma_st */
+         if (!use_min_dma_st) {
+            uint16_t vi_idx =
+               (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI0) ? 0U :
+               (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI1) ? 1U :
+               (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI2) ? 2U : 3U;
+            s0 = pco_vreg(PCO_VOLCANIC_BANK_VI, vi_idx);
+            sc_idx = 0U; /* + 0 */
+         }
+         struct pco_volcanic_int iadd = {
+            .op = PCO_VOLCANIC_INT_TEST_NONE,
+            .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+            .cc = PCO_VOLCANIC_CC_ALWAYS,
+            .sf = PCO_VOLCANIC_SF_NONE,
+            .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+            .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+            .dest_mask = true,
+            .pred_out_en = false,
+            .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
+            .dst1 = pco_vreg_none(),
+            .src0 = s0,
+            .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, sc_idx),
+            .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+            .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+            .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+            .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+            .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
+            .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         };
+         off += pco_volcanic_encode_int(&iadd, min_dma_st_usc + off);
+      } else {
+         struct pco_volcanic_reg mov_src =
+            (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CF0) ? pco_vreg(PCO_VOLCANIC_BANK_CF, 0) :
+            (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CF1) ? pco_vreg(PCO_VOLCANIC_BANK_CF, 1) :
+            (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_SH0) ? pco_vreg(PCO_VOLCANIC_BANK_SH, 0) :
+                                                           pco_vreg(PCO_VOLCANIC_BANK_CS, 0);
+         struct pco_volcanic_mov mv = {
+            .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
+            .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+            .sf = 4U, /* Wait-Fence W0 */
+            .fence_set = 0U,
+            .fence_wait = 0U,
+            .elem_size = 0U,
+            .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
+            .src = mov_src,
+            .bst_len = pco_vreg_none(),
+            .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+            .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+            .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         };
+         off += pco_volcanic_encode_mov(&mv, min_dma_st_usc + off);
+
+         const struct pco_volcanic_ctrl nop_w1 = {
+            .op = PCO_VOLCANIC_CTRL_NOP,
+            .fence_wait = 1U,
+         };
+         off += pco_volcanic_encode_ctrl(&nop_w1, min_dma_st_usc + off);
+      }
+
+      struct pco_volcanic_dma st = {
+         .op = PCO_VOLCANIC_DMA_ST,
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = 4U, /* SF_SET(0): Wait-Fence 0 */
+         .fence_set = 0U,
+         .fence_wait = 0U,
+         .cache_bypass = true,
+         .cache_coherent = true,
+         .data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
+         .index = pco_vreg_none(),
+         .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0),
+         .addr_off = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
+         .dst = pco_vreg_none(),
+         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4),
+         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .aux_state = pco_vreg_none(),
+      };
+      off += pco_volcanic_encode_dma(&st, min_dma_st_usc + off);
+
+      struct pco_volcanic_ctrl end = {
+         .op = PCO_VOLCANIC_CTRL_END,
+         .fence_wait = 1U, /* wait on Wait-Fence 0 */
+      };
+      off += pco_volcanic_encode_ctrl(&end, min_dma_st_usc + off);
+      assert(off <= ARRAY_SIZE(min_dma_st_usc));
+      min_dma_st_bytes = off * sizeof(uint32_t);
+   }
+   const unsigned bin_size = use_nop_usc                      ? sizeof(volcanic_ctrl_end_usc) :
+                             (use_min_dma_st || use_dump_probe) ? min_dma_st_bytes :
+                                                                  binary_size;
+   const void *bin_data = use_nop_usc                      ? (const void *)volcanic_ctrl_end_usc :
+                          (use_min_dma_st || use_dump_probe) ? (const void *)min_dma_st_usc :
+                                                               binary;
+
+   pipeline->compute.usc_temps =
+      (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC ||
+       bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
+         ? 0U
+         : (use_min_dma_st || use_dump_probe) ? 3U
+                                              : cs_data->common.temps;
+   const uint32_t min_vtxins = device->volcanic.min_vtxins;
+   const bool has_wgid =
+      cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U;
+   const uint32_t base_vtxins =
+      MAX2(cs_data->common.vtxins, has_wgid ? 4U : 0U);
+   pipeline->compute.usc_vtxins =
+      (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
+         ? 0U
+         : MAX2(base_vtxins, min_vtxins);
+   pipeline->compute.usc_coeffs =
+      (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
+         ? 0U
+         : cs_data->common.coeffs;
+   pipeline->compute.has_workgroup_id =
+      (bisect != PVR_VOLCANIC_CDM_BISECT_NOP_PDS) && has_wgid;
+   pipeline->compute.global_shmem = cs_data->cs.global_shmem;
+   pipeline->compute.global_shmem_sh_start =
+      cs_data->cs.global_shmem ? cs_data->cs.shmem.start : 0U;
+   pipeline->compute.uses_barriers = cs_data->common.uses.barriers;
+   pipeline->compute.scratch_info = cs_data->common.scratch_info;
+   pipeline->compute.scratch_size = cs_data->common.scratch;
+   pipeline->compute.point_sampler = cs_data->common.point_sampler;
+   pipeline->compute.push_consts_range = cs_data->common.push_consts.range;
+   pipeline->compute.num_workgroups_range =
+      cs_data->common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS];
+   pipeline->compute.const_pool_count =
+      MIN2(cs_data->common.const_pool_count, PCO_VOLCANIC_MAX_CONST_POOL);
+   pipeline->compute.const_pool_sh_start =
+      cs_data->common.const_pool_sh_start;
+   if (pipeline->compute.const_pool_count > 0U) {
+      memcpy(pipeline->compute.const_pool,
+             cs_data->common.const_pool,
+             pipeline->compute.const_pool_count * sizeof(uint32_t));
+   }
+   pipeline->compute.usc_shareds =
+      MAX2(cs_data->common.shareds,
+           pipeline->compute.has_workgroup_id ? 8U : 0U);
+   pipeline->compute.entry_offset =
+      (use_nop_usc || use_min_dma_st || use_dump_probe)
+         ? 0U
+         : cs_data->common.entry_offset;
+
+   for (unsigned s = 0; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      if (cs_data->common.desc_sets[s].used &&
+          (cs_data->common.desc_sets[s].range.count ||
+           cs_data->common.desc_sets[s].dynamic_range.count)) {
+         pipeline->compute.desc_set_used_mask |= BITFIELD_BIT(s);
+         pipeline->compute.desc_set_ranges[s] =
+            cs_data->common.desc_sets[s].range;
+         pipeline->compute.dynamic_desc_set_ranges[s] =
+            cs_data->common.desc_sets[s].dynamic_range;
+      }
+   }
+
+   if (!bin_size || !bin_data)
+      return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+   result = pvr_gpu_upload_usc(device,
+                               bin_data,
+                               bin_size,
+                               cache_line_size,
+                               &pipeline->compute.shader_bo);
+   if (result == VK_SUCCESS) {
+      result = pvr_volcanic_upload_compute_pds(device,
+                                               pipeline,
+                                               cs_data,
+                                               pAllocator);
+   }
+   if (result != VK_SUCCESS)
+      return result;
+
+   pipeline->compute.binary_copy =
+      vk_alloc2(&device->vk.alloc,
+                pAllocator,
+                bin_size,
+                8,
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!pipeline->compute.binary_copy)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   memcpy(pipeline->compute.binary_copy, bin_data, bin_size);
+   pipeline->compute.binary_size = bin_size;
+   pipeline->binary_encoded = true;
+   return VK_SUCCESS;
+}
+
 VkResult PVR_PER_ARCH(CreateComputePipelines)(
    VkDevice _device,
    VkPipelineCache pipelineCache,
@@ -1791,7 +2051,6 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-   const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
    VkResult batch_result = VK_SUCCESS;
 
    (void)pipelineCache;
@@ -1873,255 +2132,12 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          }
       }
 
-      {
-         const enum pvr_volcanic_cdm_bisect_mode bisect =
-            device->volcanic.cdm_bisect;
-         const bool use_nop_usc =
-            (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC_T6);
-         const bool use_min_dma_st =
-            (bisect == PVR_VOLCANIC_CDM_BISECT_MIN_DMA_ST);
-         const bool use_dump_probe =
-            (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI0 ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI1 ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI2 ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI3 ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CF0 ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CF1 ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_SH0 ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CS0);
-         static const uint32_t volcanic_ctrl_end_usc[1] = { 0x8000031cU };
-         uint32_t min_dma_st_usc[16];
-         unsigned min_dma_st_bytes = 0U;
-         if (use_min_dma_st || use_dump_probe) {
-            /* Minimal 4-instruction (10-11 dword = 40-44 B, temps=3) clean-room
-             * SSBO store shader v3 (min_dma_st) and ultra-minimal single-reg
-             * dump_* probes (100% bit-identical r1=sr14*4, DMA.ST, CTRL.END):
-             *   1. INT.MUL  r1 = sr14 * sc61(4)
-             *   2. r2 = sr14 + 1 (min_dma_st)
-             *        OR vi0/vi1/vi2/vi3 + sc0 (dump_vi0/vi1/vi2/vi3)
-             *        OR MOV cf0/cf1/sh0/cs0 (sf=4 W0) + CTRL.NOP fw=1 (dump_cf0/cf1/sh0/cs0)
-             *   3. DMA.ST   *(uint32_t *)(sh0:sh1 + r1) = r2 (4B, SF=4, fset=0, bypass+coh)
-             *   4. CTRL.END fence_wait=1 (0x8000071c)
-             */
-            unsigned off = 0U;
-            struct pco_volcanic_int imul = {
-               .op = PCO_VOLCANIC_INT_TEST_NONE,
-               .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-               .cc = PCO_VOLCANIC_CC_ALWAYS,
-               .sf = PCO_VOLCANIC_SF_NONE,
-               .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
-               .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-               .dest_mask = true,
-               .pred_out_en = false,
-               .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
-               .dst1 = pco_vreg_none(),
-               .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
-               .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-               .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 61), /* 4 */
-               .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-               .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-               .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
-               .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
-               .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
-            };
-            off += pco_volcanic_encode_int(&imul, min_dma_st_usc + off);
-
-            if (use_min_dma_st ||
-                bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI0 ||
-                bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI1 ||
-                bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI2 ||
-                bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI3) {
-               struct pco_volcanic_reg s0 =
-                  pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM);
-               uint16_t sc_idx = 33U; /* 1 for min_dma_st */
-               if (!use_min_dma_st) {
-                  uint16_t vi_idx =
-                     (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI0) ? 0U :
-                     (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI1) ? 1U :
-                     (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_VI2) ? 2U : 3U;
-                  s0 = pco_vreg(PCO_VOLCANIC_BANK_VI, vi_idx);
-                  sc_idx = 0U; /* + 0 */
-               }
-               struct pco_volcanic_int iadd = {
-                  .op = PCO_VOLCANIC_INT_TEST_NONE,
-                  .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-                  .cc = PCO_VOLCANIC_CC_ALWAYS,
-                  .sf = PCO_VOLCANIC_SF_NONE,
-                  .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
-                  .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-                  .dest_mask = true,
-                  .pred_out_en = false,
-                  .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
-                  .dst1 = pco_vreg_none(),
-                  .src0 = s0,
-                  .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, sc_idx),
-                  .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-                  .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-                  .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-                  .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-                  .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
-                  .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
-               };
-               off += pco_volcanic_encode_int(&iadd, min_dma_st_usc + off);
-            } else {
-               struct pco_volcanic_reg mov_src =
-                  (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CF0) ? pco_vreg(PCO_VOLCANIC_BANK_CF, 0) :
-                  (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_CF1) ? pco_vreg(PCO_VOLCANIC_BANK_CF, 1) :
-                  (bisect == PVR_VOLCANIC_CDM_BISECT_DUMP_SH0) ? pco_vreg(PCO_VOLCANIC_BANK_SH, 0) :
-                                                                 pco_vreg(PCO_VOLCANIC_BANK_CS, 0);
-               struct pco_volcanic_mov mv = {
-                  .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
-                  .cc = PCO_VOLCANIC_CC_EXEC_MASK,
-                  .sf = 4U, /* Wait-Fence W0 */
-                  .fence_set = 0U,
-                  .fence_wait = 0U,
-                  .elem_size = 0U,
-                  .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
-                  .src = mov_src,
-                  .bst_len = pco_vreg_none(),
-                  .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
-                  .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
-                  .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
-               };
-               off += pco_volcanic_encode_mov(&mv, min_dma_st_usc + off);
-
-               const struct pco_volcanic_ctrl nop_w1 = {
-                  .op = PCO_VOLCANIC_CTRL_NOP,
-                  .fence_wait = 1U,
-               };
-               off += pco_volcanic_encode_ctrl(&nop_w1, min_dma_st_usc + off);
-            }
-
-            struct pco_volcanic_dma st = {
-               .op = PCO_VOLCANIC_DMA_ST,
-               .cc = PCO_VOLCANIC_CC_ALWAYS,
-               .sf = 4U, /* SF_SET(0): Wait-Fence 0 */
-               .fence_set = 0U,
-               .fence_wait = 0U,
-               .cache_bypass = true,
-               .cache_coherent = true,
-               .data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2),
-               .index = pco_vreg_none(),
-               .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0),
-               .addr_off = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
-               .dst = pco_vreg_none(),
-               .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
-               .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4),
-               .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
-               .aux_state = pco_vreg_none(),
-            };
-            off += pco_volcanic_encode_dma(&st, min_dma_st_usc + off);
-
-            struct pco_volcanic_ctrl end = {
-               .op = PCO_VOLCANIC_CTRL_END,
-               .fence_wait = 1U, /* wait on Wait-Fence 0 */
-            };
-            off += pco_volcanic_encode_ctrl(&end, min_dma_st_usc + off);
-            assert(off <= ARRAY_SIZE(min_dma_st_usc));
-            min_dma_st_bytes = off * sizeof(uint32_t);
-         }
-         const pco_data *cs_data = pco_shader_data(shader);
-         const unsigned bin_size = use_nop_usc                      ? sizeof(volcanic_ctrl_end_usc) :
-                                   (use_min_dma_st || use_dump_probe) ? min_dma_st_bytes :
-                                                                        pco_shader_binary_size(shader);
-         const void *bin_data = use_nop_usc                      ? (const void *)volcanic_ctrl_end_usc :
-                                (use_min_dma_st || use_dump_probe) ? (const void *)min_dma_st_usc :
-                                                                     pco_shader_binary_data(shader);
-
-         pipeline->compute.usc_temps =
-            (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_USC ||
-             bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
-               ? 0U
-               : (use_min_dma_st || use_dump_probe) ? 3U
-                                                    : cs_data->common.temps;
-         const uint32_t min_vtxins = device->volcanic.min_vtxins;
-         const bool has_wgid =
-            cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U;
-         const uint32_t base_vtxins =
-            MAX2(cs_data->common.vtxins, has_wgid ? 4U : 0U);
-         pipeline->compute.usc_vtxins =
-            (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
-               ? 0U
-               : MAX2(base_vtxins, min_vtxins);
-         pipeline->compute.usc_coeffs =
-            (bisect == PVR_VOLCANIC_CDM_BISECT_NOP_PDS)
-               ? 0U
-               : cs_data->common.coeffs;
-         pipeline->compute.has_workgroup_id =
-            (bisect != PVR_VOLCANIC_CDM_BISECT_NOP_PDS) && has_wgid;
-         pipeline->compute.global_shmem = cs_data->cs.global_shmem;
-         pipeline->compute.global_shmem_sh_start =
-            cs_data->cs.global_shmem ? cs_data->cs.shmem.start : 0U;
-         pipeline->compute.uses_barriers = cs_data->common.uses.barriers;
-         pipeline->compute.scratch_info = cs_data->common.scratch_info;
-         pipeline->compute.scratch_size = cs_data->common.scratch;
-         pipeline->compute.point_sampler = cs_data->common.point_sampler;
-         pipeline->compute.push_consts_range = cs_data->common.push_consts.range;
-         pipeline->compute.num_workgroups_range =
-            cs_data->common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS];
-         pipeline->compute.const_pool_count =
-            MIN2(cs_data->common.const_pool_count, PCO_VOLCANIC_MAX_CONST_POOL);
-         pipeline->compute.const_pool_sh_start =
-            cs_data->common.const_pool_sh_start;
-         if (pipeline->compute.const_pool_count > 0U) {
-            memcpy(pipeline->compute.const_pool,
-                   cs_data->common.const_pool,
-                   pipeline->compute.const_pool_count * sizeof(uint32_t));
-         }
-         pipeline->compute.usc_shareds =
-            MAX2(cs_data->common.shareds,
-                 pipeline->compute.has_workgroup_id ? 8U : 0U);
-         pipeline->compute.entry_offset =
-            (use_nop_usc || use_min_dma_st || use_dump_probe)
-               ? 0U
-               : cs_data->common.entry_offset;
-
-         for (unsigned s = 0; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
-            if (cs_data->common.desc_sets[s].used &&
-                (cs_data->common.desc_sets[s].range.count ||
-                 cs_data->common.desc_sets[s].dynamic_range.count)) {
-               pipeline->compute.desc_set_used_mask |= BITFIELD_BIT(s);
-               pipeline->compute.desc_set_ranges[s] =
-                  cs_data->common.desc_sets[s].range;
-               pipeline->compute.dynamic_desc_set_ranges[s] =
-                  cs_data->common.desc_sets[s].dynamic_range;
-            }
-         }
-
-         if (!bin_size || !bin_data) {
-            result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
-            goto fail;
-         }
-         result = pvr_gpu_upload_usc(device,
-                                     bin_data,
-                                     bin_size,
-                                     cache_line_size,
-                                     &pipeline->compute.shader_bo);
-         if (result == VK_SUCCESS) {
-            result = pvr_volcanic_upload_compute_pds(device,
-                                                     pipeline,
-                                                     cs_data,
-                                                     pAllocator);
-         }
-         if (result != VK_SUCCESS)
-            goto fail;
-
-         pipeline->compute.binary_copy =
-            vk_alloc2(&device->vk.alloc,
-                      pAllocator,
-                      bin_size,
-                      8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-         if (!pipeline->compute.binary_copy) {
-            result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-            goto fail;
-         }
-         memcpy(pipeline->compute.binary_copy, bin_data, bin_size);
-         pipeline->compute.binary_size = bin_size;
-         pipeline->binary_encoded = true;
-      }
+      result = pvr_volcanic_compute_finish(device, pAllocator, pipeline,
+                                           pco_shader_binary_data(shader),
+                                           pco_shader_binary_size(shader),
+                                           pco_shader_data(shader));
+      if (result != VK_SUCCESS)
+         goto fail;
 
       ralloc_free(mem_ctx);
 
