@@ -337,7 +337,17 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
       }
    }
 
-   if (pvr_format->bind & PVR_BIND_DEPTH_STENCIL) {
+   /* Volcanic cannot store a stencil-only attachment yet: the Laguna
+    * depth/stencil path packs D24S8 and X8D24 only (R-061). S8_UINT is an
+    * optional depth/stencil format, so offer it for sampling and transfers
+    * but not as an attachment. GL stencil buffers then fall back to
+    * D24_UNORM_S8_UINT (st/mesa tries S8_UINT, then Z24_UNORM_S8_UINT).
+    */
+   const bool no_ds_attachment =
+      pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+      vk_format == VK_FORMAT_S8_UINT;
+
+   if ((pvr_format->bind & PVR_BIND_DEPTH_STENCIL) && !no_ds_attachment) {
       flags |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
                VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
