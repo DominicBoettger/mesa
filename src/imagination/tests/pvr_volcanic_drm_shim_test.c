@@ -159,9 +159,9 @@ static const uint32_t frag_spv[88] = {
  *    color = textureGrad(tex, vec2(0.5), vec2(0.25, 0.0), vec2(0.0, 0.25));
  * }
  *
- * The Volcanic encoder does not encode sampling with explicit gradients
- * yet. This valid shader exercises rejection after VS upload and fragment
- * IR translation.
+ * Sampling with explicit gradients (lodm 2). Created in a batch after a
+ * valid pipeline: both must compile (the batch failure rule is checked with
+ * a failing allocation below).
  */
 static const uint32_t grad_frag_spv[] = {
    0x07230203u, 0x00010000u, 0x0008000bu, 0x00000017u, 0x00000000u, 0x00020011u,
@@ -2110,8 +2110,9 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       batch[0].layout = volume_layout;
       VkPipeline results[] = { gfx_pipe, VK_NULL_HANDLE };
       res = p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 2, batch, NULL, results);
-      assert(res == VK_ERROR_INITIALIZATION_FAILED);
-      assert(results[0] == VK_NULL_HANDLE && results[1] != VK_NULL_HANDLE);
+      assert(res == VK_SUCCESS);
+      assert(results[0] != VK_NULL_HANDLE && results[1] != VK_NULL_HANDLE);
+      p_vkDestroyPipeline(device, results[0], NULL);
       p_vkDestroyPipeline(device, results[1], NULL);
       p_vkDestroyShaderModule(device, stages[1].module, NULL);
       p_vkDestroyPipelineLayout(device, volume_layout, NULL);

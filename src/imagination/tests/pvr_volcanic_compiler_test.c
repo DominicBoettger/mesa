@@ -3447,6 +3447,21 @@ static void test_volcanic_isa_roundtrip_vectors(void)
          assert(pco_volcanic_decode_smp(g4_out, 3U, &g4_dec, &dlen) &&
                 dlen == 3U && g4_dec.sb_mode == 4U);
 
+         /* Explicit gradients: lodm 2 = {W0[23], W1[25]} = {1, 0}, no
+          * per-pixel LOD and no LOD operand.
+          */
+         struct pco_volcanic_smp smp_grad = smp_in;
+         smp_grad.lodm = 2U;
+         smp_grad.pplod = false;
+         smp_grad.lod = pco_vreg_none();
+         uint32_t grad_out[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&smp_grad, grad_out) == 3U);
+         assert(((grad_out[0] >> 23) & 1U) == 1U && ((grad_out[1] >> 25) & 1U) == 0U &&
+                ((grad_out[2] >> 12) & 1U) == 0U);
+         struct pco_volcanic_smp grad_dec;
+         assert(pco_volcanic_decode_smp(grad_out, 3U, &grad_dec, &dlen) &&
+                dlen == 3U && grad_dec.lodm == 2U && !grad_dec.pplod);
+
          /* Hardware-invalid TEMP lod must fail closed in encoder. */
          struct pco_volcanic_smp smp_bad = smp_ref;
          smp_bad.lod = (struct pco_volcanic_reg){ PCO_VOLCANIC_BANK_TEMP, 2U };

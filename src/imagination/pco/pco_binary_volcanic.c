@@ -2031,11 +2031,10 @@ static const struct vbit_pos smp_smpoff_bits[3] = { {2,16}, {2,24}, {2,27} };
 unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
                                  uint32_t out[4])
 {
-   /* SMP supports 1D, 2D and 3D (0..2) and the NORMAL (3), REPLACE (1) and
-    * BIAS (0) LOD modes.
+   /* SMP supports 1D, 2D and 3D (0..2) and the NORMAL (3), REPLACE (1),
+    * BIAS (0) and GRADIENTS (2) LOD modes.
     */
-   assert(in->dmn <= 2U &&
-          (in->lodm == 3U || in->lodm == 1U || in->lodm == 0U));
+   assert(in->dmn <= 2U && in->lodm <= 3U);
 
    uint32_t im, sm, co, ds, lo;
    if (!vslot_encode(smp_sh_ranges, ARRAY_SIZE(smp_sh_ranges), in->img_base, &im) ||
@@ -9035,6 +9034,17 @@ imadd64_unfolded:
             mesa_loge("pco-volcanic: SMP REPLACE/BIAS missing pplod or scalar lod");
             return false;
          }
+         break;
+      case PCO_LOD_MODE_GRADIENTS:
+         /* Explicit gradients follow the coordinates (and the layer) as
+          * d/dx and d/dy of each coordinate in turn, as PCO lays them out
+          * (stock: lodm 2 for the gradient sample opcode, the table at
+          * libusc 0x2e880; GetGradientsF32 interleaves the two axes per
+          * component). No LOD operand.
+          */
+         if (pplod || !pco_ref_is_null(instr->src[4]))
+            return false;
+         lodm = 2U;
          break;
       default:
          mesa_loge("pco-volcanic: unsupported SMP lod_mode %u", pco_lod);
