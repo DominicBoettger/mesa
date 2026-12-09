@@ -46,35 +46,43 @@
 #include "vk_util.h"
 #include "wsi_common.h"
 
-static void pvr_image_init_memlayout(struct pvr_device *device,
-                                     struct pvr_image *image)
+enum pvr_memlayout
+pvr_image_select_memlayout(const struct pvr_physical_device *pdevice,
+                           VkImageTiling tiling,
+                           VkImageType type,
+                           VkFormat format,
+                           bool wsi_legacy_scanout)
 {
-   switch (image->vk.tiling) {
+   switch (tiling) {
    default:
       UNREACHABLE("bad VkImageTiling");
    case VK_IMAGE_TILING_OPTIMAL:
-      if (image->vk.wsi_legacy_scanout ||
-          vk_format_get_ycbcr_info(image->vk.format))
-         image->memlayout = PVR_MEMLAYOUT_LINEAR;
-      else if (device->pdevice->dev_info.ident.arch ==
-               PVR_DEVICE_ARCH_VOLCANIC &&
-               (image->vk.image_type == VK_IMAGE_TYPE_1D ||
-                image->vk.image_type == VK_IMAGE_TYPE_2D))
-         image->memlayout = PVR_MEMLAYOUT_LINEAR;
-      else if (image->vk.image_type == VK_IMAGE_TYPE_3D)
-         image->memlayout = PVR_MEMLAYOUT_3DTWIDDLED;
-      else
-         image->memlayout = PVR_MEMLAYOUT_TWIDDLED;
-      break;
+      if (wsi_legacy_scanout || vk_format_get_ycbcr_info(format))
+         return PVR_MEMLAYOUT_LINEAR;
+      if (pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          (type == VK_IMAGE_TYPE_1D || type == VK_IMAGE_TYPE_2D))
+         return PVR_MEMLAYOUT_LINEAR;
+      if (type == VK_IMAGE_TYPE_3D)
+         return PVR_MEMLAYOUT_3DTWIDDLED;
+      return PVR_MEMLAYOUT_TWIDDLED;
    case VK_IMAGE_TILING_LINEAR:
-      image->memlayout = PVR_MEMLAYOUT_LINEAR;
-      break;
+      return PVR_MEMLAYOUT_LINEAR;
    case VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT:
-      /* Support only LINEAR now */
-      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
-      image->memlayout = PVR_MEMLAYOUT_LINEAR;
-      break;
+      /* Only the LINEAR modifier is supported. */
+      return PVR_MEMLAYOUT_LINEAR;
    }
+}
+
+static void pvr_image_init_memlayout(struct pvr_device *device,
+                                     struct pvr_image *image)
+{
+   assert(image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+          image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
+   image->memlayout = pvr_image_select_memlayout(device->pdevice,
+                                                 image->vk.tiling,
+                                                 image->vk.image_type,
+                                                 image->vk.format,
+                                                 image->vk.wsi_legacy_scanout);
 }
 
 static void pvr_image_plane_init_physical_extent(

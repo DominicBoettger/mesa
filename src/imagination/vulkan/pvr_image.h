@@ -173,6 +173,15 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
                                       const VkImageSubresource *subresource,
                                       VkSubresourceLayout *layout);
 
+struct pvr_physical_device;
+
+enum pvr_memlayout
+pvr_image_select_memlayout(const struct pvr_physical_device *pdevice,
+                           VkImageTiling tiling,
+                           VkImageType type,
+                           VkFormat format,
+                           bool wsi_legacy_scanout);
+
 VkResult pvr_image_init(struct pvr_device *device,
                         const VkImageCreateInfo *pCreateInfo,
                         struct pvr_image *image);
