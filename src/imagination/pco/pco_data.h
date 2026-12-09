@@ -186,8 +186,17 @@ enum pco_volcanic_image_sh {
    PCO_VOLCANIC_IMAGE_SH_INDEX, /** Texture state heap index (ISA_SMP). */
    PCO_VOLCANIC_IMAGE_SH_WORD0_LO, /** IMAGE_WORD0 bits 31:0. */
    PCO_VOLCANIC_IMAGE_SH_WORD0_HI, /** IMAGE_WORD0 bits 63:32. */
-   PCO_VOLCANIC_IMAGE_SH_WORD2_LO, /** IMAGE_WORD2 bits 31:0. */
+   /** Query word, composed by the driver: IMAGE_WORD2 bits 13:0 (base
+    * level, sample count, level count) in bits 13:0 and IMAGE_WORD1 bits
+    * 58:48 (depth: the depth of a 3D image, else the layer count - 1) in
+    * bits 26:16, where they sit in the high dword of IMAGE_WORD1. Zero
+    * depth for stride states, which have no depth field.
+    */
+   PCO_VOLCANIC_IMAGE_SH_QUERY,
 };
+
+#define PCO_VOLCANIC_IMAGE_SH_QUERY_WORD2_MASK 0x00003fffU
+#define PCO_VOLCANIC_IMAGE_SH_QUERY_DEPTH_MASK 0x07ff0000U
 
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {

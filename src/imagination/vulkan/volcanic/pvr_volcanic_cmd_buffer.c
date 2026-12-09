@@ -1351,18 +1351,29 @@ pvr_volcanic_write_static_sampler(struct pvr_volcanic_cmd_buffer *cmd_buffer,
  * descriptor's shared registers, read by ISA_SMP), so the state words are not
  * in shared registers as on Rogue, where the descriptor is copied there as
  * is. Texture and image queries need some of them: copy IMAGE_WORD0 (width,
- * height) and the low half of IMAGE_WORD2 (base level, level count, sample
- * count) into the descriptor's state dwords 1..3, which nothing else reads.
- * The metadata dwords 4..7 are left alone. CreateImageView keeps IMAGE_WORD2
- * in the descriptor's meta dwords.
+ * height) and a query word (enum pco_volcanic_image_sh) with the IMAGE_WORD2
+ * fields (base level, level count, sample count) and the IMAGE_WORD1 depth
+ * into the descriptor's state dwords 1..3, which nothing else reads. The
+ * metadata dwords 4..7 are left alone. CreateImageView keeps IMAGE_WORD2 in
+ * the descriptor's meta dwords.
  */
 static void
 pvr_volcanic_sh_image_query_words(const struct pvr_image_descriptor *desc,
                                   uint32_t *shared)
 {
+   const struct VOLCANIC_TEXSTATE_IMAGE_WORD0 word0 =
+      pvr_csb_unpack(&desc->words[0], TEXSTATE_IMAGE_WORD0);
+   /* Stride states keep the row stride where other states keep the depth. */
+   const uint32_t word1_hi =
+      word0.textype == VOLCANIC_TEXSTATE_TEXTYPE_STRIDE
+         ? 0U
+         : (uint32_t)(desc->words[1] >> 32);
+
    shared[PCO_VOLCANIC_IMAGE_SH_WORD0_LO] = (uint32_t)desc->words[0];
    shared[PCO_VOLCANIC_IMAGE_SH_WORD0_HI] = (uint32_t)(desc->words[0] >> 32);
-   shared[PCO_VOLCANIC_IMAGE_SH_WORD2_LO] = desc->meta[0];
+   shared[PCO_VOLCANIC_IMAGE_SH_QUERY] =
+      (desc->meta[0] & PCO_VOLCANIC_IMAGE_SH_QUERY_WORD2_MASK) |
+      (word1_hi & PCO_VOLCANIC_IMAGE_SH_QUERY_DEPTH_MASK);
 }
 
 /* Volcanic binds images and samplers by texture state heap index: ISA_SMP
