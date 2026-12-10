@@ -33,6 +33,7 @@
 #include <vulkan/vulkan.h>
 
 #include "hwdef/pvr_hw_utils.h"
+#include "pco/pco_volcanic_isa.h"
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_buffer.h"
 #include "pvr_csb.h"
@@ -165,19 +166,55 @@ static void pvr_tdm_dump_words(const char *what,
    fprintf(stderr, "\n");
 }
 
-/* End-of-tile programs: USC emit with the destination's PBE state words, and
- * the PDS program that kicks it.
+/* End-of-tile programs of a single-emit TDM job, in the shape of stock's
+ * (TQ_CreateEoTPrograms, mode 0). The TDM hands the emit words of the
+ * STATE object (the destination's PBE state words) to the end-of-tile PDS
+ * program in its temps. The PDS program moves them into the USC shareds
+ * sh0..sh2 with one DOUTW (stock's TDM ID fetch: temp64[0] to the common
+ * store, lanes 0..2, last), then kicks the USC program, which emits from
+ * sh0 and ends.
  */
+#define PVR_TDM_EOT_STATE_DWORDS 3U
+
+static uint32_t pvr_tdm_build_eot_usc(uint32_t out[static 4])
+{
+   uint32_t n = 0U;
+   uint32_t w[4];
+   unsigned len;
+
+   /* EMITPIX.FREEP from sh0, fence D0, emit_tile_done. */
+   len = pco_volcanic_encode_psb_wr(&(struct pco_volcanic_psb_wr){
+      .cc = PCO_VOLCANIC_CC_ALWAYS,
+      .sf = PCO_VOLCANIC_SF_1,
+      .fence_set = 1U,
+      .wr_mode = 3U,
+      .emit_tile_done = true,
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
+      .src1 = pco_vreg_none(),
+      .pout = 0U,
+   }, w);
+   assert(len == 3U && w[0] == 0x000050aaU && w[1] == 0x21000030U &&
+          w[2] == 0x80000000U);
+   memcpy(&out[n], w, len * sizeof(uint32_t));
+   n += len;
+
+   len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+      .op = PCO_VOLCANIC_CTRL_END,
+   }, w);
+   assert(len == 1U && w[0] == 0x8000031cU);
+   out[n++] = w[0];
+
+   return n;
+}
+
 static bool pvr_tdm_build_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
-                              const uint32_t pbe_state_words[3],
                               struct pvr_volcanic_tdm_kick *kick)
 {
    struct pvr_device *device = cmd_buffer->device;
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
-   uint32_t usc_words[16];
-   const uint32_t usc_dwords =
-      pvr_volcanic_build_eot_usc_path_a(pbe_state_words, usc_words);
+   uint32_t usc_words[4];
+   const uint32_t usc_dwords = pvr_tdm_build_eot_usc(usc_words);
 
    struct pvr_suballoc_bo *usc_bo = NULL;
    VkResult result = pvr_gpu_upload_usc(device,
@@ -188,33 +225,56 @@ static bool pvr_tdm_build_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    if (!pvr_tdm_track_upload(cmd_buffer, result, usc_bo))
       return false;
 
-   struct pvr_volcanic_compute_pds_prog pds = { 0 };
-   pvr_volcanic_emit_eot_pds(PVR_DEV_ADDR(pvr_tdm_usc_offset(device, usc_bo)),
-                             0U,
-                             &pds);
+   /* data[0..1] DOUTU src0, data[2] DOUTU src1, data[3] DOUTW src1. */
+   const uint64_t doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
+      PVR_DEV_ADDR(pvr_tdm_usc_offset(device, usc_bo)),
+      0U,
+      false,
+      false,
+      false);
+   uint32_t pds_data[4];
+   pds_data[0] = (uint32_t)(doutu_src0 & 0xffffffffU);
+   pds_data[1] = (uint32_t)(doutu_src0 >> 32);
+   pds_data[2] = 0U;
+   pds_data[3] = pvr_volcanic_pack_pds_doutw_src1(
+      0U,
+      BITFIELD_MASK(PVR_TDM_EOT_STATE_DWORDS),
+      (0U << 0) | (1U << 2) | (2U << 4),
+      VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+      true);
+   assert(pds_data[3] == 0x90000247U);
+
+   uint32_t pds_code[2];
+   pds_code[0] = pvr_volcanic_pack_pds_inst_doutw(
+      false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, 3U);
+   pds_code[1] = pvr_volcanic_pack_pds_inst_doutu(false, true, 0U, 2U);
+   assert(pds_code[0] == 0xf0001b01U && pds_code[1] == 0xf4001002U);
 
    struct pvr_pds_upload upload = { 0 };
    result = pvr_gpu_upload_pds(device,
-                               pds.data,
-                               pds.data_size_dw,
+                               pds_data,
+                               ARRAY_SIZE(pds_data),
                                16U,
-                               pds.code,
-                               pds.code_size_dw,
+                               pds_code,
+                               ARRAY_SIZE(pds_code),
                                16U,
                                16U,
                                &upload);
    if (!pvr_tdm_track_upload(cmd_buffer, result, upload.pvr_bo))
       return false;
 
-   /* One USC shared dword, as stock's single-emit end-of-tile program. */
-   kick->eot_pds_info = pvr_tdm_pds_info(1U, pds.temps_used, pds.data_size_dw);
+   /* One USC shared unit for the three emit words; the DOUTW reads the
+    * 128 bits of temp64[0], so four PDS temps.
+    */
+   kick->eot_pds_info =
+      pvr_tdm_pds_info(PVR_TDM_EOT_STATE_DWORDS, 4U, ARRAY_SIZE(pds_data));
    kick->eot_pds_code_offset = upload.code_offset;
    kick->eot_pds_data_offset = upload.data_offset;
    pvr_tdm_dump_words("eot usc", usc_bo->dev_addr.addr, usc_words, usc_dwords);
-   pvr_tdm_dump_words("eot pds data", upload.data_offset, pds.data,
-                      pds.data_size_dw);
-   pvr_tdm_dump_words("eot pds code", upload.code_offset, pds.code,
-                      pds.code_size_dw);
+   pvr_tdm_dump_words("eot pds data", upload.data_offset, pds_data,
+                      ARRAY_SIZE(pds_data));
+   pvr_tdm_dump_words("eot pds code", upload.code_offset, pds_code,
+                      ARRAY_SIZE(pds_code));
    return true;
 }
 
@@ -384,7 +444,7 @@ static bool pvr_tdm_build_stream(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                 &kick->ctrl_stream))
       return false;
 
-   if (!pvr_tdm_build_eot(cmd_buffer, pbe_state_words, kick))
+   if (!pvr_tdm_build_eot(cmd_buffer, kick))
       return false;
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
