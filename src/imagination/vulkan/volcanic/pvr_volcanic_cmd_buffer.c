@@ -3271,8 +3271,8 @@ fail:
  * stock (CreateSPMScratchBuffer, SetupNextPBEStateForSPM,
  * CreateSPMBackgroundObject) and Rogue do: the partial-render fragment job
  * stores every sample of the tile raw (the output registers, whatever the
- * attachment's format: one, two or four dwords per sample, the size of the
- * format's accumulator) into a twiddled scratch surface, and its
+ * attachment's format: one to four dwords per sample, the output registers
+ * the format's accumulator takes) into a twiddled scratch surface, and its
  * background object reads them back, once per sample for 4x.
  */
 static void pvr_volcanic_setup_spm_scratch(
@@ -3286,7 +3286,7 @@ static void pvr_volcanic_setup_spm_scratch(
    const uint32_t samples = sub_cmd->samples;
    const uint32_t log2_w = util_logbase2_ceil(MAX2(width, 1U));
    const uint32_t log2_h = util_logbase2_ceil(MAX2(height, 1U));
-   assert(dwords == 1U || dwords == 2U || dwords == 4U);
+   assert(dwords >= 1U && dwords <= 4U);
    /* The output registers of every sample over the power-of-two area of
     * the twiddled surface, 256-byte aligned, as stock sizes it.
     */
@@ -3311,6 +3311,7 @@ static void pvr_volcanic_setup_spm_scratch(
    const struct pvr_volcanic_pbe_info pbe = {
       .surface_addr = addr,
       .packmode = dwords == 4U   ? VOLCANIC_PBESTATE_PACKMODE_U32U32U32U32
+                  : dwords == 3U ? VOLCANIC_PBESTATE_PACKMODE_U32U32U32
                   : dwords == 2U ? VOLCANIC_PBESTATE_PACKMODE_U32U32
                                  : VOLCANIC_PBESTATE_PACKMODE_U32,
       .source_format = VOLCANIC_PBESTATE_SOURCE_FORMAT_8_OR_RAW_PER_CHANNEL,
@@ -3342,6 +3343,7 @@ static void pvr_volcanic_setup_spm_scratch(
       .depth = 1U,
       .stride = width,
       .texformat = dwords == 4U   ? VOLCANIC_TEXSTATE_FORMAT_U32U32U32U32
+                   : dwords == 3U ? VOLCANIC_TEXSTATE_FORMAT_U32U32U32
                    : dwords == 2U ? VOLCANIC_TEXSTATE_FORMAT_U32U32
                                   : VOLCANIC_TEXSTATE_FORMAT_U32,
       .textype = VOLCANIC_TEXSTATE_TEXTYPE_2D,
@@ -3669,9 +3671,10 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
     * colour format stores the tile's output registers raw into a scratch
     * buffer and reloads them, as stock does for every format and sample
     * count (CreateSPMScratchBuffer, SetupNextPBEStateForSPM) and Rogue
-    * does; for 4x every sample. That covers accumulators of one, two and
-    * four dwords per sample (sRGB and the 16-bit float formats accumulate
-    * in two). Laguna refuses a colour render without the partial-render
+    * does; for 4x every sample. The scratch keeps as many dwords per
+    * sample as the accumulator takes output registers (pout_dwords): one
+    * up to four bytes (R8, RG8, R16F, RGB8, RGBA8), two up to eight (sRGB
+    * and the 16-bit float formats), three or four beyond. Laguna refuses a colour render without the partial-render
     * background, so a render left without either path cannot run there.
     */
    const bool spm_base =
@@ -3688,11 +3691,12 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    sub_cmd->spm_color_store = spm_direct;
    const uint32_t spm_accum_bytes =
       color0_iview ? pvr_get_pbe_accum_format_size_in_bytes(color0_iview->vk.format) : 0U;
+   const uint32_t spm_dwords = DIV_ROUND_UP(spm_accum_bytes, 4U);
    sub_cmd->spm_scratch =
       spm_base && !spm_direct &&
       (sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT ||
        sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT) &&
-      (spm_accum_bytes == 4U || spm_accum_bytes == 8U || spm_accum_bytes == 16U);
+      spm_dwords >= 1U && spm_dwords <= 4U;
    /* A 4x load runs once per sample and reads that sample. */
    const bool per_sample = sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT;
    /* DONT_CARE permits loading the existing contents. Use a valid normal
@@ -3759,7 +3763,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
 
    if (cmd_buffer->status == VK_SUCCESS && sub_cmd->spm_scratch)
       pvr_volcanic_setup_spm_scratch(cmd_buffer, sub_cmd, width, height,
-                                     spm_accum_bytes / 4U);
+                                     spm_dwords);
 }
 
 /* Shared SH register image builder (Packets 54/55): assemble the full
