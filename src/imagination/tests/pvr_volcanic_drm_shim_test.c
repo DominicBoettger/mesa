@@ -869,12 +869,12 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       assert(job->usc_pixel_output_ctrl == (outputs > 2));
       struct VOLCANIC_PBESTATE_STATE_WORD1 w1 = pvr_csb_unpack(&job->pbe_state_words[1], PBESTATE_STATE_WORD1);
       struct VOLCANIC_PBESTATE_STATE_WORD2 w2 = pvr_csb_unpack(&job->pbe_state_words[2], PBESTATE_STATE_WORD2);
-      assert(w1.packmode == cases[i].packmode && !w1.norm && !w1.gamma);
+      assert(w1.packmode == cases[i].packmode && !w1.norm && !w1.downscale);
       const uint32_t expected_src_fmt =
          cases[i].format == VK_FORMAT_R16G16_SFLOAT
             ? VOLCANIC_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL
             : VOLCANIC_PBESTATE_SOURCE_FORMAT_8_OR_RAW_PER_CHANNEL;
-      assert(w2.source_format == expected_src_fmt && !w2.source_pos);
+      assert(w2.source_format == expected_src_fmt && !w1.source_pos && !w2.mrt_index);
       const uint32_t texformat[] = { VOLCANIC_TEXSTATE_FORMAT_U32, VOLCANIC_TEXSTATE_FORMAT_U32U32,
                                      VOLCANIC_TEXSTATE_FORMAT_U32U32U32, VOLCANIC_TEXSTATE_FORMAT_U32U32U32U32 };
       unsigned descriptors = 0;

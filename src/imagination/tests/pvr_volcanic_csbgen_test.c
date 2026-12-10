@@ -676,8 +676,27 @@ int main(void)
 
    assert((psw0.address_low.addr | psw1.address_high.addr) ==
           UINT64_C(0x8000100005));
-   assert(psw1.gamma && psw1.norm && psw1.mrt_index == 2U);
-   assert(psw2.source_pos == VOLCANIC_PBESTATE_SOURCE_POS_START_BIT32);
+   /* Stock's WritePBEEmitState: the source offset in STATE_WORD1[23..25],
+    * the emit index in STATE_WORD2[2..5], downscale in STATE_WORD1[29];
+    * an sRGB target has no state-word bit (REG_WORD0's gamma). */
+   assert(!psw1.downscale && psw1.norm &&
+          psw1.source_pos == VOLCANIC_PBESTATE_SOURCE_POS_START_BIT32);
+   assert(psw2.mrt_index == 2U);
+   assert(pbe_sw[1] & (1U << 23) && !(pbe_sw[1] & (1U << 29)));
+   assert((pbe_sw[2] >> 2 & 0xfU) == 2U);
+   {
+      struct pvr_volcanic_pbe_info resolve = pbe_info;
+      resolve.downscale = true;
+      resolve.mrt_index = 1U;
+      resolve.source_pos = 0U;
+      uint32_t rsw[3];
+      uint64_t rrw[3];
+      pvr_volcanic_pack_pbe_state_words(&resolve, rsw);
+      pvr_volcanic_pack_pbe_reg_words(&resolve, rrw);
+      assert((rsw[1] & (1U << 29)) && !(rsw[1] & (7U << 23)));
+      assert((rsw[2] >> 2 & 0xfU) == 1U);
+      assert(rrw[0] == pbe_rw[0] && !(rrw[0] & 1U));
+   }
    assert(prw0.zslice == 3U && prw0.size_x == 11U && prw0.size_y == 12U);
    assert(prw0.memlayout_en &&
           prw0.fbc_mode == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8);
