@@ -2855,6 +2855,25 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    uint32_t w[4];
    unsigned len;
 
+   /* PVR_VOLCANIC_LOAD_BISECT (diagnosis only) changes the 4x load program:
+    * "pixel" packs the position from sr27/sr29 (the per-pixel registers)
+    * and keeps the sample index, "flat" builds the per-pixel program (no
+    * sample index, sr27/sr29) for the 4x load too.
+    */
+   bool pixel_pos = !per_sample;
+   if (per_sample) {
+      const char *lb = getenv("PVR_VOLCANIC_LOAD_BISECT");
+      static bool lb_logged;
+      if (lb && strcmp(lb, "flat") == 0)
+         per_sample = false;
+      pixel_pos = !per_sample || (lb && strcmp(lb, "pixel") == 0);
+      if (lb && !lb_logged) {
+         lb_logged = true;
+         fprintf(stderr, "PVR_LOAD_BISECT=%s per_sample=%u pixel_pos=%u\n",
+                 lb, per_sample, pixel_pos);
+      }
+   }
+
    if (per_sample) {
       /* A program that runs once per sample (4x, as stock's 4X SPM load
        * program) first forms the sample's lookup word in r2: a BIT with
@@ -2892,8 +2911,8 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .dest_mask = true,
       .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
       .dst1 = pco_vreg(PCO_VOLCANIC_BANK_BIT_PRED_DST, 0U),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, per_sample ? 28U : 27U),
-      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, per_sample ? 30U : 29U),
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, pixel_pos ? 27U : 28U),
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, pixel_pos ? 29U : 30U),
       .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
       .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
       .src0_fmt = 4,
@@ -2901,7 +2920,7 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    }, w);
    assert(len == 2U && n + len <= 32U);
    w[1] |= (1U << 28) | (1U << 1);
-   assert(per_sample || (w[0] == 0x4301e1e0U && w[1] == 0xd091a13aU));
+   assert(!pixel_pos || per_sample || (w[0] == 0x4301e1e0U && w[1] == 0xd091a13aU));
    memcpy(&out[n], w, len * sizeof(uint32_t));
    n += len;
 
