@@ -2721,7 +2721,10 @@ static uint32_t pvr_volcanic_ta_cullmode(VkCullModeFlags cull_mode,
 /* One PBE emit per state-word triple: emit e loads its triple into slots
  * 3e..3e+2 and writes the tile through the PBE words of colour attachment
  * e (STATE_WORD1.mrt_index = e, as Rogue numbers its emits). Only the last
- * emit marks the tile done.
+ * emit frees the pixel partition (EMITPIX.FREEP, wr_mode 3) and marks the
+ * tile done; the emits before it are plain EMITPIX (wr_mode 2), as stock's
+ * EOTInsertEmit (libusc) and Rogue's EOT (pvr_usc.c) do. A FREEP before the
+ * last emit lets the next emit read a freed partition: the 3D locks up.
  */
 static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[3],
                                                   unsigned emits,
@@ -2784,10 +2787,10 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[
       out[n++] = w[0];
    }
 
-   /* ISA_PSB_WR wr_mode=3 (EMITPIX.FREEP), src0=sl(3e), pout0, cc=ALWAYS,
-    * sf=D0 (PCO_VOLCANIC_SF_1), fset=1, emit_tile_done (W1[29]) on the last
-    * emit. CTRL.END waits on that D0 fence before releasing the pixel
-    * partition.
+   /* ISA_PSB_WR wr_mode=3 (EMITPIX.FREEP) on the last emit, wr_mode=2
+    * (EMITPIX) before it; src0=sl(3e), pout0, cc=ALWAYS, sf=D0
+    * (PCO_VOLCANIC_SF_1), fset=1, emit_tile_done (W1[29]) on the last emit.
+    * CTRL.END waits on that D0 fence before releasing the pixel partition.
     */
    const bool shipping = last && (eot_shipping || eot_shipping_fmt2 ||
                                   eot_no_wop_shipping);
@@ -2795,7 +2798,7 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[
       .cc = PCO_VOLCANIC_CC_ALWAYS,
       .sf = PCO_VOLCANIC_SF_1,
       .fence_set = 1U,
-      .wr_mode = 3U,
+      .wr_mode = last ? 3U : 2U,
       .end_flag = shipping,
       .emit_tile_done = last && !shipping,
       .fmt_src0 = last && eot_shipping_fmt2 ? 2U : 0U,
@@ -3481,7 +3484,7 @@ static void pvr_volcanic_setup_color_eot(
    }
 
    /* Upload per-pass EOT Path A USC (inline CTRL.LIMM of each emit's state
-    * words + CTRL.WOP + ISA_PSB_WR wr_mode=3 EMITPIX.FREEP per emit +
+    * words + CTRL.WOP + ISA_PSB_WR EMITPIX per emit, FREEP on the last +
     * CTRL.END fw=1, or fw=0 when PVR_VOLCANIC_G4A2_BISECT=eot_end_fw0) and
     * 3-dw DOUTU-only EOT PDS data paired with static
     * DRM_PVR_STATIC_DATA_AREA_EOT (0xF4001002).

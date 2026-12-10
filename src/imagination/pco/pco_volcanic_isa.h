@@ -561,7 +561,7 @@ struct pco_volcanic_psb_wr {
    enum pco_volcanic_sf sf;
    uint8_t fence_wait;
    uint8_t fence_set;
-   uint8_t wr_mode;    /* 0 = blended, 1 = direct POUTWRITE, 3 = EMITPIX.FREEP */
+   uint8_t wr_mode;    /* 0 = blended, 1 = direct POUTWRITE, 2 = EMITPIX, 3 = EMITPIX.FREEP */
    bool is_64bit;
    bool end_flag;
    bool emit_tile_done; /* W1[29]: EMITPIX tile done */
