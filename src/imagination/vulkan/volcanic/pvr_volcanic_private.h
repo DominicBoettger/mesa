@@ -571,6 +571,12 @@ struct pvr_volcanic_sub_cmd {
     * with its own PBE words and end-of-tile program, spm_bgnd reloads them.
     */
    bool spm_scratch;
+   /* A 4x colour render whose background reads the attachment (a load,
+    * DONT_CARE without a clear, or the partial render's reload): refused
+    * at submit until the per-sample load reads the right sample.
+    */
+   bool load_4x;
+   bool load_4x_explicit;
    uint32_t pr_pbe_state_words[3];
    uint64_t pr_pbe_reg_words[3];
    uint32_t pr_eot_pds_data_offset;

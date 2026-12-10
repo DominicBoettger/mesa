@@ -3685,6 +3685,17 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    const bool normal_load = !(sub_cmd->color_clear_mask & 1U) &&
                             ((sub_cmd->color_load_mask & 1U) ||
                              sub_cmd->spm_color_store || sub_cmd->spm_scratch);
+   /* The 4x load does not read the sample it runs for yet (msaa-5 to
+    * msaa-10: every 4x load reads memory outside the attachment, and on
+    * a large render it faults). Both the background load and the partial
+    * render's reload use it, so such a render is refused at submit
+    * (pvr_volcanic_queue.c) instead of read from the wrong addresses.
+    */
+   sub_cmd->load_4x = per_sample && color0_iview &&
+                      (normal_load || sub_cmd->spm_scratch);
+   sub_cmd->load_4x_explicit = per_sample && color0_iview &&
+                               !(sub_cmd->color_clear_mask & 1U) &&
+                               (sub_cmd->color_load_mask & 1U);
    if (cmd_buffer->status == VK_SUCCESS && color0_iview &&
        (normal_load || sub_cmd->spm_color_store)) {
       const struct pvr_image_view *color0 = color0_iview;

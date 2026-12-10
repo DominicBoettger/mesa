@@ -866,6 +866,31 @@ refuse_layers(struct pvr_device *device, const struct pvr_volcanic_sub_cmd *sub)
    return true;
 }
 
+/* A 4x colour render whose background would read the attachment through
+ * the per-sample load (a load, DONT_CARE without a clear, or the partial
+ * render's reload of the scratch): that load does not read the sample it
+ * runs for yet and reads outside the attachment. The render is refused
+ * here rather than run; name it, for the first few such renders.
+ */
+static bool
+refuse_msaa_load(struct pvr_device *device,
+                 const struct pvr_volcanic_sub_cmd *sub)
+{
+   if (!sub->load_4x)
+      return false;
+   if (p_atomic_inc_return(&device->volcanic_msaa_load_refusal_logged) <= 4U) {
+      mesa_logw("pvr: Volcanic cannot load a 4x colour attachment yet (no "
+                "per-sample load), render refused: colour_format=%s "
+                "samples=%u load=%s partial_render_reload=%s size=%ux%u",
+                sub->color_format ? vk_Format_to_str(sub->color_format) : "none",
+                (unsigned)sub->samples,
+                sub->load_4x_explicit ? "yes" : "no",
+                sub->spm_scratch ? "yes" : "no",
+                sub->fb_width, sub->fb_height);
+   }
+   return true;
+}
+
 static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -991,6 +1016,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    if (refuse_layers(device, sub_cmd))
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Volcanic render over more than one layer");
+   if (refuse_msaa_load(device, sub_cmd))
+      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Volcanic 4x render that loads its colour attachment");
    if (dev_info->quirks.has_laguna_d24s8 && sub_cmd->ds_aspects &&
        !pack_ds_zls(dev_info, sub_cmd, &frag_info) &&
        !pack_ds_in_tile(sub_cmd, &frag_info)) {
