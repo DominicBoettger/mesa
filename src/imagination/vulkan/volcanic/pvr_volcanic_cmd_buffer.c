@@ -2856,6 +2856,12 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
 
    /* A U32-vector view yields one accumulator word per sample channel.
     * Narrow normalized views need the four color channels for USC packing.
+    *
+    * The LOD is replaced by sh4 (0): the load reads exactly the texture
+    * state's base level. In bias mode the TPU derives the LOD from the
+    * coordinate gradients, which for the non-normalised pixel coordinates
+    * select the smallest level of a mip chain (xfer-2: every TDM read of a
+    * mipmapped image returned the chain's last level).
     */
    len = pco_volcanic_encode_smp(&(struct pco_volcanic_smp){
       .cc = PCO_VOLCANIC_CC_EXEC_MASK,
@@ -2863,7 +2869,7 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .fence_wait = 1U,
       .fence_set = 0U,
       .dmn = 1U,
-      .lodm = 1U,
+      .lodm = 2U,
       .chan = raw ? outputs - 1 : 3,
       .sb_mode = 3U,
       .fcnorm = !raw,
