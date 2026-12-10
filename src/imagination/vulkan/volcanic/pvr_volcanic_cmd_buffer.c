@@ -2849,10 +2849,24 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[
    return n;
 }
 
+/* TEST ONLY (msaa-10, not for landing): PVR_VOLCANIC_LOAD_FORM=stock gives
+ * the per-sample load its form before the float-coordinate change (sr28/sr30
+ * as integers, a REPLACE LOD word); PVR_VOLCANIC_LOAD_SAMPLER=old the fixed
+ * sampler word 0x0112401fffffefff. Unset: the branch's own code.
+ */
+static bool pvr_volcanic_load_test_env(const char *name, const char *value)
+{
+   const char *env = getenv(name);
+   return env && !strcmp(env, value);
+}
+
 static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
                                                  bool per_sample,
                                                  uint32_t out[static 32])
 {
+   const bool stock_form =
+      per_sample && pvr_volcanic_load_test_env("PVR_VOLCANIC_LOAD_FORM", "stock");
+   const bool float_form = per_sample && !stock_form;
    uint32_t n = 0U;
    uint32_t w[4];
    unsigned len;
@@ -2896,10 +2910,10 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .res_fmt = 3,
       .dst_fmt = 4,
       .dest_mask = true,
-      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, per_sample ? 3U : 0U),
+      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, float_form ? 3U : 0U),
       .dst1 = pco_vreg(PCO_VOLCANIC_BANK_BIT_PRED_DST, 0U),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, 27U),
-      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, 29U),
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, stock_form ? 28U : 27U),
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, stock_form ? 30U : 29U),
       .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
       .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
       .src0_fmt = 4,
@@ -2911,7 +2925,7 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    memcpy(&out[n], w, len * sizeof(uint32_t));
    n += len;
 
-   if (per_sample) {
+   if (float_form) {
       /* The sample-index lookup word follows the coordinate data. Give
        * the 4x read the form of the compiler's texelFetch on a
        * multisampled image (the form the device reads correctly): two
@@ -2969,17 +2983,17 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .fence_wait = 1U,
       .fence_set = 0U,
       .dmn = 1U,
-      .lodm = per_sample ? 3U : 1U,
+      .lodm = float_form ? 3U : 1U,
       .chan = raw ? outputs - 1 : 3,
       .sb_mode = 3U,
       .fcnorm = !raw,
-      .nncoords = per_sample,
+      .nncoords = float_form,
       .sample_index = per_sample,
       .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
       .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-      .lod = per_sample ? pco_vreg_none() : pco_vreg(PCO_VOLCANIC_BANK_SH, 4U),
+      .lod = float_form ? pco_vreg_none() : pco_vreg(PCO_VOLCANIC_BANK_SH, 4U),
       .img_off = { 1U, 0U, 0U, 0U },
    }, w);
    assert(len == 3U && n + len <= 32U);
@@ -3228,10 +3242,14 @@ static bool pvr_volcanic_upload_bgnd_load(
     * a LOD range of 0..0, so every read is of level 0. The constant this
     * replaces, 0x0112401fffffefff, had minlod = maxlod = dadjust = 0xfff.
     */
-   const uint64_t sampler_words[2] = {
+   uint64_t sampler_words[2] = {
       pvr_volcanic_pack_tex_sampler_point_clamp(true),
       pvr_volcanic_pack_tex_sampler_word1(0U),
    };
+   if (pvr_volcanic_load_test_env("PVR_VOLCANIC_LOAD_SAMPLER", "old")) {
+      sampler_words[0] = 0x0112401fffffefffULL;
+      sampler_words[1] = 0ULL;
+   }
    memcpy(tex_block, sampler_words, 16U);
    /* +0x20..+0x3f: IMAGE_WORD0..3. */
    memcpy(tex_block + 4, image_words, 32U);
