@@ -2720,7 +2720,7 @@ static uint32_t pvr_volcanic_ta_cullmode(VkCullModeFlags cull_mode,
 
 /* One PBE emit per state-word triple: emit e loads its triple into slots
  * 3e..3e+2 and writes the tile through the PBE words of colour attachment
- * e (STATE_WORD1.mrt_index = e, as Rogue numbers its emits). Only the last
+ * e (STATE_WORD2.mrt_index = e, as stock and Rogue number their emits). Only the last
  * emit frees the pixel partition (EMITPIX.FREEP, wr_mode 3) and marks the
  * tile done; the emits before it are plain EMITPIX (wr_mode 2), as stock's
  * EOTInsertEmit (libusc) and Rogue's EOT (pvr_usc.c) do. A FREEP before the

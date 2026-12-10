@@ -117,8 +117,11 @@ SPDX-License-Identifier: MIT
 
   <struct name="STATE_WORD1" length="1">
     <field name="yuv_pack_flags" start="30" end="31" type="uint"/>
-    <field name="gamma" start="29" end="29" type="bool"/>
-    <field name="mrt_index" start="23" end="25" type="uint"/>
+    <!-- As stock's WritePBEEmitState packs them: bit 29 marks the
+         downscaled (resolve) emit, bits 23..25 are the source offset of
+         the pixel data in the output registers. -->
+    <field name="downscale" start="29" end="29" type="bool"/>
+    <field name="source_pos" start="23" end="25" type="uint"/>
     <field name="norm" start="22" end="22" type="bool"/>
     <field name="packmode" start="15" end="21" type="PACKMODE"/>
     <field name="emptytile" start="14" end="14" type="bool"/>
@@ -127,7 +130,9 @@ SPDX-License-Identifier: MIT
   </struct>
 
   <struct name="STATE_WORD2" length="1">
-    <field name="source_pos" start="2" end="5" type="uint"/>
+    <!-- The emit's index (stock: one more per emit), selecting the PBE
+         register word set pbe_word[mrt_index]. -->
+    <field name="mrt_index" start="2" end="5" type="uint"/>
     <field name="source_format" start="0" end="1" type="SOURCE_FORMAT"/>
   </struct>
 
@@ -146,7 +151,6 @@ SPDX-License-Identifier: MIT
     <field name="gamma" start="5" end="6" type="uint"/>
     <field name="fbc_mode" start="3" end="4" type="FBC_MODE"/>
     <field name="rotation" start="1" end="2" type="ROTATION"/>
-    <field name="downscale" start="0" end="0" type="bool"/>
   </struct>
 
   <struct name="REG_WORD1" length="2">

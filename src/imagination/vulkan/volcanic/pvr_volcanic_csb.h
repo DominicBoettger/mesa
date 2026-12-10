@@ -135,11 +135,14 @@ struct pvr_volcanic_tex_image_info {
 struct pvr_volcanic_pbe_info {
    pvr_dev_addr_t surface_addr;
    uint32_t packmode;
+   /* STATE_WORD2: the emit's index, selecting pbe_word[mrt_index]. */
    uint32_t mrt_index;
+   /* STATE_WORD1: source offset of the pixel data in the output registers. */
    uint32_t source_pos;
    uint32_t source_format;
    bool emptytile;
    bool norm;
+   /* sRGB target: only REG_WORD0's gamma (gamma_reg) carries it. */
    bool gamma;
    uint32_t yuv_pack_flags;
    /* PBE channel swizzle (VOLCANIC_PBESTATE_SWIZ enum). When all zero the
@@ -156,6 +159,7 @@ struct pvr_volcanic_pbe_info {
    uint32_t memlayout;
    bool dither;
    uint32_t gamma_reg;
+   /* STATE_WORD1: the PBE writes the average of the samples (resolve). */
    bool downscale;
    uint32_t fbc_mode;
    uint32_t rotation;
