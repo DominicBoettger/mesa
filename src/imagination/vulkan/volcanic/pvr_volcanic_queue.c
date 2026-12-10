@@ -1409,7 +1409,13 @@ pvr_volcanic_driver_queue_submit_jobs(struct vk_queue *vk_queue,
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
                     (sub_cmd->draw_count > 0U ||
                      sub_cmd->color_clear_mask != 0U ||
-                     sub_cmd->depth_clear || sub_cmd->stencil_clear)) {
+                     sub_cmd->depth_clear || sub_cmd->stencil_clear ||
+                     sub_cmd->color_resolve_view)) {
+            /* A render without draw and clear still runs when it resolves
+             * (a pass that only loads and resolves, or the last part of a
+             * suspended render, which resolves for all parts). One that
+             * only loads and stores leaves memory as it is and is skipped.
+             */
             result =
                pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub_cmd);
             if (result != VK_SUCCESS)
