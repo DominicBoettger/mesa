@@ -78,11 +78,6 @@
 #define PVR_TDM_PIXEL_SHAREDS 8U
 #define PVR_TDM_PIXEL_TEMPS 6U
 
-/* Point sampling with non-normalised coordinates, clamped; the background
- * load's sampler.
- */
-static const uint64_t pvr_tdm_sampler_words[2] = { 0x0112401fffffefffULL,
-                                                   0ULL };
 
 /* Size info word of a TDM PDS program (CMDTDM end of tile, DRAW w7): USC
  * shared size in 64-byte units, PDS temps, PDS data size in 4-dword units.
@@ -299,8 +294,13 @@ static bool pvr_tdm_build_pixel(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
 
    /* Texture state block: sampler at +0x00, image at +0x20. */
+   /* Sampler: the background load's, point sampling with non-normalised
+    * coordinates, clamped to edge, LOD range 0..0: the read is of the
+    * texture state's base level (a mip level's copy reads that level).
+    */
    uint64_t tex_block[8] = { 0 };
-   memcpy(&tex_block[0], pvr_tdm_sampler_words, sizeof(pvr_tdm_sampler_words));
+   tex_block[0] = pvr_volcanic_pack_tex_sampler_point_clamp(true);
+   tex_block[1] = pvr_volcanic_pack_tex_sampler_word1(0U);
    memcpy(&tex_block[4], image_words, 4U * sizeof(uint64_t));
 
    pvr_dev_addr_t tex_addr;
