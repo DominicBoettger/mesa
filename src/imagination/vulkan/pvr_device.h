@@ -219,6 +219,7 @@ struct pvr_device {
     */
    uint32_t volcanic_ds_refusal_logged;
    uint32_t volcanic_mrt_refusal_logged;
+   uint32_t volcanic_layers_refusal_logged;
 
    /* Render target state for geometry-only kicks outside a render pass. */
    struct {
