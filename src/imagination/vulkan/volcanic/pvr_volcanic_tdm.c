@@ -176,6 +176,11 @@ static void pvr_tdm_dump_words(const char *what,
  */
 #define PVR_TDM_EOT_STATE_DWORDS 3U
 
+/* PDS temps of a TDM program: stock's PDS compiler reserves twelve for
+ * every TDM program (ContextSetupForCompile, program type 2).
+ */
+#define PVR_TDM_PDS_TEMPS 12U
+
 static uint32_t pvr_tdm_build_eot_usc(uint32_t out[static 4])
 {
    uint32_t n = 0U;
@@ -263,11 +268,13 @@ static bool pvr_tdm_build_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    if (!pvr_tdm_track_upload(cmd_buffer, result, upload.pvr_bo))
       return false;
 
-   /* One USC shared unit for the three emit words; the DOUTW reads the
-    * 128 bits of temp64[0], so four PDS temps.
+   /* One USC shared unit for the three emit words. Stock's PDS compiler
+    * reserves twelve temps for every TDM program (the emit words the TDM
+    * hands over) and reports them in the info word.
     */
-   kick->eot_pds_info =
-      pvr_tdm_pds_info(PVR_TDM_EOT_STATE_DWORDS, 4U, ARRAY_SIZE(pds_data));
+   kick->eot_pds_info = pvr_tdm_pds_info(PVR_TDM_EOT_STATE_DWORDS,
+                                         PVR_TDM_PDS_TEMPS,
+                                         ARRAY_SIZE(pds_data));
    kick->eot_pds_code_offset = upload.code_offset;
    kick->eot_pds_data_offset = upload.data_offset;
    pvr_tdm_dump_words("eot usc", usc_bo->dev_addr.addr, usc_words, usc_dwords);
