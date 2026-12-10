@@ -2860,10 +2860,40 @@ static bool pvr_volcanic_load_test_env(const char *name, const char *value)
    return env && !strcmp(env, value);
 }
 
+/* TEST ONLY (msaa-11, not for landing): PVR_VOLCANIC_LOAD_RAW=sr<n> or
+ * r<n> makes the per-sample load write that register's 32 bits as the
+ * sample's value instead of the texture read (r0/r1 the coordinates, r2 the
+ * lookup word); PVR_VOLCANIC_LOAD_LOOKUP=zero gives the read a lookup word
+ * of 0 (sample 0 for every sample); PVR_VOLCANIC_LOAD_ADDR=compiler binds
+ * the image and the sampler as the compiler does (two indices, image at
+ * index, sampler at its own index, image offset 0).
+ */
+static bool pvr_volcanic_load_raw_reg(struct pco_volcanic_reg *reg)
+{
+   const char *env = getenv("PVR_VOLCANIC_LOAD_RAW");
+   if (!env)
+      return false;
+   if (env[0] == 's' && env[1] == 'r' && env[2]) {
+      *reg = pco_vreg(PCO_VOLCANIC_BANK_SR, (uint16_t)atoi(env + 2));
+      return true;
+   }
+   if (env[0] == 'r' && env[1]) {
+      *reg = pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)atoi(env + 1));
+      return true;
+   }
+   return false;
+}
+
 static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
                                                  bool per_sample,
                                                  uint32_t out[static 32])
 {
+   struct pco_volcanic_reg raw_reg;
+   const bool raw_diag = per_sample && pvr_volcanic_load_raw_reg(&raw_reg);
+   const bool lookup_zero =
+      per_sample && pvr_volcanic_load_test_env("PVR_VOLCANIC_LOAD_LOOKUP", "zero");
+   const bool addr_compiler =
+      per_sample && pvr_volcanic_load_test_env("PVR_VOLCANIC_LOAD_ADDR", "compiler");
    const bool stock_form =
       per_sample && pvr_volcanic_load_test_env("PVR_VOLCANIC_LOAD_FORM", "stock");
    const bool float_form = per_sample && !stock_form;
@@ -2883,7 +2913,8 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
          .sf = 2U,
          .tst_op0 = 2U,
          .src_sel = 2U,
-         .lut = 0xccccU,
+         /* The test's lookup word of 0: a LUT that gives 0. */
+         .lut = lookup_zero ? 0x0000U : 0xccccU,
          .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2U),
          .dst1 = pco_vreg_none(),
          .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 31U),
@@ -2974,6 +3005,59 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
 
    const unsigned outputs = DIV_ROUND_UP(bytes, 4);
 
+   if (raw_diag) {
+      /* INT.IADD r4, <reg>, sc0: the register's 32 bits, unconverted. */
+      len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_0,
+         .fence_wait = 1U,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4U),
+         .dst1 = pco_vreg_none(),
+         .src0 = raw_reg,
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
+      }, w);
+      assert(len > 0U && n + len <= 32U);
+      memcpy(&out[n], w, len * sizeof(uint32_t));
+      n += len;
+      out[n++] = 0x800101dcU;
+      for (unsigned i = 0; i < outputs; ++i) {
+         len = pco_volcanic_encode_psb_wr(&(struct pco_volcanic_psb_wr){
+            .cc = PCO_VOLCANIC_CC_ALWAYS,
+            .sf = PCO_VOLCANIC_SF_1,
+            .fence_set = 1U,
+            .fence_wait = 0U,
+            .wr_mode = 1U,
+            .end_flag = i + 1 == outputs,
+            .fmt_src0 = 2U,
+            .fmt_src1 = 1U,
+            .write_mask = 2U,
+            .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4U),
+            .src1 = pco_vreg_none(),
+            .pout = i,
+         }, w);
+         assert(len > 0U && n + len + 3U <= 32U);
+         memcpy(&out[n], w, len * sizeof(uint32_t));
+         n += len;
+         if (i + 1 < outputs) {
+            out[n++] = 0x0000029cU;
+            out[n++] = 0x80040000U;
+         }
+      }
+      out[n++] = 0x8000031cU;
+      return n;
+   }
+
    /* A U32-vector view yields one accumulator word per sample channel.
     * Narrow normalized views need the four color channels for USC packing.
     */
@@ -2990,11 +3074,11 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .nncoords = float_form,
       .sample_index = per_sample,
       .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
-      .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
+      .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, addr_compiler ? 1U : 0U),
       .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
       .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
       .lod = float_form ? pco_vreg_none() : pco_vreg(PCO_VOLCANIC_BANK_SH, 4U),
-      .img_off = { 1U, 0U, 0U, 0U },
+      .img_off = { addr_compiler ? 0U : 1U, 0U, 0U, 0U },
    }, w);
    assert(len == 3U && n + len <= 32U);
    memcpy(&out[n], w, len * sizeof(uint32_t));
@@ -3250,9 +3334,17 @@ static bool pvr_volcanic_upload_bgnd_load(
       sampler_words[0] = 0x0112401fffffefffULL;
       sampler_words[1] = 0ULL;
    }
-   memcpy(tex_block, sampler_words, 16U);
-   /* +0x20..+0x3f: IMAGE_WORD0..3. */
-   memcpy(tex_block + 4, image_words, 32U);
+   const bool addr_compiler =
+      per_sample && pvr_volcanic_load_test_env("PVR_VOLCANIC_LOAD_ADDR", "compiler");
+   if (addr_compiler) {
+      /* As a combined image sampler: image at +0x00, sampler at +0x20. */
+      memcpy(tex_block, image_words, 32U);
+      memcpy(tex_block + 4, sampler_words, 16U);
+   } else {
+      memcpy(tex_block, sampler_words, 16U);
+      /* +0x20..+0x3f: IMAGE_WORD0..3. */
+      memcpy(tex_block + 4, image_words, 32U);
+   }
 
    pvr_dev_addr_t tex_addr = PVR_DEV_ADDR_INVALID;
    if (!pvr_volcanic_cmd_upload_in_heap(cmd_buffer,
@@ -3268,9 +3360,12 @@ static bool pvr_volcanic_upload_bgnd_load(
    if (!pvr_volcanic_tex_state_index(cmd_buffer,
                                      bgnd_tex_heap,
                                      tex_addr,
-                                     0U,
-                                     &sh[0]) ||
-       !pvr_volcanic_cmd_upload(cmd_buffer,
+                                     2U,
+                                     &sh[0]))
+      return false;
+   if (addr_compiler)
+      sh[1] = sh[0] + 2U;
+   if (!pvr_volcanic_cmd_upload(cmd_buffer,
                                 8U * sizeof(uint32_t),
                                 16U,
                                 sh,
