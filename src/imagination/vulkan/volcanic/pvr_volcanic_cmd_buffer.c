@@ -3521,6 +3521,78 @@ static void pvr_volcanic_setup_color_eot(
       cmd_buffer->status = res;
 }
 
+/* Upload a background program that writes a constant colour to colour
+ * attachment 0 (the BGND clear USC and its combined 36-byte PDS blob) into
+ * the normal background bank.
+ */
+static void pvr_volcanic_upload_bgnd_clear(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   VkFormat format,
+   VkClearColorValue value)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   VkResult res;
+
+   sub_cmd->bgnd_usc_dwords = pvr_volcanic_build_bgnd_clear_usc(
+      format, value, sub_cmd->bgnd_usc_words);
+
+   struct pvr_suballoc_bo *bgnd_usc_bo = NULL;
+   res = pvr_gpu_upload_usc(device,
+                            sub_cmd->bgnd_usc_words,
+                            sub_cmd->bgnd_usc_dwords * sizeof(uint32_t),
+                            cache_line_size,
+                            &bgnd_usc_bo);
+   if (res == VK_SUCCESS) {
+      list_addtail(&bgnd_usc_bo->link, &cmd_buffer->suballoc_bo_list);
+      const pvr_dev_addr_t bgnd_exec_off = PVR_DEV_ADDR(
+         bgnd_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
+      struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
+      pvr_volcanic_emit_fragment_pds(bgnd_exec_off, 2U, false, &bgnd_pds);
+      assert(bgnd_pds.data_size_dw == 3U && bgnd_pds.code_size_dw == 1U &&
+             bgnd_pds.code[0] == 0xf4001002U);
+
+      /* Hardware CR_PDS_BGND0_BASE.shader_addr expects a contiguous 36B
+       * (9-dword) combined Fragment-Primary PDS blob: fixed 32B data
+       * segment (dw[0..2] = DOUTU data, dw[3..7] = 0) + code at +0x20.
+       */
+      uint32_t bgnd_blob[9] = { 0 };
+      bgnd_blob[0] = bgnd_pds.data[0];
+      bgnd_blob[1] = bgnd_pds.data[1];
+      bgnd_blob[2] = bgnd_pds.data[2];
+      bgnd_blob[8] = bgnd_pds.code[0];
+      memcpy(sub_cmd->bgnd_pds_blob, bgnd_blob, sizeof(bgnd_blob));
+
+      struct pvr_pds_upload bgnd_upload = { 0 };
+      res = pvr_gpu_upload_pds(device,
+                               bgnd_blob,
+                               ARRAY_SIZE(bgnd_blob),
+                               16U,
+                               NULL,
+                               0U,
+                               0U,
+                               16U,
+                               &bgnd_upload);
+      if (res == VK_SUCCESS) {
+         list_addtail(&bgnd_upload.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
+         pvr_volcanic_pack_pds_bgnd(
+            bgnd_upload.data_offset, /* shader_addr [31:4]: combined 36B blob */
+            0ULL,                    /* texunicode_addr [63:36]: unused */
+            0ULL,                    /* texturedata_addr: unused */
+            0U,                      /* usc_shared_bytes: 0 (inline LIMM) */
+            0U,                      /* tex_pds_temps: 0 */
+            0U,                      /* tex_pds_data_dw: 0 (skip tex PDS) */
+            sub_cmd->pds_bgnd);
+      } else {
+         cmd_buffer->status = res;
+      }
+   } else {
+      cmd_buffer->status = res;
+   }
+}
+
 static void pvr_volcanic_setup_render_pass_pbe_isp(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -3530,8 +3602,6 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    uint32_t height)
 {
    struct pvr_device *device = cmd_buffer->device;
-   const uint32_t cache_line_size =
-      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
 
    cmd_buffer->render_sub_cmd = sub_cmd;
    cmd_buffer->color_view = color0_iview;
@@ -3574,68 +3644,15 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    }
 
    pvr_volcanic_setup_color_eot(cmd_buffer, sub_cmd, color0_iview);
-   VkResult res = cmd_buffer->status;
 
    /* Upload BGND Clear USC + combined 36B PDS blob when color attachment 0 has LOAD_OP_CLEAR. */
    memset(sub_cmd->pds_bgnd, 0, sizeof(sub_cmd->pds_bgnd));
    memset(sub_cmd->bgnd_pds_blob, 0, sizeof(sub_cmd->bgnd_pds_blob));
    sub_cmd->bgnd_usc_dwords = 0U;
    if (color0_iview && (sub_cmd->color_clear_mask & 1U)) {
-      sub_cmd->bgnd_usc_dwords = pvr_volcanic_build_bgnd_clear_usc(
-         sub_cmd->color_format, sub_cmd->clear_values[0].color, sub_cmd->bgnd_usc_words);
-
-      struct pvr_suballoc_bo *bgnd_usc_bo = NULL;
-      res = pvr_gpu_upload_usc(device,
-                               sub_cmd->bgnd_usc_words,
-                               sub_cmd->bgnd_usc_dwords * sizeof(uint32_t),
-                               cache_line_size,
-                               &bgnd_usc_bo);
-      if (res == VK_SUCCESS) {
-         list_addtail(&bgnd_usc_bo->link, &cmd_buffer->suballoc_bo_list);
-         const pvr_dev_addr_t bgnd_exec_off = PVR_DEV_ADDR(
-            bgnd_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
-         struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
-         pvr_volcanic_emit_fragment_pds(bgnd_exec_off, 2U, false, &bgnd_pds);
-         assert(bgnd_pds.data_size_dw == 3U && bgnd_pds.code_size_dw == 1U &&
-                bgnd_pds.code[0] == 0xf4001002U);
-
-         /* Hardware CR_PDS_BGND0_BASE.shader_addr expects a contiguous 36B
-          * (9-dword) combined Fragment-Primary PDS blob: fixed 32B data
-          * segment (dw[0..2] = DOUTU data, dw[3..7] = 0) + code at +0x20.
-          */
-         uint32_t bgnd_blob[9] = { 0 };
-         bgnd_blob[0] = bgnd_pds.data[0];
-         bgnd_blob[1] = bgnd_pds.data[1];
-         bgnd_blob[2] = bgnd_pds.data[2];
-         bgnd_blob[8] = bgnd_pds.code[0];
-         memcpy(sub_cmd->bgnd_pds_blob, bgnd_blob, sizeof(bgnd_blob));
-
-         struct pvr_pds_upload bgnd_upload = { 0 };
-         res = pvr_gpu_upload_pds(device,
-                                  bgnd_blob,
-                                  ARRAY_SIZE(bgnd_blob),
-                                  16U,
-                                  NULL,
-                                  0U,
-                                  0U,
-                                  16U,
-                                  &bgnd_upload);
-         if (res == VK_SUCCESS) {
-            list_addtail(&bgnd_upload.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
-            pvr_volcanic_pack_pds_bgnd(
-               bgnd_upload.data_offset, /* shader_addr [31:4]: combined 36B blob */
-               0ULL,                    /* texunicode_addr [63:36]: unused */
-               0ULL,                    /* texturedata_addr: unused */
-               0U,                      /* usc_shared_bytes: 0 (inline LIMM) */
-               0U,                      /* tex_pds_temps: 0 */
-               0U,                      /* tex_pds_data_dw: 0 (skip tex PDS) */
-               sub_cmd->pds_bgnd);
-         } else {
-            cmd_buffer->status = res;
-         }
-      } else {
-         cmd_buffer->status = res;
-      }
+      pvr_volcanic_upload_bgnd_clear(cmd_buffer, sub_cmd,
+                                     sub_cmd->color_format,
+                                     sub_cmd->clear_values[0].color);
    }
 
    /* A partial render stores the colour tiles and a later fragment job
@@ -3679,12 +3696,23 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       spm_dwords >= 1U && spm_dwords <= 4U;
    /* A 4x load runs once per sample and reads that sample. */
    const bool per_sample = sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT;
-   /* DONT_CARE permits loading the existing contents. Use a valid normal
-    * bank too, so both banks can run with the background tag enabled.
+   /* Only LOAD_OP_LOAD (or a resumed render) loads colour attachment 0.
+    * The contents under LOAD_OP_DONT_CARE are undefined, so such a render
+    * does not read the attachment, as on Rogue. The background tag still
+    * runs the normal bank when the partial-render reload needs it (the
+    * scratch below), so that bank then writes a constant instead: the
+    * clear program with zero.
     */
    const bool normal_load = !(sub_cmd->color_clear_mask & 1U) &&
                             ((sub_cmd->color_load_mask & 1U) ||
-                             sub_cmd->spm_color_store || sub_cmd->spm_scratch);
+                             sub_cmd->spm_color_store);
+   if (cmd_buffer->status == VK_SUCCESS && color0_iview &&
+       !(sub_cmd->color_clear_mask & 1U) && !normal_load &&
+       sub_cmd->spm_scratch) {
+      const VkClearColorValue zero = { 0 };
+      pvr_volcanic_upload_bgnd_clear(cmd_buffer, sub_cmd,
+                                     sub_cmd->color_format, zero);
+   }
    if (cmd_buffer->status == VK_SUCCESS && color0_iview &&
        (normal_load || sub_cmd->spm_color_store)) {
       const struct pvr_image_view *color0 = color0_iview;
