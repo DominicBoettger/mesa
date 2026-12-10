@@ -85,12 +85,16 @@ static const uint64_t pvr_tdm_sampler_words[2] = { 0x0112401fffffefffULL,
 
 /* Size info word of a TDM PDS program (CMDTDM end of tile, DRAW w7): USC
  * shared size in 64-byte units, PDS temps, PDS data size in 4-dword units.
+ * The temps field holds the count in bits 17..21 at a granularity of two
+ * temps (stock writes temps & 0x3e there, its PDS compiler allocates temps
+ * in pairs): an odd count rounds up, or a program using one temp would
+ * get none.
  */
 static uint32_t pvr_tdm_pds_info(uint32_t usc_shared_dwords,
                                  uint32_t pds_temps,
                                  uint32_t pds_data_dwords)
 {
-   return ((pds_temps & 0x3eU) << 16) |
+   return ((ALIGN_POT(pds_temps, 2U) & 0x3eU) << 16) |
           (((usc_shared_dwords * 4U + 63U) >> 6) & 0x7fU) |
           ((((pds_data_dwords + 3U) >> 2) & 0x1fU) << 27);
 }
