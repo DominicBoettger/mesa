@@ -5087,6 +5087,8 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
       const struct pvr_volcanic_render_pass_attachment *att = &pass->attachments[index];
       pvr_volcanic_account_pout_dwords(
          &pout_dwords, state->view ? state->view->vk.format : att->format);
+      sub->color_attachment_mask |= BITFIELD_BIT(i);
+      sub->color_attachment_formats[i] = state->view ? state->view->vk.format : att->format;
       if (state->used || att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
          sub->color_load_mask |= BITFIELD_BIT(i);
       } else if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
@@ -5256,6 +5258,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          if (att->imageView != VK_NULL_HANDLE) {
             VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
             pvr_volcanic_account_pout_dwords(&pout_dwords, iv->vk.format);
+            sub_cmd->color_attachment_mask |= BITFIELD_BIT(i);
+            sub_cmd->color_attachment_formats[i] = iv->vk.format;
             if (!attachment)
                attachment = iv;
             if (i == 0)
@@ -5653,6 +5657,9 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
    sub->depth_view = prev->depth_view;
    sub->stencil_view = prev->stencil_view;
    sub->ds_multiview_or_resolve = prev->ds_multiview_or_resolve;
+   sub->color_attachment_mask = prev->color_attachment_mask;
+   memcpy(sub->color_attachment_formats, prev->color_attachment_formats,
+          sizeof(sub->color_attachment_formats));
    prev->ds_store |= sub->ds_load;
    if (cmd->render_pass) {
       unsigned index = cmd->render_pass->subpasses[cmd->subpass_idx].depth_stencil_attachment;
