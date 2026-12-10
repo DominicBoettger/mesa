@@ -3713,6 +3713,14 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pvr_volcanic_upload_bgnd_clear(cmd_buffer, sub_cmd,
                                      sub_cmd->color_format, zero);
    }
+   /* The 4x load does not read the sample it runs for yet (msaa-5 to
+    * msaa-10: a 4x load returns other memory than its sample). A render
+    * that loads its 4x colour attachment (LOAD_OP_LOAD or a resumed
+    * render) is refused at submit (pvr_volcanic_queue.c) instead of run
+    * from the wrong addresses. The partial render's reload of the 4x
+    * scratch runs only when a partial render happens and stays as it was.
+    */
+   sub_cmd->load_4x = per_sample && color0_iview && normal_load;
    if (cmd_buffer->status == VK_SUCCESS && color0_iview &&
        (normal_load || sub_cmd->spm_color_store)) {
       const struct pvr_image_view *color0 = color0_iview;
