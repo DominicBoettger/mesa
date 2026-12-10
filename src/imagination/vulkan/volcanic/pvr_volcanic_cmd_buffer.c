@@ -2749,6 +2749,9 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
     * keeping default EMITPIX.FREEP and END fw=1.
     * PVR_VOLCANIC_G4A2_BISECT=eot_no_wop_shipping skips CTRL.WOP,
     * emits shipping EMITPIX.FREEP, and END fw=0.
+    * PVR_VOLCANIC_G4A2_BISECT=eot_tdm takes the shape of stock's TDM
+    * end-of-tile program (libsrv_um gbyTQEOTCode, mode 0): no CTRL.WOP,
+    * the default EMITPIX.FREEP (emit_tile_done), END fw=0.
     */
    const char *eot_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
    const bool eot_end_fw0 =
@@ -2761,6 +2764,7 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
       eot_bisect && strcmp(eot_bisect, "eot_no_wop") == 0;
    const bool eot_no_wop_shipping =
       eot_bisect && strcmp(eot_bisect, "eot_no_wop_shipping") == 0;
+   const bool eot_tdm = eot_bisect && strcmp(eot_bisect, "eot_tdm") == 0;
 
    /* Inline CTRL.LIMM sl0..sl2 <- PBE STATE_WORD0..2 (3 consecutive SLOT regs;
     * 2-dw CTRL.LIMM requires bcc=1 / W1[10]=1 on Volcanic silicon).
@@ -2782,7 +2786,7 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
     * Opt-in eot_no_wop and eot_no_wop_shipping skip it (reference
     * single-emit EOT omits WOP on emit 0).
     */
-   if (!eot_no_wop && !eot_no_wop_shipping) {
+   if (!eot_no_wop && !eot_no_wop_shipping && !eot_tdm) {
       len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
          .op = PCO_VOLCANIC_CTRL_WOP,
       }, w);
@@ -2826,12 +2830,12 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
     */
    len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
       .op = PCO_VOLCANIC_CTRL_END,
-      .fence_wait = (eot_end_fw0 || eot_shipping ||
-                     eot_shipping_fmt2 || eot_no_wop_shipping) ? 0U : 1U,
+      .fence_wait = (eot_end_fw0 || eot_shipping || eot_shipping_fmt2 ||
+                     eot_no_wop_shipping || eot_tdm) ? 0U : 1U,
    }, w);
    assert(len == 1U &&
-          w[0] == ((eot_end_fw0 || eot_shipping ||
-                    eot_shipping_fmt2 || eot_no_wop_shipping) ? 0x8000031cU : 0x8000071cU));
+          w[0] == ((eot_end_fw0 || eot_shipping || eot_shipping_fmt2 ||
+                    eot_no_wop_shipping || eot_tdm) ? 0x8000031cU : 0x8000071cU));
    out[n++] = w[0];
 
    return n;
