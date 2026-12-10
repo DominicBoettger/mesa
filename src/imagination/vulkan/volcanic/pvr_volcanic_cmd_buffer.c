@@ -3357,8 +3357,14 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       }
       const struct pvr_image_view *color0 = color0_iview;
       uint64_t tex_block[8] = { 0 };
-      /* +0x00..+0x0f: sampler descriptor. */
-      const uint64_t sampler_words[2] = { 0x0112401fffffefffULL, 0ULL };
+      /* +0x00..+0x0f: sampler descriptor: point sampling, clamp to edge and
+       * a LOD range of 0..0, so every read is of level 0. The constant this
+       * replaces, 0x0112401fffffefff, had minlod = maxlod = dadjust = 0xfff.
+       */
+      const uint64_t sampler_words[2] = {
+         pvr_volcanic_pack_tex_sampler_point_clamp(true),
+         pvr_volcanic_pack_tex_sampler_word1(0U),
+      };
       memcpy(tex_block, sampler_words, 16U);
       /* +0x20..+0x3f: color0 IMAGE_WORD0..3 (exact VA/stride/dims/format). */
       memcpy(tex_block + 4, color0->image_state[0].words, 16U);
