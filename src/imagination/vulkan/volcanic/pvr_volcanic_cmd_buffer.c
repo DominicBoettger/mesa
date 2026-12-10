@@ -5279,6 +5279,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          pRenderingInfo->pDepthAttachment, pRenderingInfo->pStencilAttachment,
       };
       sub_cmd->ds_multiview_or_resolve = pRenderingInfo->viewMask != 0;
+      sub_cmd->view_mask = pRenderingInfo->viewMask;
       for (unsigned i = 0; i < ARRAY_SIZE(ds); i++) {
          if (!ds[i] || !ds[i]->imageView)
             continue;
@@ -5658,6 +5659,7 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
    sub->stencil_view = prev->stencil_view;
    sub->ds_multiview_or_resolve = prev->ds_multiview_or_resolve;
    sub->color_attachment_mask = prev->color_attachment_mask;
+   sub->view_mask = prev->view_mask;
    memcpy(sub->color_attachment_formats, prev->color_attachment_formats,
           sizeof(sub->color_attachment_formats));
    prev->ds_store |= sub->ds_load;

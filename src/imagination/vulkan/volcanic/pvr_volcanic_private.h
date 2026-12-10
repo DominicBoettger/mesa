@@ -553,6 +553,8 @@ struct pvr_volcanic_sub_cmd {
     */
    uint32_t color_attachment_mask;
    VkFormat color_attachment_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   /* Dynamic rendering's view mask (0 without multiview). */
+   uint32_t view_mask;
    uint32_t isp_ctl;
    uint32_t isp_xtp_pipe_enable;
    uint32_t pbe_state_words[3];

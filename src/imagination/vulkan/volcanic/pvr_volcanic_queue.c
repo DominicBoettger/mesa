@@ -844,6 +844,28 @@ refuse_mrt(struct pvr_device *device, const struct pvr_volcanic_sub_cmd *sub)
    return true;
 }
 
+/* The fragment job renders layer zero only: Volcanic has no multiview
+ * and no layered rendering yet (no job per view, the PBE writes the
+ * view's base layer). A render over more than one layer or view would
+ * leave the others unwritten, so it is refused here; name it, for the
+ * first few such renders.
+ */
+static bool
+refuse_layers(struct pvr_device *device, const struct pvr_volcanic_sub_cmd *sub)
+{
+   if (!sub->rt_dataset || sub->rt_dataset->layers <= 1U)
+      return false;
+   if (p_atomic_inc_return(&device->volcanic_layers_refusal_logged) <= 4U) {
+      mesa_logw("pvr: Volcanic renders one layer only (no multiview or layered "
+                "rendering yet), render refused: layers=%u view_mask=0x%x "
+                "colour_format=%s samples=%u",
+                sub->rt_dataset->layers, sub->view_mask,
+                sub->color_format ? vk_Format_to_str(sub->color_format) : "none",
+                (unsigned)sub->samples);
+   }
+   return true;
+}
+
 static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -966,6 +988,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    if (refuse_mrt(device, sub_cmd))
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Volcanic render with more than colour attachment 0");
+   if (refuse_layers(device, sub_cmd))
+      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Volcanic render over more than one layer");
    if (dev_info->quirks.has_laguna_d24s8 && sub_cmd->ds_aspects &&
        !pack_ds_zls(dev_info, sub_cmd, &frag_info) &&
        !pack_ds_in_tile(sub_cmd, &frag_info)) {
