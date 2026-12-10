@@ -2858,23 +2858,27 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    /* PVR_VOLCANIC_LOAD_BISECT (diagnosis only) changes the 4x load program:
     * "pixel" packs the position from sr27/sr29 (the per-pixel registers)
     * and keeps the sample index, "flat" builds the per-pixel program (no
-    * sample index, sr27/sr29) for the 4x load too.
+    * sample index, sr27/sr29) for the 4x load too, "noindex" keeps the
+    * per-sample position (sr28/sr30) without the sample index.
     */
    bool pixel_pos = !per_sample;
+   bool use_index = per_sample;
    if (per_sample) {
       const char *lb = getenv("PVR_VOLCANIC_LOAD_BISECT");
       static bool lb_logged;
       if (lb && strcmp(lb, "flat") == 0)
          per_sample = false;
       pixel_pos = !per_sample || (lb && strcmp(lb, "pixel") == 0);
+      use_index = per_sample && !(lb && strcmp(lb, "noindex") == 0);
       if (lb && !lb_logged) {
          lb_logged = true;
-         fprintf(stderr, "PVR_LOAD_BISECT=%s per_sample=%u pixel_pos=%u\n",
-                 lb, per_sample, pixel_pos);
+         fprintf(stderr,
+                 "PVR_LOAD_BISECT=%s per_sample=%u pixel_pos=%u index=%u\n",
+                 lb, per_sample, pixel_pos, use_index);
       }
    }
 
-   if (per_sample) {
+   if (use_index) {
       /* A program that runs once per sample (4x, as stock's 4X SPM load
        * program) first forms the sample's lookup word in r2: a BIT with
        * the 16-bit LUT 0xcccc over sc31 and sr16. The sample below reads it
@@ -2939,7 +2943,7 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .chan = raw ? outputs - 1 : 3,
       .sb_mode = 3U,
       .fcnorm = !raw,
-      .sample_index = per_sample,
+      .sample_index = use_index,
       .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
@@ -3194,6 +3198,41 @@ static bool pvr_volcanic_upload_bgnd_load(
    memcpy(tex_block, sampler_words, 16U);
    /* +0x20..+0x3f: IMAGE_WORD0..3. */
    memcpy(tex_block + 4, image_words, 32U);
+
+   /* PVR_VOLCANIC_LOAD_TEX (diagnosis only) changes the texture state of a
+    * 4x load: "array" is stock's (SetupTextureStateWordsForSPM): the
+    * samples as depth slices (IMAGE_WORD1 depth = samples - 1) of a 1X
+    * texture; "wide" reads one 1X texture twice as wide and high.
+    */
+   if (per_sample) {
+      const char *lt = getenv("PVR_VOLCANIC_LOAD_TEX");
+      static bool lt_logged;
+      if (lt && (strcmp(lt, "array") == 0 || strcmp(lt, "wide") == 0)) {
+         pvr_cmd_struct(TEXSTATE_IMAGE_WORD0) w0 =
+            pvr_csb_unpack(&tex_block[4], TEXSTATE_IMAGE_WORD0);
+         pvr_cmd_struct(TEXSTATE_IMAGE_WORD1) w1 =
+            pvr_csb_unpack(&tex_block[5], TEXSTATE_IMAGE_WORD1);
+         pvr_cmd_struct(TEXSTATE_IMAGE_WORD2) w2 =
+            pvr_csb_unpack(&tex_block[6], TEXSTATE_IMAGE_WORD2);
+         w2.smpcnt = VOLCANIC_TEXSTATE_SMPCNT_1X;
+         if (lt[0] == 'a') {
+            w1.depth = 3U;
+         } else {
+            w0.width = (w0.width + 1U) * 2U - 1U;
+            w0.height = (w0.height + 1U) * 2U - 1U;
+         }
+         pvr_cmd_pack(TEXSTATE_IMAGE_WORD0)(&tex_block[4], &w0);
+         pvr_cmd_pack(TEXSTATE_IMAGE_WORD1)(&tex_block[5], &w1);
+         pvr_cmd_pack(TEXSTATE_IMAGE_WORD2)(&tex_block[6], &w2);
+      }
+      if (lt && !lt_logged) {
+         lt_logged = true;
+         fprintf(stderr,
+                 "PVR_LOAD_TEX=%s w0=%016" PRIx64 " w1=%016" PRIx64
+                 " w2=%016" PRIx64 " w3=%016" PRIx64 "\n",
+                 lt, tex_block[4], tex_block[5], tex_block[6], tex_block[7]);
+      }
+   }
 
    pvr_dev_addr_t tex_addr = PVR_DEV_ADDR_INVALID;
    if (!pvr_volcanic_cmd_upload_in_heap(cmd_buffer,
