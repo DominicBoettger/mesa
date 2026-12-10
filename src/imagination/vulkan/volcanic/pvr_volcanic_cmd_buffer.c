@@ -2815,6 +2815,16 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[
            w[1] == (eot_shipping_fmt2 ? 0x09000030U
                                       : (eot_shipping || eot_no_wop_shipping) ? 0x01000030U : 0x21000030U) &&
            w[2] == (eot_shipping_fmt2 ? 0x8000100eU : 0x8000000eU)));
+#ifndef NDEBUG
+   {
+      /* Only the last emit frees the partition and marks the tile done. */
+      struct pco_volcanic_psb_wr dec;
+      unsigned dec_len;
+      assert(pco_volcanic_decode_psb_wr(w, len, &dec, &dec_len) &&
+             dec_len == len && dec.wr_mode == (last ? 3U : 2U) &&
+             (!dec.emit_tile_done || last) && (!dec.end_flag || last));
+   }
+#endif
    memcpy(&out[n], w, len * sizeof(uint32_t));
    n += len;
    }
