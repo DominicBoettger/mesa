@@ -1202,8 +1202,8 @@ void pvr_volcanic_pack_pbe_state_words(const struct pvr_volcanic_pbe_info *info,
 
    pvr_csb_pack (&state_words_out[1], PBESTATE_STATE_WORD1, w1) {
       w1.yuv_pack_flags = info->yuv_pack_flags;
-      w1.gamma = info->gamma;
-      w1.mrt_index = info->mrt_index;
+      w1.downscale = info->downscale;
+      w1.source_pos = info->source_pos;
       w1.norm = info->norm;
       w1.packmode = info->packmode;
       w1.emptytile = false;
@@ -1213,7 +1213,7 @@ void pvr_volcanic_pack_pbe_state_words(const struct pvr_volcanic_pbe_info *info,
    }
 
    pvr_csb_pack (&state_words_out[2], PBESTATE_STATE_WORD2, w2) {
-      w2.source_pos = info->source_pos;
+      w2.mrt_index = info->mrt_index;
       w2.source_format = info->source_format;
    }
 }
@@ -1257,7 +1257,6 @@ void pvr_volcanic_pack_pbe_reg_words(const struct pvr_volcanic_pbe_info *info,
       r0.gamma = info->gamma_reg;
       r0.fbc_mode = info->fbc_mode;
       r0.rotation = info->rotation;
-      r0.downscale = info->downscale;
    }
 
    pvr_csb_pack (&reg_words_out[1], PBESTATE_REG_WORD1, r1) {
