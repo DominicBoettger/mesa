@@ -3483,15 +3483,43 @@ static void pvr_volcanic_setup_color_eot(
    unsigned emits = 1U;
    memcpy(state_words[0], sub_cmd->pbe_state_words, sizeof(state_words[0]));
    memset(sub_cmd->resolve_pbe_reg_words, 0, sizeof(sub_cmd->resolve_pbe_reg_words));
+   /* Diagnosis only (msaa-5): "first" puts the resolve before the sample
+    * store; "mirror" see color_mirror_view.
+    */
+   const char *resolve_bisect = getenv("PVR_VOLCANIC_RESOLVE_BISECT");
+   const bool resolve_first = resolve_bisect && strcmp(resolve_bisect, "first") == 0;
    if (resolve && store) {
       struct pvr_volcanic_pbe_info resolve_info = { 0 };
       pvr_volcanic_fill_pbe_info(sub_cmd, resolve, &resolve_info);
       resolve_info.downscale = true;
-      resolve_info.mrt_index = 1U;
-      pvr_volcanic_pack_pbe_state_words(&resolve_info, state_words[1]);
-      pvr_volcanic_pack_pbe_reg_words(&resolve_info, sub_cmd->resolve_pbe_reg_words);
+      if (resolve_first) {
+         /* Emit 0 resolves (mrt_index 0), emit 1 stores the samples. */
+         uint64_t store_reg_words[3];
+         memcpy(store_reg_words, sub_cmd->pbe_reg_words, sizeof(store_reg_words));
+         pbe_info.mrt_index = 1U;
+         pvr_volcanic_pack_pbe_state_words(&pbe_info, state_words[1]);
+         pvr_volcanic_pack_pbe_state_words(&resolve_info, state_words[0]);
+         pvr_volcanic_pack_pbe_reg_words(&resolve_info, sub_cmd->pbe_reg_words);
+         memcpy(sub_cmd->resolve_pbe_reg_words, store_reg_words,
+                sizeof(store_reg_words));
+      } else {
+         resolve_info.mrt_index = 1U;
+         pvr_volcanic_pack_pbe_state_words(&resolve_info, state_words[1]);
+         pvr_volcanic_pack_pbe_reg_words(&resolve_info, sub_cmd->resolve_pbe_reg_words);
+      }
+      emits = 2U;
+   } else if (!resolve && color0_iview && sub_cmd->color_mirror_view) {
+      struct pvr_volcanic_pbe_info mirror_info = { 0 };
+      pvr_volcanic_fill_pbe_info(sub_cmd, sub_cmd->color_mirror_view, &mirror_info);
+      mirror_info.mrt_index = 1U;
+      pvr_volcanic_pack_pbe_state_words(&mirror_info, state_words[1]);
+      pvr_volcanic_pack_pbe_reg_words(&mirror_info, sub_cmd->resolve_pbe_reg_words);
       emits = 2U;
    }
+   if (resolve_bisect)
+      fprintf(stderr, "PVR_RESOLVE_BISECT=%s emits=%u resolve=%u store=%u mirror=%u samples=%u\n",
+              resolve_bisect, emits, resolve != NULL, store,
+              sub_cmd->color_mirror_view != NULL, (unsigned)sub_cmd->samples);
 
    /* Upload per-pass EOT Path A USC (inline CTRL.LIMM of each emit's state
     * words + CTRL.WOP + ISA_PSB_WR EMITPIX per emit, FREEP on the last +
@@ -5219,8 +5247,15 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
        * render only with both background triples set, also when depth and
        * stencil stay in the tile; the queue refuses what it cannot pack.
        */
+      /* PVR_VOLCANIC_RESOLVE_BISECT=mirror (diagnosis): a second colour
+       * attachment only receives the mirror emit, the render keeps the SPM
+       * colour path of attachment 0.
+       */
+      const char *mirror_env = getenv("PVR_VOLCANIC_RESOLVE_BISECT");
+      const bool mirror_bisect = mirror_env && strcmp(mirror_env, "mirror") == 0 &&
+                                 pRenderingInfo->colorAttachmentCount == 2 && ccount == 2;
       sub_cmd->spm_color_store =
-         pRenderingInfo->colorAttachmentCount == 1 && ccount == 1 &&
+         ((pRenderingInfo->colorAttachmentCount == 1 && ccount == 1) || mirror_bisect) &&
          !pRenderingInfo->viewMask &&
          ((!resuming && !suspending && !has_depth && !has_stencil) ||
           (cmd_buffer->device->pdevice->dev_info.quirks.has_laguna_d24s8 &&
@@ -5281,6 +5316,16 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             cmd_buffer, sub_cmd, color0_iview,
             pvr_image_view_from_handle(att0->resolveImageView),
             att0->resolveMode);
+      }
+      {
+         const char *rb = getenv("PVR_VOLCANIC_RESOLVE_BISECT");
+         sub_cmd->color_mirror_view = NULL;
+         if (rb && strcmp(rb, "mirror") == 0 && ccount >= 2U && color0_iview &&
+             sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT &&
+             pRenderingInfo->pColorAttachments[1].imageView &&
+             cmd_buffer->device->pdevice->dev_info.quirks.has_laguna_color_attachments)
+            sub_cmd->color_mirror_view =
+               pvr_image_view_from_handle(pRenderingInfo->pColorAttachments[1].imageView);
       }
 
       const uint32_t w = attachment ? attachment->vk.extent.width :

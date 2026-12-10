@@ -538,6 +538,11 @@ struct pvr_volcanic_sub_cmd {
     * VK_RESOLVE_MODE_AVERAGE when the format allows it.
     */
    const struct pvr_image_view *color_resolve_view;
+   /* PVR_VOLCANIC_RESOLVE_BISECT=mirror (diagnosis): a single-sample render
+    * with a second colour attachment writes colour attachment 0's pixels
+    * into it with a second PBE emit (mrt_index 1, no downscale).
+    */
+   const struct pvr_image_view *color_mirror_view;
    bool depth_clear;
    bool stencil_clear;
    uint8_t stencil_clear_value;
