@@ -60,6 +60,8 @@ struct pvr_volcanic_render_ctx {
    struct pvr_bo *vdm_state_bo;
    struct pvr_bo *geom_state_bo;
    struct pvr_bo *context_state_3d_bo;
+   /* Render submits on this context, for PVR_VOLCANIC_JOBLOG. */
+   uint32_t joblog_submits;
 };
 
 /* TDM context store buffer of one core (libsrv_um TQ_ContextSwitchBuffer). */

@@ -896,6 +896,81 @@ refuse_layers(struct pvr_device *device, const struct pvr_volcanic_sub_cmd *sub)
    return true;
 }
 
+/* PVR_VOLCANIC_JOBLOG=N: one stderr line per render submit, so that a
+ * kernel reset naming the fragment queue's seqno can be matched to the render
+ * that caused it. Every render submit queues a partial-render and a full
+ * fragment job (seqnos 2n-1 and 2n of the context's fragment queue when the
+ * kernel counts both). The first N submits also carry both fragment streams
+ * in hex; later ones only multisampled or depth/stencil renders, without hex.
+ * Unset: nothing is logged.
+ */
+static int
+pvr_volcanic_joblog_limit(void)
+{
+   static int limit = -2;
+   if (limit == -2) {
+      const char *env = getenv("PVR_VOLCANIC_JOBLOG");
+      limit = env && *env ? atoi(env) : -1;
+   }
+   return limit;
+}
+
+static void
+pvr_volcanic_joblog_hex(FILE *f, const char *name, const uint8_t *stream, uint32_t len)
+{
+   fprintf(f, " %s=", name);
+   for (uint32_t i = 0U; i + 4U <= len; i += 4U) {
+      uint32_t w;
+      memcpy(&w, stream + i, sizeof(w));
+      fprintf(f, "%s%08x", i ? "," : "", w);
+   }
+}
+
+static void
+pvr_volcanic_joblog(struct pvr_volcanic_render_ctx *render_ctx,
+                    const struct pvr_volcanic_sub_cmd *sub,
+                    const struct pvr_winsys_render_submit_info *info)
+{
+   const int limit = pvr_volcanic_joblog_limit();
+   if (limit < 0)
+      return;
+
+   const uint32_t n = p_atomic_inc_return(&render_ctx->joblog_submits);
+   const bool full = n <= (uint32_t)limit;
+   if (!full && sub->samples <= 1U && !sub->ds_aspects)
+      return;
+
+   const struct pvr_image_view *ds_view = sub->depth_view ? sub->depth_view : sub->stencil_view;
+   bool resolve = false;
+   for (uint32_t i = 0U; i < ARRAY_SIZE(sub->resolve_pbe_reg_words); i++)
+      resolve |= sub->resolve_pbe_reg_words[i] != 0U;
+
+   flockfile(stderr);
+   fprintf(stderr,
+           "PVR_JOBLOG n=%u fragq=%u,%u job=%u fb=%ux%u samples=%u draws=%u "
+           "colour=%s colour_n=%u ds=%s aspects=%s load=%s store=%s "
+           "spm_direct=%u spm_scratch=%u resolve=%u clear=0x%x cload=0x%x "
+           "frag_len=%u pr_len=%u",
+           n, 2U * n - 1U, 2U * n, info->job_num, sub->fb_width, sub->fb_height,
+           (unsigned)sub->samples, sub->draw_count,
+           sub->color_format ? vk_Format_to_str(sub->color_format) : "none",
+           sub->clear_value_count,
+           ds_view ? vk_Format_to_str(ds_view->vk.format) : "none",
+           ds_aspect_str(sub->ds_aspects), ds_aspect_str(sub->ds_load),
+           ds_aspect_str(sub->ds_store), (unsigned)sub->spm_color_store,
+           (unsigned)sub->spm_scratch, (unsigned)resolve,
+           sub->color_clear_mask, sub->color_load_mask,
+           info->fragment.fw_stream_len, info->fragment_pr.fw_stream_len);
+   if (full) {
+      pvr_volcanic_joblog_hex(stderr, "frag", info->fragment.fw_stream,
+                              info->fragment.fw_stream_len);
+      pvr_volcanic_joblog_hex(stderr, "pr", info->fragment_pr.fw_stream,
+                              info->fragment_pr.fw_stream_len);
+   }
+   fputc('\n', stderr);
+   funlockfile(stderr);
+}
+
 static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -1244,6 +1319,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       }
       fprintf(stderr, "\n");
    }
+
+   pvr_volcanic_joblog(render_ctx, sub_cmd, &submit_info);
 
    RANGO_PHASE(winsys, GRAPHICS_WINSYS, sub_cmd, -1, 0);
    result = device->ws->ops->render_submit(render_ctx->ws_ctx,
