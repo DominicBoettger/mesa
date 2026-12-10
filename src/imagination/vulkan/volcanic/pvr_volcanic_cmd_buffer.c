@@ -2861,7 +2861,8 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       /* A program that runs once per sample (4x, as stock's 4X SPM load
        * program) first forms the sample's lookup word in r2: a BIT with
        * the 16-bit LUT 0xcccc over sc31 and sr16. The sample below reads it
-       * with its sample-index flag.
+       * with its sample-index flag, after its two coordinate words in r0
+       * and r1.
        */
       len = pco_volcanic_encode_bit(&(struct pco_volcanic_bit){
          .cc = PCO_VOLCANIC_CC_EXEC_MASK,
@@ -2881,10 +2882,13 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       n += len;
    }
 
-   /* Pack the tile position into r0 as two 16-bit integers: sr27 (x) and
-    * sr29 (y) for a program that runs once per pixel, sr28 and sr30 for one
-    * that runs once per sample. The INT encoder does not model W1 bits 1
-    * and 28 of this pack; both are set.
+   /* Pack the pixel position, sr27 (x) and sr29 (y), into one register as
+    * two 16-bit integers: into r0 for a program that runs once per pixel,
+    * into r3 for one that runs once per sample, which converts it to
+    * float coordinates below. Stock's 4X program reads sr28 and sr30
+    * instead, with integer coordinates; the float form needs the pixel.
+    * The INT encoder does not model W1 bits 1 and 28 of this pack; both
+    * are set.
     */
    len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
       .op = 11,
@@ -2892,10 +2896,10 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .res_fmt = 3,
       .dst_fmt = 4,
       .dest_mask = true,
-      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, per_sample ? 3U : 0U),
       .dst1 = pco_vreg(PCO_VOLCANIC_BANK_BIT_PRED_DST, 0U),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, per_sample ? 28U : 27U),
-      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, per_sample ? 30U : 29U),
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, 27U),
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, 29U),
       .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
       .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
       .src0_fmt = 4,
@@ -2906,6 +2910,53 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    assert(per_sample || (w[0] == 0x4301e1e0U && w[1] == 0xd091a13aU));
    memcpy(&out[n], w, len * sizeof(uint32_t));
    n += len;
+
+   if (per_sample) {
+      /* The sample-index lookup word follows the coordinate data. Give
+       * the 4x read the form of the compiler's texelFetch on a
+       * multisampled image (the form the device reads correctly): two
+       * non-normalized float coordinates at the texel centre in r0 and r1,
+       * the lookup word in r2, no LOD word. Unpack the packed position
+       * (U1616 to two F32, as pco's unpck), then add 0.5 (sc42) to each.
+       */
+      len = pco_volcanic_encode_mov(&(struct pco_volcanic_mov){
+         .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = 1U,
+         .fence_set = 1U,
+         .fence_wait = 0U,
+         .elem_size = 0U,
+         .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .src = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 3U),
+         .bst_len = pco_vreg_none(),
+         .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
+         .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, 82U),
+         .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 2U),
+      }, w);
+      assert(len > 0U && n + len <= 32U);
+      memcpy(&out[n], w, len * sizeof(uint32_t));
+      n += len;
+      for (unsigned c = 0; c < 2; c++) {
+         len = pco_volcanic_encode_fop(&(struct pco_volcanic_fop){
+            .op = PCO_VOLCANIC_FOP_FADD,
+            .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+            .sf = PCO_VOLCANIC_SF_NONE,
+            .fence_wait = c == 0 ? 1U : 0U,
+            .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, c),
+            .dst1 = pco_vreg_none(),
+            .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, c),
+            .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+            .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 42U),
+            .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         }, w);
+         assert(len > 0U && n + len <= 32U);
+         memcpy(&out[n], w, len * sizeof(uint32_t));
+         n += len;
+      }
+   }
 
    const unsigned outputs = DIV_ROUND_UP(bytes, 4);
 
@@ -2918,16 +2969,17 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .fence_wait = 1U,
       .fence_set = 0U,
       .dmn = 1U,
-      .lodm = 1U,
+      .lodm = per_sample ? 3U : 1U,
       .chan = raw ? outputs - 1 : 3,
       .sb_mode = 3U,
       .fcnorm = !raw,
+      .nncoords = per_sample,
       .sample_index = per_sample,
       .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
       .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-      .lod = pco_vreg(PCO_VOLCANIC_BANK_SH, 4U),
+      .lod = per_sample ? pco_vreg_none() : pco_vreg(PCO_VOLCANIC_BANK_SH, 4U),
       .img_off = { 1U, 0U, 0U, 0U },
    }, w);
    assert(len == 3U && n + len <= 32U);
