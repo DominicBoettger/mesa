@@ -3646,14 +3646,20 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
     * in two). Laguna refuses a colour render without the partial-render
     * background, so a render left without either path cannot run there.
     */
+   /* The scratch buffer is a surface of its own, so the attachment's mip
+    * level, array layer and view type do not matter to it; the direct
+    * path stores into the attachment and keeps to its first level and
+    * layer of a 2D view.
+    */
    const bool spm_base =
       sub_cmd->spm_color_store &&
       device->pdevice->dev_info.quirks.has_laguna_geom_shared_regs &&
-      rt_dataset && rt_dataset->layers == 1 && color0_iview &&
-      color0_iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
-      color0_iview->vk.base_mip_level == 0;
+      rt_dataset && rt_dataset->layers == 1 && color0_iview;
    const bool spm_direct =
-      spm_base && sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT &&
+      spm_base && color0_iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
+      color0_iview->vk.base_mip_level == 0 &&
+      color0_iview->vk.base_array_layer == 0 &&
+      sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT &&
       sub_cmd->color_store_mask == 1 &&
       (color0_iview->vk.format == VK_FORMAT_B8G8R8A8_UNORM ||
        color0_iview->vk.format == VK_FORMAT_R8G8B8A8_UNORM);
@@ -5231,11 +5237,13 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
        * depth/stencil attachment keeps the SPM colour path. Laguna takes a
        * render only with both background triples set, also when depth and
        * stencil stay in the tile; the queue refuses what it cannot pack.
+       * A suspended or resumed render is a render of its own here (it
+       * loads and stores its colour), so it keeps the path too.
        */
       sub_cmd->spm_color_store =
          pRenderingInfo->colorAttachmentCount == 1 && ccount == 1 &&
          !pRenderingInfo->viewMask &&
-         ((!resuming && !suspending && !has_depth && !has_stencil) ||
+         ((!has_depth && !has_stencil) ||
           (cmd_buffer->device->pdevice->dev_info.quirks.has_laguna_d24s8 &&
            (has_depth || has_stencil)));
       sub_cmd->clear_value_count = ccount;
