@@ -149,6 +149,22 @@ static uint32_t pvr_tdm_usc_offset(const struct pvr_device *device,
    return (uint32_t)(bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
 }
 
+/* PVR_DEBUG=cs: print a program's words as uploaded, for the device
+ * bisection of TDM jobs (the kernel's reset dump does not map them).
+ */
+static void pvr_tdm_dump_words(const char *what,
+                               uint64_t addr,
+                               const uint32_t *words,
+                               uint32_t count)
+{
+   if (!PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
+      return;
+   fprintf(stderr, "[pvr-volcanic] TDM %s 0x%" PRIx64 ":", what, addr);
+   for (uint32_t i = 0U; i < count; i++)
+      fprintf(stderr, " %08x", words[i]);
+   fprintf(stderr, "\n");
+}
+
 /* End-of-tile programs: USC emit with the destination's PBE state words, and
  * the PDS program that kicks it.
  */
@@ -194,6 +210,11 @@ static bool pvr_tdm_build_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    kick->eot_pds_info = pvr_tdm_pds_info(1U, pds.temps_used, pds.data_size_dw);
    kick->eot_pds_code_offset = upload.code_offset;
    kick->eot_pds_data_offset = upload.data_offset;
+   pvr_tdm_dump_words("eot usc", usc_bo->dev_addr.addr, usc_words, usc_dwords);
+   pvr_tdm_dump_words("eot pds data", upload.data_offset, pds.data,
+                      pds.data_size_dw);
+   pvr_tdm_dump_words("eot pds code", upload.code_offset, pds.code,
+                      pds.code_size_dw);
    return true;
 }
 
@@ -289,6 +310,17 @@ static bool pvr_tdm_build_pixel(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                &pixel_upload);
    if (!pvr_tdm_track_upload(cmd_buffer, result, pixel_upload.pvr_bo))
       return false;
+
+   pvr_tdm_dump_words("sa shareds", sh_addr.addr, shareds,
+                      PVR_TDM_PIXEL_SHAREDS);
+   pvr_tdm_dump_words("sa pds data", sa_upload.data_offset, sa_pds.data,
+                      sa_pds.data_size_dw);
+   pvr_tdm_dump_words("sa pds code", sa_upload.code_offset, sa_pds.code,
+                      sa_pds.code_size_dw);
+   pvr_tdm_dump_words("pixel usc", usc_bo->dev_addr.addr, usc_words,
+                      usc_dwords);
+   pvr_tdm_dump_words("pixel pds", pixel_upload.data_offset, pixel_blob,
+                      ARRAY_SIZE(pixel_blob));
 
    draw_words[0] = sa_upload.code_offset & ~0xfU;
    draw_words[1] = pixel_upload.data_offset & ~0xfU;
