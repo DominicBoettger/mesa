@@ -3254,11 +3254,12 @@ fail:
    return false;
 }
 
-/* Partial render of a 4x colour attachment through a scratch buffer, as
+/* Partial render of a colour attachment through a scratch buffer, as
  * stock (CreateSPMScratchBuffer, SetupNextPBEStateForSPM,
  * CreateSPMBackgroundObject) and Rogue do: the partial-render fragment job
- * stores every sample of the tile as one U32 word into a twiddled scratch
- * surface, and its background object reads them back once per sample.
+ * stores every sample of the tile as one U32 word (the output register,
+ * raw, whatever the attachment's format) into a twiddled scratch surface,
+ * and its background object reads them back, once per sample for 4x.
  */
 static void pvr_volcanic_setup_spm_scratch(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -3324,10 +3325,11 @@ static void pvr_volcanic_setup_spm_scratch(
       .texformat = VOLCANIC_TEXSTATE_FORMAT_U32,
       .textype = VOLCANIC_TEXSTATE_TEXTYPE_2D,
       .num_mip_levels = 1U,
-      .smpcnt = VOLCANIC_TEXSTATE_SMPCNT_4X,
+      .smpcnt = samples == VK_SAMPLE_COUNT_4_BIT ? VOLCANIC_TEXSTATE_SMPCNT_4X
+                                                 : VOLCANIC_TEXSTATE_SMPCNT_1X,
       .texaddr = addr,
    };
-   assert(samples == VK_SAMPLE_COUNT_4_BIT);
+   assert(samples == VK_SAMPLE_COUNT_1_BIT || samples == VK_SAMPLE_COUNT_4_BIT);
    uint64_t image_words[4] = { 0 };
    pvr_volcanic_pack_tex_image_words(&tex, image_words);
 
@@ -3335,7 +3337,8 @@ static void pvr_volcanic_setup_spm_scratch(
    uint32_t usc_words[32];
    uint32_t usc_dwords;
    uint32_t blob[9];
-   pvr_volcanic_upload_bgnd_load(cmd_buffer, image_words, 4U, true, true,
+   pvr_volcanic_upload_bgnd_load(cmd_buffer, image_words, 4U, true,
+                                 samples == VK_SAMPLE_COUNT_4_BIT,
                                  sub_cmd->spm_bgnd, &tex_addr, usc_words,
                                  &usc_dwords, blob);
 }
@@ -3611,25 +3614,32 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    }
 
    /* A partial render stores the colour tiles and a later fragment job
-    * reloads them. Single-sample UNORM stores them directly into the colour
-    * attachment and reloads them from there (our own path; stock uses its
-    * scratch path for every sample count). 4x stores every sample into a
-    * scratch buffer, as stock and Rogue do. Other cases need their own SPM
-    * state.
+    * reloads them. Single-sample, stored B8G8R8A8/R8G8B8A8 UNORM stores
+    * them directly into the colour attachment and reloads them from there
+    * (our own path, the one the device has run longest). Every other
+    * colour format whose tile holds one dword per sample stores the tile's
+    * output register raw into a scratch buffer and reloads it, as stock
+    * does for every format and sample count (CreateSPMScratchBuffer,
+    * SetupNextPBEStateForSPM) and Rogue does; for 4x every sample. Wider
+    * formats need more dwords per sample and their own SPM state.
     */
-   const bool spm_shape =
+   const bool spm_base =
       sub_cmd->spm_color_store &&
       device->pdevice->dev_info.quirks.has_laguna_geom_shared_regs &&
-      sub_cmd->color_store_mask == 1 &&
       rt_dataset && rt_dataset->layers == 1 && color0_iview &&
       color0_iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
-      color0_iview->vk.base_mip_level == 0 &&
+      color0_iview->vk.base_mip_level == 0;
+   const bool spm_direct =
+      spm_base && sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT &&
+      sub_cmd->color_store_mask == 1 &&
       (color0_iview->vk.format == VK_FORMAT_B8G8R8A8_UNORM ||
        color0_iview->vk.format == VK_FORMAT_R8G8B8A8_UNORM);
-   sub_cmd->spm_color_store =
-      spm_shape && sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT;
+   sub_cmd->spm_color_store = spm_direct;
    sub_cmd->spm_scratch =
-      spm_shape && sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT;
+      spm_base && !spm_direct &&
+      (sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT ||
+       sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT) &&
+      pvr_get_pbe_accum_format_size_in_bytes(color0_iview->vk.format) <= 4U;
    /* A 4x load runs once per sample and reads that sample. */
    const bool per_sample = sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT;
    /* DONT_CARE permits loading the existing contents. Use a valid normal

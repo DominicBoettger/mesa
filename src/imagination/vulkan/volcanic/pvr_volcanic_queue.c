@@ -798,12 +798,15 @@ log_ds_refusal(struct pvr_device *device, const struct pvr_volcanic_sub_cmd *sub
    const struct pvr_image_view *view = sub->depth_view ? sub->depth_view : sub->stencil_view;
    const struct pvr_image *image = view ? pvr_image_view_get_image(view) : NULL;
    mesa_logw("pvr: Laguna cannot pack this depth/stencil attachment, device lost: "
-             "format=%s samples=%u colour_attachments=%u spm_colour=%u aspects=%s "
+             "format=%s samples=%u colour_attachments=%u colour_format=%s "
+             "spm_colour=%u spm_scratch=%u aspects=%s "
              "load=%s store=%s resolve_or_multiview=%u view_type=%d layers=%u "
              "base_mip=%u linear=%u shared_view=%u",
              view ? vk_Format_to_str(view->vk.format) : "none",
              (unsigned)sub->samples, sub->clear_value_count,
-             (unsigned)sub->spm_color_store, ds_aspect_str(sub->ds_aspects),
+             sub->color_format ? vk_Format_to_str(sub->color_format) : "none",
+             (unsigned)sub->spm_color_store, (unsigned)sub->spm_scratch,
+             ds_aspect_str(sub->ds_aspects),
              ds_aspect_str(sub->ds_load), ds_aspect_str(sub->ds_store),
              (unsigned)sub->ds_multiview_or_resolve,
              view ? (int)view->vk.view_type : -1,
