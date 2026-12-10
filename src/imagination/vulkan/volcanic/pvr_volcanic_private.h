@@ -548,6 +548,11 @@ struct pvr_volcanic_sub_cmd {
    bool ds_multiview_or_resolve;
    uint32_t clear_value_count;
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   /* The colour attachments with a view (bit i) and their formats. The
+    * end of tile writes attachment 0 only (no MRT yet, R-061 step C).
+    */
+   uint32_t color_attachment_mask;
+   VkFormat color_attachment_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;
    uint32_t isp_xtp_pipe_enable;
    uint32_t pbe_state_words[3];

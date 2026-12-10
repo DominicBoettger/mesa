@@ -816,6 +816,34 @@ log_ds_refusal(struct pvr_device *device, const struct pvr_volcanic_sub_cmd *sub
              (unsigned)(sub->depth_view == sub->stencil_view));
 }
 
+/* The end of tile writes colour attachment 0 only: Volcanic has no MRT
+ * yet (R-061 step C). A render that writes any other attachment is
+ * refused here rather than rendered with those attachments left
+ * unwritten; name its attachments, for the first few such renders.
+ */
+static bool
+refuse_mrt(struct pvr_device *device, const struct pvr_volcanic_sub_cmd *sub)
+{
+   if (!(sub->color_attachment_mask & ~1U))
+      return false;
+   if (p_atomic_inc_return(&device->volcanic_mrt_refusal_logged) <= 4U) {
+      char formats[256] = "";
+      size_t len = 0;
+      u_foreach_bit (i, sub->color_attachment_mask) {
+         if (len >= sizeof(formats))
+            break;
+         len += snprintf(formats + len, sizeof(formats) - len, "%s%u:%s",
+                         len ? "," : "", i,
+                         vk_Format_to_str(sub->color_attachment_formats[i]));
+      }
+      mesa_logw("pvr: Volcanic writes only colour attachment 0 (no MRT yet), "
+                "render refused: colour_attachments=%u [%s] samples=%u",
+                util_bitcount(sub->color_attachment_mask), formats,
+                (unsigned)sub->samples);
+   }
+   return true;
+}
+
 static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -935,6 +963,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                        "Cannot encode Volcanic geometry stream (%u shared dwords)",
                        sub_cmd->num_shared_regs);
 
+   if (refuse_mrt(device, sub_cmd))
+      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Volcanic render with more than colour attachment 0");
    if (dev_info->quirks.has_laguna_d24s8 && sub_cmd->ds_aspects &&
        !pack_ds_zls(dev_info, sub_cmd, &frag_info) &&
        !pack_ds_in_tile(sub_cmd, &frag_info)) {
