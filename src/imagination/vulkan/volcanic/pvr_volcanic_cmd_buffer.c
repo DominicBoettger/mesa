@@ -631,7 +631,9 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
    } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
               (sub_cmd->control_stream.deferred_cs_mem.size ||
                sub_cmd->color_clear_mask != 0U || sub_cmd->depth_clear ||
-               sub_cmd->stencil_clear)) {
+               sub_cmd->stencil_clear || sub_cmd->color_resolve_view)) {
+      /* The same renders as the queue submits: with a draw, a clear or a
+       * resolve. */
       uint32_t term_ppp[3] = { 0 };
       pvr_volcanic_pack_ppp_terminate(MAX2(sub_cmd->fb_width, 1U),
                                       MAX2(sub_cmd->fb_height, 1U),
