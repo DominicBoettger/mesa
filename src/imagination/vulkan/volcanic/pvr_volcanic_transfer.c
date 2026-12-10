@@ -923,6 +923,107 @@ static void blit_linear_pixel(struct blit_source *src, uint32_t layer,
    util_format_pack_rgba(dst_format, dst, rgba, 1);
 }
 
+/* Byte map of a blit between plain RGB (not sRGB) formats of 8-bit UNORM
+ * channels, one byte per channel and the same texel size: each
+ * destination byte is a source byte, zero or 0xff. Unpacking such a texel
+ * to float (x / 255) and packing it again (round(x * 255)) reproduces every
+ * byte, and a channel the source lacks unpacks to 0 (colour) or 1 (alpha),
+ * so the map is the float path's result without the float round trip.
+ * Returns false for any other pair.
+ */
+#define BLIT_BYTE_ZERO 4U
+#define BLIT_BYTE_ONE 5U
+
+static bool blit_unorm8_channel(const struct util_format_channel_description *c)
+{
+   return c->type == UTIL_FORMAT_TYPE_UNSIGNED && c->normalized &&
+          !c->pure_integer && c->size == 8;
+}
+
+static bool blit_byte_map(enum pipe_format sf, enum pipe_format df,
+                          uint8_t map[4])
+{
+   const struct util_format_description *s = util_format_description(sf);
+   const struct util_format_description *d = util_format_description(df);
+   if (!s || !d || s->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       d->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       s->block.width != 1 || s->block.height != 1 || s->block.depth != 1 ||
+       d->block.width != 1 || d->block.height != 1 || d->block.depth != 1 ||
+       s->block.bits != d->block.bits || s->block.bits % 8 ||
+       s->block.bits / 8 != s->nr_channels ||
+       d->block.bits / 8 != d->nr_channels || d->nr_channels > 4 ||
+       s->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       d->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+      return false;
+
+   for (unsigned i = 0; i < s->nr_channels; i++) {
+      if (s->channel[i].type != UTIL_FORMAT_TYPE_VOID &&
+          !blit_unorm8_channel(&s->channel[i]))
+         return false;
+   }
+
+   /* Destination byte i holds the colour component c whose swizzle names
+    * channel i; that component comes from the source through the source's
+    * swizzle.
+    */
+   for (unsigned i = 0; i < d->nr_channels; i++) {
+      if (!blit_unorm8_channel(&d->channel[i]))
+         return false;
+      unsigned c = 0;
+      while (c < 4 && d->swizzle[c] != PIPE_SWIZZLE_X + i)
+         c++;
+      if (c == 4)
+         return false;
+      const unsigned from = s->swizzle[c];
+      if (from <= PIPE_SWIZZLE_W) {
+         if (s->channel[from].type == UTIL_FORMAT_TYPE_VOID)
+            return false;
+         map[i] = from;
+      } else if (from == PIPE_SWIZZLE_0) {
+         map[i] = BLIT_BYTE_ZERO;
+      } else if (from == PIPE_SWIZZLE_1) {
+         map[i] = BLIT_BYTE_ONE;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+static void blit_map_texel(uint8_t *dst, const uint8_t *src,
+                           const uint8_t map[4], unsigned bytes)
+{
+   for (unsigned i = 0; i < bytes; i++) {
+      dst[i] = map[i] < 4U ? src[map[i]] :
+               map[i] == BLIT_BYTE_ONE ? 0xffU : 0U;
+   }
+}
+
+/* Maps count texels of one row. The source is a mapped GPU buffer, often
+ * write-combined: read it in chunks with memcpy (wide loads) and write each
+ * chunk with one memcpy, never byte by byte. A negative step walks the source
+ * backwards (a mirrored axis).
+ */
+static void blit_map_row(uint8_t *dst, const uint8_t *src, int step,
+                         uint32_t count, const uint8_t map[4], unsigned bytes)
+{
+   alignas(16) uint8_t in[1024], out[1024];
+   const uint32_t chunk = sizeof(in) / bytes;
+   while (count) {
+      const uint32_t n = MIN2(count, chunk);
+      const uint8_t *first = step < 0 ? src - (uint64_t)(n - 1) * bytes : src;
+      memcpy(in, first, (size_t)n * bytes);
+      for (uint32_t i = 0; i < n; i++) {
+         const uint32_t j = step < 0 ? n - 1 - i : i;
+         blit_map_texel(out + (size_t)i * bytes, in + (size_t)j * bytes, map, bytes);
+      }
+      memcpy(dst, out, (size_t)n * bytes);
+      dst += (size_t)n * bytes;
+      src = step < 0 ? src - (uint64_t)n * bytes : src + (uint64_t)n * bytes;
+      count -= n;
+   }
+}
+
 static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
                           const struct transfer_map *src,
                           const struct transfer_map *dst)
@@ -984,6 +1085,52 @@ static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
                        doff[1].z,
                        d.extent.depth))
       return VK_ERROR_UNKNOWN;
+
+   /* Unscaled, a linear filter samples texel centres with the weights 1
+    * and 0, the nearest texel. A convert between plain 8-bit UNORM RGB
+    * formats is then a byte map per texel (blit_byte_map): no float round
+    * trip. Unscaled between linear surfaces it maps rows in chunks. Hyprland's
+    * screen copy (RGBA8 into BGRA8) takes it.
+    */
+   uint8_t byte_map[4];
+   const bool unscaled = ax.src_length == ax.dst_length &&
+                         ay.src_length == ay.dst_length &&
+                         az.src_length == az.dst_length;
+   const bool mapped = convert && source.decoded == sf &&
+                       (!linear || unscaled) &&
+                       r->srcSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+                       blit_byte_map(sf, df, byte_map);
+   if (mapped && unscaled && !s.twiddled && !d.twiddled) {
+      for (uint32_t l = 0; l < MIN2(s.layers, d.layers); l++) {
+         for (int32_t z = az.first; z < az.end; z++) {
+            const uint32_t sz = blit_sample(&az, z);
+            for (int32_t y = ay.first; y < ay.end; y++) {
+               blit_map_row(surface_ptr(&d, l, z, y, ax.first),
+                            surface_ptr(&s, l, sz, blit_sample(&ay, y),
+                                        blit_sample(&ax, ax.first)),
+                            ax.reverse ? -1 : 1, ax.end - ax.first,
+                            byte_map, d.bytes);
+            }
+         }
+      }
+      return VK_SUCCESS;
+   }
+   if (mapped) {
+      for (uint32_t l = 0; l < MIN2(s.layers, d.layers); l++) {
+         for (int32_t z = az.first; z < az.end; z++) {
+            const uint32_t sz = blit_sample(&az, z);
+            for (int32_t y = ay.first; y < ay.end; y++) {
+               const uint32_t sy = blit_sample(&ay, y);
+               for (int32_t x = ax.first; x < ax.end; x++) {
+                  uint8_t texel[4];
+                  memcpy(texel, surface_ptr(&s, l, sz, sy, blit_sample(&ax, x)), s.bytes);
+                  blit_map_texel(surface_ptr(&d, l, z, y, x), texel, byte_map, d.bytes);
+               }
+            }
+         }
+      }
+      return VK_SUCCESS;
+   }
 
    for (uint32_t l = 0; l < MIN2(s.layers, d.layers); l++) {
       for (int32_t z = az.first; z < az.end; z++) {
