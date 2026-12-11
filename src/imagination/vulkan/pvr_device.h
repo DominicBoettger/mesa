@@ -204,6 +204,20 @@ struct pvr_device {
       uint32_t count;
    } volcanic_rt_cache;
 
+   /* Volcanic: the compiled per-sample background loads, one per
+    * accumulator layout (see pvr_volcanic_ms_load_variant()), compiled on
+    * first use.
+    */
+#define PVR_VOLCANIC_MS_LOAD_VARIANTS 6U
+   struct {
+      simple_mtx_t mtx;
+      struct pvr_suballoc_bo *usc_bo[PVR_VOLCANIC_MS_LOAD_VARIANTS];
+      uint32_t temps[PVR_VOLCANIC_MS_LOAD_VARIANTS];
+      /* The program's first words, for the job log. */
+      uint32_t log_words[PVR_VOLCANIC_MS_LOAD_VARIANTS][32];
+      uint32_t log_dwords[PVR_VOLCANIC_MS_LOAD_VARIANTS];
+   } volcanic_ms_load;
+
    struct {
       struct pvr_bo *zero_bo;
       struct pvr_bo *null_bo;
