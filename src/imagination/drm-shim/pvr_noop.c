@@ -5,10 +5,13 @@
  */
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "common/pvr_device_info.h"
 #include "drm-shim/drm_shim.h"
@@ -34,6 +37,189 @@ static uint32_t *quirks = NULL;
 #define PVR_LAGUNA_QUIRK_TDM 0x4c474136U
 static bool laguna = false;
 static struct pvr_laguna_quirks laguna_quirks;
+
+/* The GPU mappings of each VM context, so that a check can read what a job
+ * points at (the shim's BOs live in drm-shim's memfd) and tell mapped from
+ * unmapped device addresses. VM contexts and contexts get handles of their
+ * own; a context records its VM.
+ */
+struct shim_map {
+   uint32_t vm;
+   uint64_t addr, size, mem;
+};
+
+static pthread_mutex_t vm_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct shim_map *maps;
+static uint32_t map_count, map_cap;
+static uint32_t next_vm_handle = 1, next_ctx_handle = 1;
+static uint32_t *ctx_vm;
+static uint32_t ctx_vm_cap;
+
+static void map_remove_range(uint32_t vm, uint64_t addr, uint64_t size)
+{
+   const uint64_t end = addr + size;
+
+   for (uint32_t i = 0; i < map_count;) {
+      struct shim_map *m = &maps[i];
+      const uint64_t m_end = m->addr + m->size;
+
+      if (m->vm != vm || m_end <= addr || m->addr >= end) {
+         i++;
+         continue;
+      }
+      if (m->addr < addr && m_end > end) {
+         /* Split: keep the part before, add the part after. */
+         struct shim_map after = { vm, end, m_end - end, m->mem + (end - m->addr) };
+         m->size = addr - m->addr;
+         if (map_count == map_cap) {
+            map_cap = MAX2(64U, map_cap * 2U);
+            maps = realloc(maps, map_cap * sizeof(*maps));
+            m = &maps[i];
+         }
+         maps[map_count++] = after;
+         i++;
+      } else if (m->addr < addr) {
+         m->size = addr - m->addr;
+         i++;
+      } else if (m_end > end) {
+         m->mem += end - m->addr;
+         m->size = m_end - end;
+         m->addr = end;
+         i++;
+      } else {
+         maps[i] = maps[--map_count];
+      }
+   }
+}
+
+static const struct shim_map *map_find(uint32_t vm, uint64_t addr)
+{
+   for (uint32_t i = 0; i < map_count; i++) {
+      if (maps[i].vm == vm && addr >= maps[i].addr && addr - maps[i].addr < maps[i].size)
+         return &maps[i];
+   }
+   return NULL;
+}
+
+uint32_t pvr_shim_context_vm(uint32_t ctx)
+{
+   pthread_mutex_lock(&vm_lock);
+   const uint32_t vm = ctx < ctx_vm_cap ? ctx_vm[ctx] : 0U;
+   pthread_mutex_unlock(&vm_lock);
+   return vm;
+}
+
+bool pvr_shim_vm_read(uint32_t vm, uint64_t addr, void *dst, size_t size)
+{
+   bool ok = false;
+
+   pthread_mutex_lock(&vm_lock);
+   const struct shim_map *m = map_find(vm, addr);
+   if (m && size <= m->size - (addr - m->addr))
+      ok = pread(shim_device.mem_fd, dst, size, (off_t)(m->mem + (addr - m->addr))) == (ssize_t)size;
+   pthread_mutex_unlock(&vm_lock);
+   return ok;
+}
+
+bool pvr_shim_vm_same_mapping(uint32_t vm, uint64_t a, uint64_t b)
+{
+   pthread_mutex_lock(&vm_lock);
+   const struct shim_map *ma = map_find(vm, a), *mb = map_find(vm, b);
+   pthread_mutex_unlock(&vm_lock);
+   return ma && ma == mb;
+}
+
+uint64_t pvr_shim_vm_first_unmapped(uint32_t vm, uint64_t addr, uint64_t size)
+{
+   uint64_t a = addr;
+   const uint64_t end = addr + size;
+
+   pthread_mutex_lock(&vm_lock);
+   while (a < end) {
+      const struct shim_map *m = map_find(vm, a);
+      if (!m)
+         break;
+      a = m->addr + m->size;
+   }
+   pthread_mutex_unlock(&vm_lock);
+   return a < end ? a : 0U;
+}
+
+static int pvr_ioctl_create_vm_context(UNUSED int fd, UNUSED unsigned long request, void *arg)
+{
+   struct drm_pvr_ioctl_create_vm_context_args *args = arg;
+
+   pthread_mutex_lock(&vm_lock);
+   args->handle = next_vm_handle++;
+   pthread_mutex_unlock(&vm_lock);
+   return 0;
+}
+
+static int pvr_ioctl_destroy_vm_context(UNUSED int fd, UNUSED unsigned long request, void *arg)
+{
+   const struct drm_pvr_ioctl_destroy_vm_context_args *args = arg;
+
+   pthread_mutex_lock(&vm_lock);
+   map_remove_range(args->handle, 0U, UINT64_MAX);
+   pthread_mutex_unlock(&vm_lock);
+   return 0;
+}
+
+static int pvr_ioctl_create_context(UNUSED int fd, UNUSED unsigned long request, void *arg)
+{
+   struct drm_pvr_ioctl_create_context_args *args = arg;
+
+   pthread_mutex_lock(&vm_lock);
+   const uint32_t ctx = next_ctx_handle++;
+   if (ctx >= ctx_vm_cap) {
+      const uint32_t cap = MAX2(64U, ctx * 2U);
+      ctx_vm = realloc(ctx_vm, cap * sizeof(*ctx_vm));
+      memset(ctx_vm + ctx_vm_cap, 0, (cap - ctx_vm_cap) * sizeof(*ctx_vm));
+      ctx_vm_cap = cap;
+   }
+   ctx_vm[ctx] = args->vm_context_handle;
+   pthread_mutex_unlock(&vm_lock);
+   args->handle = ctx;
+   return 0;
+}
+
+static int pvr_ioctl_vm_map(int fd, UNUSED unsigned long request, void *arg)
+{
+   const struct drm_pvr_ioctl_vm_map_args *args = arg;
+   struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
+   struct shim_bo *bo = drm_shim_bo_lookup(shim_fd, args->handle);
+
+   if (!bo)
+      return 0;
+   pthread_mutex_lock(&vm_lock);
+   if (map_count == map_cap) {
+      map_cap = MAX2(64U, map_cap * 2U);
+      maps = realloc(maps, map_cap * sizeof(*maps));
+   }
+   maps[map_count++] = (struct shim_map){
+      args->vm_context_handle, args->device_addr, args->size, bo->mem_addr + args->offset,
+   };
+   if (getenv("PVR_SHIM_VM_LOG"))
+      fprintf(stderr, "pvr-drm-shim: vm %u map 0x%llx+0x%llx bo_size=0x%x off=0x%llx\n", args->vm_context_handle,
+              (unsigned long long)args->device_addr, (unsigned long long)args->size, (unsigned)bo->size,
+              (unsigned long long)args->offset);
+   pthread_mutex_unlock(&vm_lock);
+   drm_shim_bo_put(bo);
+   return 0;
+}
+
+static int pvr_ioctl_vm_unmap(UNUSED int fd, UNUSED unsigned long request, void *arg)
+{
+   const struct drm_pvr_ioctl_vm_unmap_args *args = arg;
+
+   pthread_mutex_lock(&vm_lock);
+   map_remove_range(args->vm_context_handle, args->device_addr, args->size);
+   pthread_mutex_unlock(&vm_lock);
+   if (getenv("PVR_SHIM_VM_LOG"))
+      fprintf(stderr, "pvr-drm-shim: vm %u unmap 0x%llx+0x%llx\n", args->vm_context_handle,
+              (unsigned long long)args->device_addr, (unsigned long long)args->size);
+   return 0;
+}
 
 static unsigned num_enhancements = 0;
 static uint32_t *enhancements = NULL;
@@ -561,11 +747,11 @@ static ioctl_fn_t driver_ioctls[] = {
    [PVR_IOC_NR(DEV_QUERY)] = pvr_ioctl_dev_query,
    [PVR_IOC_NR(CREATE_BO)] = pvr_ioctl_create_bo,
    [PVR_IOC_NR(GET_BO_MMAP_OFFSET)] = pvr_ioctl_get_bo_mmap_offset,
-   [PVR_IOC_NR(CREATE_VM_CONTEXT)] = pvr_ioctl_noop,
-   [PVR_IOC_NR(DESTROY_VM_CONTEXT)] = pvr_ioctl_noop,
-   [PVR_IOC_NR(VM_MAP)] = pvr_ioctl_noop,
-   [PVR_IOC_NR(VM_UNMAP)] = pvr_ioctl_noop,
-   [PVR_IOC_NR(CREATE_CONTEXT)] = pvr_ioctl_noop,
+   [PVR_IOC_NR(CREATE_VM_CONTEXT)] = pvr_ioctl_create_vm_context,
+   [PVR_IOC_NR(DESTROY_VM_CONTEXT)] = pvr_ioctl_destroy_vm_context,
+   [PVR_IOC_NR(VM_MAP)] = pvr_ioctl_vm_map,
+   [PVR_IOC_NR(VM_UNMAP)] = pvr_ioctl_vm_unmap,
+   [PVR_IOC_NR(CREATE_CONTEXT)] = pvr_ioctl_create_context,
    [PVR_IOC_NR(DESTROY_CONTEXT)] = pvr_ioctl_noop,
    [PVR_IOC_NR(CREATE_FREE_LIST)] = pvr_ioctl_noop,
    [PVR_IOC_NR(DESTROY_FREE_LIST)] = pvr_ioctl_noop,

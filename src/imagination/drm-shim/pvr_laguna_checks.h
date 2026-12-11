@@ -6,6 +6,7 @@
 #define PVR_LAGUNA_CHECKS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "drm-uapi/pvr_drm.h"
@@ -23,6 +24,16 @@ struct pvr_laguna_quirks {
    bool multisample;       /* LGA5 0x4c474135 */
    bool tdm;               /* LGA6 0x4c474136 */
 };
+
+/* The shim's record of the GPU mappings (pvr_noop.c): the VM of a context;
+ * a copy of mapped GPU memory (false if any of it is not mapped); the first
+ * unmapped address in [addr, addr + size), or 0 if all of it is mapped.
+ */
+uint32_t pvr_shim_context_vm(uint32_t ctx);
+bool pvr_shim_vm_read(uint32_t vm, uint64_t addr, void *dst, size_t size);
+uint64_t pvr_shim_vm_first_unmapped(uint32_t vm, uint64_t addr, uint64_t size);
+/* Whether a and b lie in the same mapping (one VM_MAP). */
+bool pvr_shim_vm_same_mapping(uint32_t vm, uint64_t a, uint64_t b);
 
 /* 0, or the negative errno the Laguna kernel returns for this job. */
 int pvr_laguna_check_job(const struct drm_pvr_job *job, const struct pvr_laguna_quirks *q);

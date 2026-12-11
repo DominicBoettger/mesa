@@ -359,11 +359,94 @@ static int check_frag_job(const struct drm_pvr_job *job, const struct pvr_laguna
 
 /* pvr_laguna_tdm_job_fw_cmd_init(): the LGA6 TDM stream, 8-byte header and
  * ctx_store_base, ctrl_stream_base, eot_pds_info/code/data, reserved. The
- * shim tracks no GPU mappings, so the kernel's mapping checks are not
- * mirrored here.
+ * kernel's mapping checks are not mirrored here.
  */
 #define LAGUNA_TDM_STREAM_BYTES 40U
 #define LAGUNA_TDM_EOT_INFO_VALID (BITFIELD_RANGE(0, 7) | BITFIELD_RANGE(17, 5) | BITFIELD_RANGE(27, 5))
+
+/* Not a kernel check: what the TDM reads. A DRAW object's pixel program
+ * (the ICD's pvr_tdm_build_pixel) samples a texture whose state the
+ * shared-register DMA loads: payload dword 3 is the DMA program's data
+ * offset in the PDS heap, the program's DOUTD source address points at the
+ * shared registers, shared 0 is the texture state's index in the texture
+ * state heap (16-byte units), and the block holds the sampler at +0 and
+ * the image words at +0x20. For a stride texture every texel (x, y) with
+ * x < width and y < height can be fetched, so [texaddr, texaddr +
+ * ((height - 1) * stride + width) * bytes) must be mapped in the job's VM;
+ * if not, the GPU can fault where the shim cannot (an MMU read fault and a
+ * context reset on the phone). A miss prints one line (data, the job is
+ * not refused) and counts in pvr_shim_tdm_src_unmapped:
+ *   pvr-drm-shim: laguna: TDM source not mapped: ...
+ * A texture that starts in another mapping than the copied region's first
+ * texel (so its addressable texels before the region lie in some other
+ * allocation, mapped or not) prints
+ *   pvr-drm-shim: laguna: TDM source starts outside the region's mapping: ...
+ */
+#define SHIM_PDS_HEAP_BASE UINT64_C(0xda00000000)
+#define SHIM_TEX_STATE_HEAP_BASE UINT64_C(0xf000000000)
+#define TDM_DRAW_HEADER 0x44000000U
+#define TDM_OBJECT_TYPE_MASK 0xec000000U
+#define TEXTYPE_STRIDE 4U
+
+/* Texel size of the raw formats the TDM copies read (pvr_tdm_raw_format):
+ * U8, U16, U32, U32U32, U32U32U32U32; 0 for any other format.
+ */
+static unsigned tdm_texel_bytes(unsigned texformat)
+{
+   switch (texformat) {
+   case 0: return 1U;
+   case 9: return 2U;
+   case 24: return 4U;
+   case 35: return 8U;
+   case 48: return 16U;
+   default: return 0U;
+   }
+}
+
+unsigned pvr_shim_tdm_src_unmapped;
+
+static void check_tdm_source(uint32_t vm, uint64_t ctrl_stream)
+{
+   uint32_t st[18];
+   if (!pvr_shim_vm_read(vm, ctrl_stream, st, sizeof(st)) || (st[10] & TDM_OBJECT_TYPE_MASK) != TDM_DRAW_HEADER)
+      return;
+
+   const uint32_t x0 = st[11] >> 16, x1 = (st[11] & 0xffffU) + 1U;
+   const uint32_t y0 = st[12] >> 16, y1 = (st[12] & 0xffffU) + 1U;
+   uint32_t dma[2], shared0;
+   uint64_t tex[8];
+   if (!pvr_shim_vm_read(vm, SHIM_PDS_HEAP_BASE + (st[16] & ~0xfU), dma, sizeof(dma)))
+      return;
+   const uint64_t sbase = ((uint64_t)dma[1] << 32 | dma[0]) & ((UINT64_C(1) << 48) - 1U);
+   if (!pvr_shim_vm_read(vm, sbase, &shared0, sizeof(shared0)) ||
+       !pvr_shim_vm_read(vm, SHIM_TEX_STATE_HEAP_BASE + (uint64_t)shared0 * 16U, tex, sizeof(tex)))
+      return;
+
+   const uint64_t w0 = tex[4], w1 = tex[5];
+   const unsigned bytes = tdm_texel_bytes((w0 >> 15) & 0xffU);
+   if ((w0 & 7U) != TEXTYPE_STRIDE || !bytes)
+      return;
+   const uint64_t width = ((w0 >> 27) & 0x7fffU) + 1U, height = ((w0 >> 42) & 0x7fffU) + 1U;
+   const uint64_t stride = ((w1 >> 46) & 0x7fffU) + 1U;
+   const uint64_t texaddr = (w1 & ((UINT64_C(1) << 45) - 1U)) | (((w1 >> 45) & 1U) << 47);
+   const uint64_t size = ((height - 1U) * stride + width) * bytes;
+   const uint64_t region = texaddr + ((uint64_t)y0 * stride + x0) * bytes;
+   if (!pvr_shim_vm_same_mapping(vm, texaddr, region))
+      fprintf(stderr,
+              "pvr-drm-shim: laguna: TDM source starts outside the region's mapping: texaddr=0x%" PRIx64
+              " region_start=0x%" PRIx64 " before=0x%" PRIx64 " stride=%" PRIu64 " bytes=%u rect=%u,%u..%u,%u\n",
+              texaddr, region, region - texaddr, stride, bytes, x0, y0, x1, y1);
+   const uint64_t hole = pvr_shim_vm_first_unmapped(vm, texaddr, size);
+   if (!hole)
+      return;
+
+   pvr_shim_tdm_src_unmapped++;
+   fprintf(stderr,
+           "pvr-drm-shim: laguna: TDM source not mapped: texaddr=0x%" PRIx64 " size=0x%" PRIx64
+           " stride=%" PRIu64 " %" PRIu64 "x%" PRIu64 " bytes=%u rect=%u,%u..%u,%u"
+           " first_unmapped=0x%" PRIx64 " region_start=0x%" PRIx64 "\n",
+           texaddr, size, stride, width, height, bytes, x0, y0, x1, y1, hole, region);
+}
 
 static int check_transfer_job(const struct drm_pvr_job *job, const struct pvr_laguna_quirks *q)
 {
@@ -382,6 +465,7 @@ static int check_transfer_job(const struct drm_pvr_job *job, const struct pvr_la
       return refuse_what("transfer job", EINVAL, "reserved word or reserved PDS info bits");
    if (!ctx_store || (ctx_store & 127) || !ctrl_stream || (ctrl_stream & 3) || (code & 15) || (data & 15))
       return refuse_what("transfer job", EINVAL, "context store, control stream or PDS offset alignment");
+   check_tdm_source(pvr_shim_context_vm(job->context_handle), ctrl_stream);
    return 0;
 }
 
