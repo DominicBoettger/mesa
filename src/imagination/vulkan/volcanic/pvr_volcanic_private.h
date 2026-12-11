@@ -871,6 +871,9 @@ bool pvr_volcanic_tex_state_index(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[3],
                                            unsigned emits,
                                            uint32_t out[static 32]);
+/* TEXSTATE SMPCNT of a sample count (1, 2, 4 or 8 samples). */
+uint32_t pvr_volcanic_smpcnt_from_samples(VkSampleCountFlagBits samples);
+
 /* Pixel USC: fetch the texel at the pixel position (or, with per_sample,
  * each sample) from the image state named by shared register 0 and write
  * it to the pixel output.

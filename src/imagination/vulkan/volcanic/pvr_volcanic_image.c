@@ -57,7 +57,7 @@ static uint32_t pvr_volcanic_sampler_addr_mode(VkSamplerAddressMode mode)
    }
 }
 
-static uint32_t pvr_volcanic_smpcnt_from_samples(VkSampleCountFlagBits samples)
+uint32_t pvr_volcanic_smpcnt_from_samples(VkSampleCountFlagBits samples)
 {
    switch (samples) {
    case VK_SAMPLE_COUNT_2_BIT:
