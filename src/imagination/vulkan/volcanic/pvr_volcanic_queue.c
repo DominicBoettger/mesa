@@ -672,8 +672,11 @@ pack_ds_zls(const struct pvr_device_info *dev_info,
    const struct pvr_image_view *view =
       sub->depth_view ? sub->depth_view : sub->stencil_view;
    /* A colour render needs its partial-render path (the direct store or
-    * the scratch); a depth/stencil-only render has no colour to reload. */
-   if (!(sub->spm_color_store || sub->spm_scratch || sub->depth_only) || !view ||
+    * the scratch); a depth/stencil-only render has no colour to reload,
+    * but Laguna takes a job without PBE words only with LGA4. */
+   const bool depth_only =
+      sub->depth_only && dev_info->quirks.has_laguna_color_attachments;
+   if (!(sub->spm_color_store || sub->spm_scratch || depth_only) || !view ||
        (sub->depth_view && sub->stencil_view && sub->depth_view != sub->stencil_view) ||
        sub->ds_multiview_or_resolve ||
        view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D || view->vk.base_mip_level ||
