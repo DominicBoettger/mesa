@@ -116,7 +116,7 @@ enum pco_volcanic_sr {
    PCO_VOLCANIC_SR_LOCAL_MEM_BASE = 9,
    PCO_VOLCANIC_SR_SLOT_NUM = 11,
    PCO_VOLCANIC_SR_INST_NUM = 14, /* 0..127 on 128-wide Volcanic */
-   PCO_VOLCANIC_SR_TASK_OFFSET = 16,
+   PCO_VOLCANIC_SR_SAMP_NUM = 16, /* the sample number of a sample-rate task */
    PCO_VOLCANIC_SR_TILE_LD0 = 17,
    PCO_VOLCANIC_SR_TILE_ST0 = 21,
    PCO_VOLCANIC_SR_PIX_X = 33,
