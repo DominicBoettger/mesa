@@ -2671,7 +2671,8 @@ static VkResult pvr_volcanic_upload_vertex_pds(
 static VkResult pvr_volcanic_upload_fragment_pds(
    struct pvr_device *device,
    struct pvr_volcanic_pipeline *pipeline,
-   bool sample_rate)
+   bool sample_rate,
+   uint32_t samples)
 {
    struct pvr_volcanic_compute_pds_prog pds_prog = { 0 };
    VkResult result;
@@ -2681,8 +2682,23 @@ static VkResult pvr_volcanic_upload_fragment_pds(
        device->heaps.usc_heap->base_addr.addr) +
       pipeline->graphics.fs_entry_offset);
 
+   /* A sample-rate task shares the temporaries the DOUTU allocates among
+    * the instances of its samples, so the count covers every sample: the
+    * program's temporaries times the rasterization samples (stock's
+    * compiler sets the task's temporaries to the per-pixel count plus the
+    * per-sample count times the sample count).
+    */
+   const uint32_t doutu_temps =
+      sample_rate ? pipeline->graphics.fs_usc_temps * samples
+                  : pipeline->graphics.fs_usc_temps;
+   if (doutu_temps > 254U)
+      return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Volcanic FS needs %u temps for its task (the DOUTU "
+                       "temp count holds 254)",
+                       doutu_temps);
+
    pvr_volcanic_emit_fragment_pds(usc_exec_offset,
-                                  pipeline->graphics.fs_usc_temps,
+                                  doutu_temps,
                                   sample_rate,
                                   &pds_prog);
    assert(pds_prog.data_size_dw == 3U && pds_prog.code_size_dw == 1U &&
@@ -2948,7 +2964,10 @@ static VkResult pvr_volcanic_graphics_fs_finish(struct pvr_device *device,
        pipeline->graphics.sample_shading_enable) &&
       sdata->fs.rasterization_samples > 1;
    pipeline->graphics.fs_sample_rate = sample_rate;
-   result = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate);
+   result = pvr_volcanic_upload_fragment_pds(device,
+                                             pipeline,
+                                             sample_rate,
+                                             sdata->fs.rasterization_samples);
    if (result == VK_SUCCESS)
       result = pvr_volcanic_upload_coeff_pds(device, pipeline);
    return result;
