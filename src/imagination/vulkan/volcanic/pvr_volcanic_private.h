@@ -882,6 +882,14 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
                                           bool per_sample,
                                           uint32_t out[static 32]);
 
+/* TDM copy pixel USC: as the background load (raw, once per pixel), but
+ * fetching at the pixel position plus an offset, one FMAD per axis on the
+ * F32 position with scale and constant in shared registers 8..11 (x: 8, 9;
+ * y: 10, 11), so a source texture can start at the copied region's first
+ * texel.
+ */
+uint32_t pvr_volcanic_build_tdm_copy_usc(unsigned bytes, uint32_t out[static 32]);
+
 void pvr_volcanic_image_subresource_tex_words(const struct pvr_image *image,
                                               uint32_t texformat,
                                               uint32_t level,

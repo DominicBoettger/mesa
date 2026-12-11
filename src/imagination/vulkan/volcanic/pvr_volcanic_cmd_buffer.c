@@ -2853,9 +2853,55 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[3],
    return n;
 }
 
-uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
-                                          bool per_sample,
-                                          uint32_t out[static 32])
+/* The TDM pixel programs' source coordinates from the pixel position: the
+ * position move leaves it as two F32 values, x in r0 and y in r1, which
+ * the sample reads as non-normalised coordinates. Per axis one FMAD
+ * r = r * sh(coeff + 2 * axis) + sh(coeff + 1 + 2 * axis): a copy has
+ * scale 1.0 and its integer offset as constant, which is exact in F32; the
+ * TDM blit's scale and constant map the destination onto the source
+ * rectangle. As the backend's legacy chain, each FMAD waits on the
+ * previous producer's fence and sets the other one, so the sample after
+ * them waits on W0. Stock's TQ iterates such coordinates through a
+ * varyings program instead (records/gpu-tex/tq-shaders-rgxsh.md); this
+ * form needs none for axis-aligned copies and blits.
+ */
+static uint32_t pvr_volcanic_emit_tdm_coord_fmads(uint32_t *out,
+                                                  uint32_t n,
+                                                  uint32_t max,
+                                                  unsigned coeff)
+{
+   uint32_t w[4];
+
+   for (unsigned axis = 0U; axis < 2U; axis++) {
+      const unsigned len = pco_volcanic_encode_fop(&(struct pco_volcanic_fop){
+         .op = PCO_VOLCANIC_FOP_FMAD,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = axis == 0U ? PCO_VOLCANIC_SF_ALT : PCO_VOLCANIC_SF_0,
+         .fence_wait = axis == 0U ? 1U : 2U,
+         .fence_set = 0U,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, axis),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, axis),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SH, coeff + 2U * axis),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SH, coeff + 1U + 2U * axis),
+         .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+      }, w);
+      assert(len > 0U && n + len <= max);
+      memcpy(&out[n], w, len * sizeof(uint32_t));
+      n += len;
+   }
+
+   return n;
+}
+
+static uint32_t pvr_volcanic_build_pixel_load_usc(unsigned bytes,
+                                                 bool raw,
+                                                 bool per_sample,
+                                                 bool fetch_offset,
+                                                 uint32_t out[static 32])
 {
    uint32_t n = 0U;
    uint32_t w[4];
@@ -2885,10 +2931,11 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       n += len;
    }
 
-   /* Pack the tile position into r0 as two 16-bit integers: sr27 (x) and
-    * sr29 (y) for a program that runs once per pixel, sr28 and sr30 for one
-    * that runs once per sample. The INT encoder does not model W1 bits 1
-    * and 28 of this pack; both are set.
+   /* Move the pixel position into r0 (x) and r1 (y), two F32 values that
+    * the sample reads as non-normalised coordinates: sr27 and sr29 for a
+    * program that runs once per pixel, sr28 and sr30 for one that runs
+    * once per sample. The INT encoder does not model W1 bits 1 and 28 of
+    * this move; both are set.
     */
    len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
       .op = 11,
@@ -2910,6 +2957,9 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    assert(per_sample || (w[0] == 0x4301e1e0U && w[1] == 0xd091a13aU));
    memcpy(&out[n], w, len * sizeof(uint32_t));
    n += len;
+
+   if (fetch_offset)
+      n = pvr_volcanic_emit_tdm_coord_fmads(out, n, 32U, 8U);
 
    const unsigned outputs = DIV_ROUND_UP(bytes, 4);
 
@@ -3003,6 +3053,18 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    out[n++] = 0x8000031cU;
 
    return n;
+}
+
+uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
+                                          bool per_sample,
+                                          uint32_t out[static 32])
+{
+   return pvr_volcanic_build_pixel_load_usc(bytes, raw, per_sample, false, out);
+}
+
+uint32_t pvr_volcanic_build_tdm_copy_usc(unsigned bytes, uint32_t out[static 32])
+{
+   return pvr_volcanic_build_pixel_load_usc(bytes, true, false, true, out);
 }
 
 static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
