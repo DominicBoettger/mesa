@@ -242,6 +242,11 @@ static int validate_zls(const uint8_t *s, const uint64_t words[3], uint32_t scre
       return refuse(EINVAL, "ZLS: ZLS word bits outside size_x/y_log2 and the stride");
    if (((words[0] >> 24) & 31) != ilog2_u32(pixels))
       return refuse(EINVAL, "ZLS: size_x_log2 is not log2 of the row pitch in pixels");
+   /* The ZLS rounds a linear row pitch up to 8 pixels (stock aligns every
+    * depth/stencil attachment's pitch to 8; gpu-prep 0.1.0-6.4 takes only
+    * such a pitch). A smaller multiple would be stored past its rows. */
+   if (pixels % 8)
+      return refuse(EINVAL, "ZLS: row pitch not a multiple of 8 pixels");
    if (xmin > xmax || ymin > ymax || xmax > (screen_max & UINT16_MAX) || ymax > (screen_max >> 16) ||
        xmax >= pixels || ilog2_u32(ymax + 1) > height_log)
       return refuse(EINVAL, "ZLS: render rectangle outside the screen or the image");
