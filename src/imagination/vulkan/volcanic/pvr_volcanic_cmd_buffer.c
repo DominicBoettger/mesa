@@ -3279,6 +3279,88 @@ fail:
    return false;
 }
 
+/* The background object of a render without a colour attachment. Laguna
+ * takes a fragment job only with both background triples complete
+ * (shader, texture code and data), as CP4A writes them for every command
+ * (WriteHWBGObjects per load op). The background object's depth and
+ * stencil clear the depth/stencil attachment; with no colour to load the
+ * program writes nothing: the texture program DMAs eight zero dwords into
+ * the shared registers and the USC program only ends.
+ */
+static bool pvr_volcanic_upload_depth_only_bgnd(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   uint64_t pds_bgnd_out[3])
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   VkResult res;
+
+   const uint32_t sh[8] = { 0 };
+   pvr_dev_addr_t sh_addr = PVR_DEV_ADDR_INVALID;
+   if (!pvr_volcanic_cmd_upload(cmd_buffer, sizeof(sh), 16U, sh, &sh_addr))
+      return false;
+
+   struct pvr_volcanic_compute_pds_prog tex_pds = { 0 };
+   pvr_volcanic_emit_sh_dma_pds(sh_addr, ARRAY_SIZE(sh), &tex_pds);
+   struct pvr_pds_upload tex_up = { 0 };
+   res = pvr_gpu_upload_pds(device,
+                            tex_pds.data,
+                            tex_pds.data_size_dw,
+                            16U,
+                            tex_pds.code,
+                            tex_pds.code_size_dw,
+                            16U,
+                            16U,
+                            &tex_up);
+   if (res != VK_SUCCESS)
+      goto fail;
+   list_addtail(&tex_up.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
+
+   /* CTRL.END */
+   const uint32_t usc_words[1] = { 0x8000031cU };
+   struct pvr_suballoc_bo *usc_bo = NULL;
+   res = pvr_gpu_upload_usc(device,
+                            usc_words,
+                            sizeof(usc_words),
+                            cache_line_size,
+                            &usc_bo);
+   if (res != VK_SUCCESS)
+      goto fail;
+   list_addtail(&usc_bo->link, &cmd_buffer->suballoc_bo_list);
+
+   const pvr_dev_addr_t exec_off = PVR_DEV_ADDR(
+      usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
+   struct pvr_volcanic_compute_pds_prog pds = { 0 };
+   pvr_volcanic_emit_fragment_pds(exec_off, 2U, false, &pds);
+   assert(pds.data_size_dw == 3U && pds.code_size_dw == 1U);
+   /* The combined fragment PDS blob: 32 bytes of data, then the code. */
+   uint32_t blob[9] = { 0 };
+   blob[0] = pds.data[0];
+   blob[1] = pds.data[1];
+   blob[2] = pds.data[2];
+   blob[8] = pds.code[0];
+   struct pvr_pds_upload up = { 0 };
+   res = pvr_gpu_upload_pds(device, blob, ARRAY_SIZE(blob), 16U, NULL, 0U,
+                            0U, 16U, &up);
+   if (res != VK_SUCCESS)
+      goto fail;
+   list_addtail(&up.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
+
+   pvr_volcanic_pack_pds_bgnd(up.data_offset,
+                              tex_up.code_offset,
+                              tex_up.data_offset,
+                              32U,
+                              0U,
+                              tex_pds.data_size_dw,
+                              pds_bgnd_out);
+   return true;
+
+fail:
+   cmd_buffer->status = res;
+   return false;
+}
+
 /* Partial render of a colour attachment through a scratch buffer, as
  * stock (CreateSPMScratchBuffer, SetupNextPBEStateForSPM,
  * CreateSPMBackgroundObject) and Rogue do: the partial-render fragment job
@@ -3706,6 +3788,20 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
          }
       } else {
          cmd_buffer->status = res;
+      }
+   }
+
+   /* A render without a colour attachment (a depth/stencil-only pass) has
+    * an empty end of tile (zero PBE words, as Rogue's z-only render) and
+    * nothing to reload after a partial render; it still needs both
+    * background triples, so it gets a program that writes nothing.
+    */
+   sub_cmd->depth_only = !color0_iview && !sub_cmd->color_resolve_view;
+   if (cmd_buffer->status == VK_SUCCESS && sub_cmd->depth_only) {
+      uint64_t bgnd[3];
+      if (pvr_volcanic_upload_depth_only_bgnd(cmd_buffer, bgnd)) {
+         memcpy(sub_cmd->pds_bgnd, bgnd, sizeof(bgnd));
+         memcpy(sub_cmd->spm_bgnd, bgnd, sizeof(bgnd));
       }
    }
 
@@ -5096,6 +5192,8 @@ static void pvr_volcanic_emit_dce_draw_common(
 
       sub_cmd->ppp_state_count++;
       sub_cmd->draw_count++;
+      if (pipe && pipe->graphics.fs_blocks_zonly)
+         sub_cmd->frag_blocks_zonly = true;
    } else {
       cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
    }

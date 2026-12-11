@@ -281,6 +281,9 @@ Clean-room Volcanic Control Register (CR) definitions with verified provenance:
     <field name="sstoreen" start="12" end="12" type="bool"/>
     <field name="zloaden" start="9" end="9" type="bool"/>
     <field name="sloaden" start="8" end="8" type="bool"/>
+    <!-- CP4A SetupTAKick ORs bit 0 into the 3D template for a render
+         without a colour attachment (Rogue's ZONLYRENDER). -->
+    <field name="zonlyrender" start="0" end="0" type="bool"/>
   </struct>
 
   <struct name="ZLS_WORD0" length="2">
