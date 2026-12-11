@@ -160,6 +160,32 @@ pco_shader *pvr_uscgen_tq(pco_ctx *ctx,
 
 pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op);
 
+/* Volcanic per-sample background load of a multisampled colour attachment.
+ * Shared registers, as the background object's texture program DMAs them:
+ * the image (texture state heap index, then IMAGE_WORD0 and the low half of
+ * IMAGE_WORD2, enum pco_volcanic_image_sh) and a static point sampler (its
+ * four state words, then its heap index).
+ */
+enum pvr_volcanic_ms_load_sh {
+   PVR_VOLCANIC_MS_LOAD_SH_IMAGE = 0,
+   PVR_VOLCANIC_MS_LOAD_SH_SAMPLER = 4,
+   PVR_VOLCANIC_MS_LOAD_SH_SAMPLER_INDEX = 8,
+   PVR_VOLCANIC_MS_LOAD_SH_COUNT = 9,
+};
+
+struct pvr_volcanic_ms_load_props {
+   /* Format of the pixel output words: the accumulator format. */
+   enum pipe_format output_format;
+   /* Accumulator dwords written (1..4). */
+   unsigned dwords;
+   /* Type the texture read returns. */
+   nir_alu_type dest_type;
+};
+
+pco_shader *
+pvr_uscgen_volcanic_ms_load(pco_ctx *ctx,
+                            const struct pvr_volcanic_ms_load_props *props);
+
 /* Clear attachment shader generation. */
 struct pvr_clear_attach_props {
    unsigned dword_count;

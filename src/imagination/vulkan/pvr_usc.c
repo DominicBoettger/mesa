@@ -1315,6 +1315,115 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
    return build_shader(ctx, b.shader, &data);
 }
 
+/**
+ * Generate the per-sample background load of a multisampled colour
+ * attachment for Volcanic.
+ *
+ * As the Rogue load op (pvr_uscgen_loadop) does it: the program runs once per
+ * sample and reads its own sample of the attachment with a multisample texel
+ * fetch at the pixel position, the sample index being the task's sample
+ * number (load_sample_id). The read goes to the pixel output registers in the
+ * accumulator format.
+ *
+ * \param[in] ctx PCO context.
+ * \param[in] props Output format and size.
+ * \return The load shader.
+ */
+pco_shader *
+pvr_uscgen_volcanic_ms_load(pco_ctx *ctx,
+                            const struct pvr_volcanic_ms_load_props *props)
+{
+   assert(props->dwords >= 1 && props->dwords <= 4);
+
+   pco_data data = { 0 };
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT,
+      pco_nir_options(),
+      "volcanic_ms_load(%s)",
+      util_format_short_name(props->output_format));
+
+   /* The program runs once per sample because its PDS program asks for the
+    * full sample rate; the shader itself needs only the pixel position (any
+    * position inside the pixel names the texel) and the sample number.
+    */
+   const glsl_type *type;
+   switch (props->dest_type) {
+   case nir_type_float32:
+      type = glsl_vec4_type();
+      break;
+   case nir_type_uint32:
+      type = glsl_uvec4_type();
+      break;
+   default:
+      UNREACHABLE("");
+   }
+
+   data.fs.output_formats[FRAG_RESULT_DATA0] = props->output_format;
+   data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){
+      .start = 0,
+      .count = props->dwords,
+   };
+
+   nir_variable *out = nir_create_variable_with_location(b.shader,
+                                                         nir_var_shader_out,
+                                                         FRAG_RESULT_DATA0,
+                                                         type);
+
+   /* The pixel position as PCO reads it (float, as for an interpolation at
+    * an offset). Not gl_FragCoord as in the Rogue load op: PCO picks its x
+    * and y at run time between the pixel and the sample registers by the
+    * coverage (PCK.COV), which Volcanic does not encode.
+    */
+   nir_def *coords = nir_load_tile_coord_pco(&b, 2);
+
+   /* The sampler's heap index follows its state words, as for a static
+    * sampler (the Volcanic backend reads the index there).
+    */
+   data.common.point_sampler = (pco_range){
+      .start = PVR_VOLCANIC_MS_LOAD_SH_SAMPLER,
+      .count = ROGUE_NUM_TEXSTATE_DWORDS,
+   };
+   data.common.shareds = PVR_VOLCANIC_MS_LOAD_SH_COUNT;
+
+   pco_smp_params params = {
+      .tex_state = nir_load_preamble(&b,
+                                     ROGUE_NUM_TEXSTATE_DWORDS,
+                                     32,
+                                     .base = PVR_VOLCANIC_MS_LOAD_SH_IMAGE),
+      .smp_state = nir_load_preamble(&b,
+                                     ROGUE_NUM_TEXSTATE_DWORDS,
+                                     32,
+                                     .base = PVR_VOLCANIC_MS_LOAD_SH_SAMPLER),
+
+      .dest_type = props->dest_type,
+
+      .nncoords = true,
+      .coords = coords,
+
+      .sampler_dim = GLSL_SAMPLER_DIM_MS,
+      .ms_index = nir_load_sample_id(&b),
+   };
+
+   nir_intrinsic_instr *smp = pco_emit_nir_smp(&b, &params);
+   nir_def *smp_data =
+      nir_channels(&b, &smp->def, nir_component_mask(glsl_get_vector_elements(out->type)));
+
+   nir_store_output(&b,
+                    smp_data,
+                    nir_imm_int(&b, 0),
+                    .base = 0,
+                    .component = 0,
+                    .src_type = params.dest_type,
+                    .write_mask = BITFIELD_MASK(glsl_get_vector_elements(out->type)),
+                    .io_semantics.location = FRAG_RESULT_DATA0,
+                    .io_semantics.num_slots = 1);
+
+   nir_jump(&b, nir_jump_return);
+
+   return build_shader(ctx, b.shader, &data);
+}
+
 pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
                                     struct pvr_clear_attach_props *props)
 {

@@ -25,6 +25,7 @@
 #include "pvr_image.h"
 #include "pvr_formats.h"
 #include "pvr_rt_dataset.h"
+#include "pvr_usc.h"
 #include "util/u_atomic.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
@@ -2854,41 +2855,16 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[3],
 }
 
 uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
-                                          bool per_sample,
                                           uint32_t out[static 32])
 {
    uint32_t n = 0U;
    uint32_t w[4];
    unsigned len;
 
-   if (per_sample) {
-      /* A program that runs once per sample (2x or 4x: stock's 2X and 4X
-       * SPM load programs have the same code) first forms the sample's
-       * lookup word in r2: a BIT with the 16-bit LUT 0xcccc over sc31 and
-       * sr16. The sample below reads it with its sample-index flag.
-       */
-      len = pco_volcanic_encode_bit(&(struct pco_volcanic_bit){
-         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
-         .sf = 2U,
-         .tst_op0 = 2U,
-         .src_sel = 2U,
-         .lut = 0xccccU,
-         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2U),
-         .dst1 = pco_vreg_none(),
-         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 31U),
-         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, 16U),
-         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-      }, w);
-      assert(len == 3U && n + len <= 32U);
-      memcpy(&out[n], w, len * sizeof(uint32_t));
-      n += len;
-   }
-
    /* Pack the tile position into r0 as two 16-bit integers: sr27 (x) and
-    * sr29 (y) for a program that runs once per pixel, sr28 and sr30 for one
-    * that runs once per sample. The INT encoder does not model W1 bits 1
-    * and 28 of this pack; both are set.
+    * sr29 (y); the program runs once per pixel (a per-sample load is the
+    * compiled pvr_uscgen_volcanic_ms_load()). The INT encoder does not model
+    * W1 bits 1 and 28 of this pack; both are set.
     */
    len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
       .op = 11,
@@ -2898,8 +2874,8 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .dest_mask = true,
       .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
       .dst1 = pco_vreg(PCO_VOLCANIC_BANK_BIT_PRED_DST, 0U),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, per_sample ? 28U : 27U),
-      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, per_sample ? 30U : 29U),
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SR, 27U),
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, 29U),
       .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
       .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
       .src0_fmt = 4,
@@ -2907,7 +2883,7 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    }, w);
    assert(len == 2U && n + len <= 32U);
    w[1] |= (1U << 28) | (1U << 1);
-   assert(per_sample || (w[0] == 0x4301e1e0U && w[1] == 0xd091a13aU));
+   assert(w[0] == 0x4301e1e0U && w[1] == 0xd091a13aU);
    memcpy(&out[n], w, len * sizeof(uint32_t));
    n += len;
 
@@ -2926,7 +2902,6 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
       .chan = raw ? outputs - 1 : 3,
       .sb_mode = 3U,
       .fcnorm = !raw,
-      .sample_index = per_sample,
       .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
@@ -3146,11 +3121,107 @@ static VkResult pvr_volcanic_upload_eot(struct pvr_volcanic_cmd_buffer *cmd_buff
    return VK_SUCCESS;
 }
 
+/* The accumulator layouts a background load writes, one compiled
+ * per-sample program each: raw U32 words (1..4 dwords), RGB16 as two U16
+ * pairs, and U8888 (the layouts of pvr_volcanic_build_bgnd_load_usc()).
+ */
+static unsigned pvr_volcanic_ms_load_variant(unsigned bytes, bool raw)
+{
+   if (raw)
+      return DIV_ROUND_UP(bytes, 4U) - 1U;
+
+   return bytes == 6 ? 4U : 5U;
+}
+
+/* The compiled per-sample background load for this layout, compiled and
+ * uploaded on first use. On failure the command buffer's status says why;
+ * a program that reads the sample number does not encode while the sample
+ * number's register is not known (PCO_VOLCANIC_SR_SAMP_NUM).
+ */
+static bool
+pvr_volcanic_get_ms_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                         unsigned bytes,
+                         bool raw,
+                         struct pvr_suballoc_bo **usc_bo_out,
+                         uint32_t *temps_out,
+                         uint32_t usc_words[static 32],
+                         uint32_t *usc_dwords_out)
+{
+   static const struct pvr_volcanic_ms_load_props props[] = {
+      { .output_format = PIPE_FORMAT_R32_UINT, .dwords = 1, .dest_type = nir_type_uint32 },
+      { .output_format = PIPE_FORMAT_R32G32_UINT, .dwords = 2, .dest_type = nir_type_uint32 },
+      { .output_format = PIPE_FORMAT_R32G32B32_UINT, .dwords = 3, .dest_type = nir_type_uint32 },
+      { .output_format = PIPE_FORMAT_R32G32B32A32_UINT, .dwords = 4, .dest_type = nir_type_uint32 },
+      { .output_format = PIPE_FORMAT_R16G16B16A16_UINT, .dwords = 2, .dest_type = nir_type_uint32 },
+      { .output_format = PIPE_FORMAT_R8G8B8A8_UNORM, .dwords = 1, .dest_type = nir_type_float32 },
+   };
+   static_assert(ARRAY_SIZE(props) == PVR_VOLCANIC_MS_LOAD_VARIANTS,
+                 "one program per accumulator layout");
+
+   struct pvr_device *device = cmd_buffer->device;
+   const unsigned v = pvr_volcanic_ms_load_variant(bytes, raw);
+   VkResult res = VK_SUCCESS;
+
+   assert(v < PVR_VOLCANIC_MS_LOAD_VARIANTS);
+
+   simple_mtx_lock(&device->volcanic_ms_load.mtx);
+   if (!device->volcanic_ms_load.usc_bo[v]) {
+      pco_shader *shader =
+         pvr_uscgen_volcanic_ms_load(device->pdevice->pco_ctx, &props[v]);
+      const uint32_t size = pco_shader_binary_size(shader);
+
+      if (pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK || !size) {
+         res = vk_errorf(device,
+                         VK_ERROR_FEATURE_NOT_PRESENT,
+                         "Volcanic per-sample load (%s) does not encode",
+                         util_format_short_name(props[v].output_format));
+      } else {
+         res = pvr_gpu_upload_usc(
+            device,
+            pco_shader_binary_data(shader),
+            size,
+            pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+            &device->volcanic_ms_load.usc_bo[v]);
+      }
+
+      if (res == VK_SUCCESS) {
+         const uint32_t dwords = MIN2(size / 4U, 32U);
+         device->volcanic_ms_load.temps[v] = pco_shader_data(shader)->common.temps;
+         memcpy(device->volcanic_ms_load.log_words[v],
+                pco_shader_binary_data(shader),
+                dwords * sizeof(uint32_t));
+         device->volcanic_ms_load.log_dwords[v] = dwords;
+      }
+
+      ralloc_free(shader);
+   }
+
+   if (res == VK_SUCCESS) {
+      *usc_bo_out = device->volcanic_ms_load.usc_bo[v];
+      *temps_out = device->volcanic_ms_load.temps[v];
+      *usc_dwords_out = device->volcanic_ms_load.log_dwords[v];
+      memcpy(usc_words,
+             device->volcanic_ms_load.log_words[v],
+             *usc_dwords_out * sizeof(uint32_t));
+   }
+   simple_mtx_unlock(&device->volcanic_ms_load.mtx);
+
+   if (res != VK_SUCCESS) {
+      cmd_buffer->status = res;
+      return false;
+   }
+
+   return true;
+}
+
 /* Upload a background object that loads a render target from a texture:
  * a point sampler and these image words (TEXSTATE IMAGE_WORD0..3) go to the
  * shared registers through a DOUTD PDS program, the USC load program reads
  * them at the tile position, once per pixel or, with more than one sample,
- * once per sample. On failure the command buffer's status says why.
+ * once per sample. A per-pixel load is the hand-built program; a per-sample
+ * load is the compiled one (pvr_uscgen_volcanic_ms_load()), which fetches
+ * its own sample by the task's sample number, as the Rogue load op does. On
+ * failure the command buffer's status says why.
  */
 static bool pvr_volcanic_upload_bgnd_load(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -3198,22 +3269,48 @@ static bool pvr_volcanic_upload_bgnd_load(
                                         &tex_addr))
       return false;
 
-   uint32_t sh[8] = { 0 };
-   pvr_dev_addr_t sh_addr = PVR_DEV_ADDR_INVALID;
+   /* The hand-built program reads the sampler's heap index from sh0 and
+    * finds the image words after it (IMG_OFF); the compiled one has the
+    * image and the sampler as a shader's image and static sampler.
+    */
+   uint32_t sh[12] = { 0 };
+   uint32_t sh_dwords = 8U;
    if (!pvr_volcanic_tex_state_index(cmd_buffer,
                                      bgnd_tex_heap,
                                      tex_addr,
                                      0U,
-                                     &sh[0]) ||
-       !pvr_volcanic_cmd_upload(cmd_buffer,
-                                8U * sizeof(uint32_t),
+                                     &sh[0]))
+      return false;
+   if (per_sample) {
+      const uint32_t sampler_index = sh[0];
+      uint32_t *image_sh = &sh[PVR_VOLCANIC_MS_LOAD_SH_IMAGE];
+
+      if (!pvr_volcanic_tex_state_index(cmd_buffer,
+                                        bgnd_tex_heap,
+                                        PVR_DEV_ADDR_OFFSET(tex_addr, 32U),
+                                        0U,
+                                        &image_sh[PCO_VOLCANIC_IMAGE_SH_INDEX]))
+         return false;
+      image_sh[PCO_VOLCANIC_IMAGE_SH_WORD0_LO] = (uint32_t)image_words[0];
+      image_sh[PCO_VOLCANIC_IMAGE_SH_WORD0_HI] = (uint32_t)(image_words[0] >> 32);
+      image_sh[PCO_VOLCANIC_IMAGE_SH_WORD2_LO] = (uint32_t)image_words[2];
+      memcpy(&sh[PVR_VOLCANIC_MS_LOAD_SH_SAMPLER], sampler_words, 16U);
+      sh[PVR_VOLCANIC_MS_LOAD_SH_SAMPLER_INDEX] = sampler_index;
+      sh_dwords = PVR_VOLCANIC_MS_LOAD_SH_COUNT;
+   }
+   static_assert(PVR_VOLCANIC_MS_LOAD_SH_COUNT <= ARRAY_SIZE(sh),
+                 "per-sample load shared registers");
+
+   pvr_dev_addr_t sh_addr = PVR_DEV_ADDR_INVALID;
+   if (!pvr_volcanic_cmd_upload(cmd_buffer,
+                                sizeof(sh),
                                 16U,
                                 sh,
                                 &sh_addr))
       return false;
 
    struct pvr_volcanic_compute_pds_prog bgnd_tex_pds = { 0 };
-   pvr_volcanic_emit_sh_dma_pds(sh_addr, 8U, &bgnd_tex_pds);
+   pvr_volcanic_emit_sh_dma_pds(sh_addr, sh_dwords, &bgnd_tex_pds);
    struct pvr_pds_upload tex_up = { 0 };
    res = pvr_gpu_upload_pds(device,
                             bgnd_tex_pds.data,
@@ -3228,17 +3325,30 @@ static bool pvr_volcanic_upload_bgnd_load(
       goto fail;
    list_addtail(&tex_up.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
 
-   *usc_dwords_out =
-      pvr_volcanic_build_bgnd_load_usc(bytes, raw, per_sample, usc_words);
    struct pvr_suballoc_bo *bgnd_usc_bo = NULL;
-   res = pvr_gpu_upload_usc(device,
-                            usc_words,
-                            *usc_dwords_out * sizeof(*usc_words),
-                            cache_line_size,
-                            &bgnd_usc_bo);
-   if (res != VK_SUCCESS)
-      goto fail;
-   list_addtail(&bgnd_usc_bo->link, &cmd_buffer->suballoc_bo_list);
+   uint32_t usc_temps = 6U;
+   if (per_sample) {
+      /* Owned by the device, not by the command buffer. */
+      if (!pvr_volcanic_get_ms_load(cmd_buffer,
+                                    bytes,
+                                    raw,
+                                    &bgnd_usc_bo,
+                                    &usc_temps,
+                                    usc_words,
+                                    usc_dwords_out))
+         return false;
+   } else {
+      *usc_dwords_out =
+         pvr_volcanic_build_bgnd_load_usc(bytes, raw, usc_words);
+      res = pvr_gpu_upload_usc(device,
+                               usc_words,
+                               *usc_dwords_out * sizeof(*usc_words),
+                               cache_line_size,
+                               &bgnd_usc_bo);
+      if (res != VK_SUCCESS)
+         goto fail;
+      list_addtail(&bgnd_usc_bo->link, &cmd_buffer->suballoc_bo_list);
+   }
 
    const pvr_dev_addr_t bgnd_exec_off = PVR_DEV_ADDR(
       bgnd_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
@@ -3247,7 +3357,7 @@ static bool pvr_volcanic_upload_bgnd_load(
     * DOUTU count covers all of them.
     */
    pvr_volcanic_emit_fragment_pds(bgnd_exec_off,
-                                  6U * samples,
+                                  per_sample ? usc_temps * samples : usc_temps,
                                   per_sample,
                                   &bgnd_pds);
    assert(bgnd_pds.data_size_dw == 3U && bgnd_pds.code_size_dw == 1U);
@@ -3274,7 +3384,7 @@ static bool pvr_volcanic_upload_bgnd_load(
    pvr_volcanic_pack_pds_bgnd(bgnd_up.data_offset,
                               tex_up.code_offset,
                               tex_up.data_offset,
-                              32U,
+                              sh_dwords * 4U,
                               0U,
                               bgnd_tex_pds.data_size_dw,
                               pds_bgnd_out);

@@ -770,6 +770,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    simple_mtx_init(&device->volcanic_rt_cache.mtx, mtx_plain);
    device->volcanic_rt_cache.count = 0U;
+   simple_mtx_init(&device->volcanic_ms_load.mtx, mtx_plain);
    list_inithead(&device->render_states);
 
    result = pvr_volcanic_queues_create(device, pCreateInfo);
@@ -784,6 +785,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
 err_free_list_destroy:
    pvr_volcanic_rt_cache_fini(device);
+   simple_mtx_destroy(&device->volcanic_ms_load.mtx);
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->rs_mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
@@ -825,6 +827,11 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
 
    pvr_volcanic_rt_cache_fini(device);
    pvr_device_free_tile_buffer_state(device);
+   for (unsigned i = 0; i < PVR_VOLCANIC_MS_LOAD_VARIANTS; i++) {
+      if (device->volcanic_ms_load.usc_bo[i])
+         pvr_bo_suballoc_free(device->volcanic_ms_load.usc_bo[i]);
+   }
+   simple_mtx_destroy(&device->volcanic_ms_load.mtx);
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
    simple_mtx_destroy(&device->rs_mtx);

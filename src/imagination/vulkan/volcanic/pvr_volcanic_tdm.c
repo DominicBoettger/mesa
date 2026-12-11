@@ -343,7 +343,7 @@ static bool pvr_tdm_build_pixel(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 
    uint32_t usc_words[32];
    const uint32_t usc_dwords =
-      pvr_volcanic_build_bgnd_load_usc(bytes, true, false, usc_words);
+      pvr_volcanic_build_bgnd_load_usc(bytes, true, usc_words);
    struct pvr_suballoc_bo *usc_bo = NULL;
    result = pvr_gpu_upload_usc(device,
                                usc_words,

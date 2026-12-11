@@ -874,12 +874,11 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[3],
 /* TEXSTATE SMPCNT of a sample count (1, 2, 4 or 8 samples). */
 uint32_t pvr_volcanic_smpcnt_from_samples(VkSampleCountFlagBits samples);
 
-/* Pixel USC: fetch the texel at the pixel position (or, with per_sample,
- * each sample) from the image state named by shared register 0 and write
- * it to the pixel output.
+/* Pixel USC: fetch the texel at the pixel position from the image state
+ * named by shared register 0 and write it to the pixel output, once per
+ * pixel.
  */
 uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
-                                          bool per_sample,
                                           uint32_t out[static 32]);
 
 void pvr_volcanic_image_subresource_tex_words(const struct pvr_image *image,
