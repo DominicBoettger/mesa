@@ -104,6 +104,17 @@ static void pvr_image_plane_init_physical_extent(
       plane->physical_extent.width =
          align(plane->physical_extent.width, pbe_stride_align);
 
+      /* The ZLS loads and stores a linear depth/stencil attachment with
+       * its row pitch rounded up to 8 pixels: on Laguna a 4x D24S8 plane
+       * of width 611 laid out 612 pixels per row was stored with rows 616
+       * pixels apart, past the end of the image. CP4A's ImageCreate aligns
+       * the pitch of every DEPTH_STENCIL_ATTACHMENT image to 8 pixels,
+       * whatever the format and sample count.
+       */
+      if (image->vk.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+         plane->physical_extent.width =
+            align(plane->physical_extent.width, 8);
+
       if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
          const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
             vk_find_struct_const(
