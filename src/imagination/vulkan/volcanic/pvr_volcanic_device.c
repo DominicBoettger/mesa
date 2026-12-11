@@ -30,6 +30,7 @@
 #include "vk_log.h"
 #include "vk_pipeline_cache.h"
 #include "wsi_common.h"
+#include "pvr_volcanic_diag_xfer.h"
 
 #define PVR_VOLCANIC_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
 #define PVR_VOLCANIC_GLOBAL_FREE_LIST_MAX_SIZE (256U * 1024U * 1024U)
@@ -578,6 +579,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    const struct pvr_device_info *dev_info = &pdevice->dev_info;
    struct pvr_instance *instance = pdevice->instance;
    struct vk_device_dispatch_table dispatch_table;
+
+   /* rango-diag: open the transfer log now, before a client's sandbox. */
+   (void)pvr_volcanic_diag_xfer_on();
    struct pvr_device *device;
    struct pvr_winsys *ws;
    VkResult result;
