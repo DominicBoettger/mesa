@@ -3149,15 +3149,15 @@ static VkResult pvr_volcanic_upload_eot(struct pvr_volcanic_cmd_buffer *cmd_buff
 /* Upload a background object that loads a render target from a texture:
  * a point sampler and these image words (TEXSTATE IMAGE_WORD0..3) go to the
  * shared registers through a DOUTD PDS program, the USC load program reads
- * them at the tile position, once per pixel or, with per_sample, once per
- * sample. On failure the command buffer's status says why.
+ * them at the tile position, once per pixel or, with more than one sample,
+ * once per sample. On failure the command buffer's status says why.
  */
 static bool pvr_volcanic_upload_bgnd_load(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    const uint64_t image_words[4],
    unsigned bytes,
    bool raw,
-   bool per_sample,
+   VkSampleCountFlagBits samples,
    uint64_t pds_bgnd_out[3],
    pvr_dev_addr_t *tex_addr_out,
    uint32_t usc_words[static 32],
@@ -3168,6 +3168,7 @@ static bool pvr_volcanic_upload_bgnd_load(
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    struct pvr_winsys_heap *bgnd_tex_heap = device->heaps.texture_state_heap;
+   const bool per_sample = samples != VK_SAMPLE_COUNT_1_BIT;
    VkResult res;
 
    if (!bgnd_tex_heap) {
@@ -3242,7 +3243,13 @@ static bool pvr_volcanic_upload_bgnd_load(
    const pvr_dev_addr_t bgnd_exec_off = PVR_DEV_ADDR(
       bgnd_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
    struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
-   pvr_volcanic_emit_fragment_pds(bgnd_exec_off, 6U, per_sample, &bgnd_pds);
+   /* A sample-rate task's temporaries are shared among its samples: the
+    * DOUTU count covers all of them.
+    */
+   pvr_volcanic_emit_fragment_pds(bgnd_exec_off,
+                                  6U * samples,
+                                  per_sample,
+                                  &bgnd_pds);
    assert(bgnd_pds.data_size_dw == 3U && bgnd_pds.code_size_dw == 1U);
    memset(blob_out, 0, 9U * sizeof(uint32_t));
    blob_out[0] = bgnd_pds.data[0];
@@ -3455,8 +3462,7 @@ static void pvr_volcanic_setup_spm_scratch(
    uint32_t usc_dwords;
    uint32_t blob[9];
    pvr_volcanic_upload_bgnd_load(cmd_buffer, image_words, dwords * 4U, true,
-                                 samples != VK_SAMPLE_COUNT_1_BIT,
-                                 sub_cmd->spm_bgnd, &tex_addr, usc_words,
+                                 samples, sub_cmd->spm_bgnd, &tex_addr, usc_words,
                                  &usc_dwords, blob);
 }
 
@@ -3845,8 +3851,6 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
        sub_cmd->samples == VK_SAMPLE_COUNT_2_BIT ||
        sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT) &&
       spm_dwords >= 1U && spm_dwords <= 4U;
-   /* A multisampled load runs once per sample and reads that sample. */
-   const bool per_sample = sub_cmd->samples != VK_SAMPLE_COUNT_1_BIT;
    /* DONT_CARE permits loading the existing contents. Use a valid normal
     * bank too, so both banks can run with the background tag enabled.
     */
@@ -3894,7 +3898,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       uint32_t usc_dwords;
       uint32_t bgnd_blob[9];
       if (pvr_volcanic_upload_bgnd_load(cmd_buffer, image_words, bytes, raw,
-                                        per_sample, bgnd, &tex_addr,
+                                        sub_cmd->samples, bgnd, &tex_addr,
                                         usc_words, &usc_dwords, bgnd_blob)) {
          if (normal_load) {
             sub_cmd->bgnd_tex_state_addr = tex_addr;
