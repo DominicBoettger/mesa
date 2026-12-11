@@ -663,6 +663,9 @@ uint32_t pvr_volcanic_pack_cr_isp_xtp_pipe_enable(uint32_t pipe_width_mode);
 
 uint32_t pvr_volcanic_pack_cr_isp_aa(uint32_t mode);
 
+/* ISP_ZLSCTL with only the depth-only render bit (CP4A SetupTAKick). */
+uint32_t pvr_volcanic_pack_cr_isp_zlsctl_zonly(void);
+
 void pvr_volcanic_pack_cr_zls_v2(const struct pvr_volcanic_zls_v2_info *info,
                                  uint32_t *zlsctl_out,
                                  uint64_t zls_words_out[static 3]);

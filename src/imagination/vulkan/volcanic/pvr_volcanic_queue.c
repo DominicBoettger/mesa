@@ -671,7 +671,9 @@ pack_ds_zls(const struct pvr_device_info *dev_info,
    const bool all_formats = dev_info->quirks.has_laguna_zls_formats;
    const struct pvr_image_view *view =
       sub->depth_view ? sub->depth_view : sub->stencil_view;
-   if (!(sub->spm_color_store || sub->spm_scratch) || !view ||
+   /* A colour render needs its partial-render path (the direct store or
+    * the scratch); a depth/stencil-only render has no colour to reload. */
+   if (!(sub->spm_color_store || sub->spm_scratch || sub->depth_only) || !view ||
        (sub->depth_view && sub->stencil_view && sub->depth_view != sub->stencil_view) ||
        sub->ds_multiview_or_resolve ||
        view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D || view->vk.base_mip_level ||
@@ -931,9 +933,14 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       .view_idx = 0U,
    };
 
+   /* A render without colour attachments has a background object too
+    * (pvr_volcanic_upload_depth_only_bgnd): its tag enable makes the ISP
+    * write the background depth and stencil into every tile, the clear
+    * of the depth/stencil attachment. */
    const bool enable_bg_tag =
       sub_cmd->spm_color_store || sub_cmd->spm_scratch ||
-      sub_cmd->color_clear_mask || sub_cmd->color_load_mask;
+      sub_cmd->color_clear_mask || sub_cmd->color_load_mask ||
+      sub_cmd->depth_only;
    const bool has_draws = (sub_cmd->draw_count > 0U);
    /* Opt-in: true_no_scissor_* matches has_draws==false (NO-OP when unset).
     * pvr_laguna copies these ISP bases into CMDTA ppp_scissor_base/ppp_dbias_base.
@@ -1022,6 +1029,16 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       log_ds_refusal(device, sub_cmd);
       return vk_device_set_lost(&device->vk, "Unsupported Laguna depth/stencil attachment layout");
    }
+   /* CP4A SetupTAKick sets ISP_ZLSCTL bit 0 for a render without a colour
+    * attachment; the kernel takes it with LGA4 and zero PBE words. Rogue
+    * keeps a render whose fragment shaders have side effects, discard or
+    * write the depth out of it, and so does this. Laguna's ZLS check
+    * takes the bit only with a depth or stencil base, so a render without
+    * any attachment goes without it.
+    */
+   if (sub_cmd->depth_only && sub_cmd->ds_aspects && !sub_cmd->frag_blocks_zonly &&
+       dev_info->quirks.has_laguna_color_attachments)
+      frag_info.isp_zlsctl |= pvr_volcanic_pack_cr_isp_zlsctl_zonly();
    submit_info.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
       dev_info,
       &frag_info,

@@ -2912,6 +2912,9 @@ static VkResult pvr_volcanic_graphics_fs_finish(struct pvr_device *device,
    pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
    pipeline->graphics.fs_uses_z = sdata->fs.uses.z;
    pipeline->graphics.is_translucent |= sdata->fs.uses.fbfetch;
+   pipeline->graphics.fs_blocks_zonly = sdata->common.uses.side_effects ||
+                                        sdata->fs.uses.depth_feedback ||
+                                        sdata->fs.uses.discard;
    /* Record per-set FS shared-register descriptor ranges and the
     * fs.meta range for the draw-time SH upload (draw walks every
     * used set 0..3, not just set 0). */

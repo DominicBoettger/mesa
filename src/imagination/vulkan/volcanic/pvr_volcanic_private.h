@@ -198,6 +198,10 @@ struct pvr_volcanic_pipeline {
          } vertex_attribs[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
 
          bool is_translucent;
+         /* The fragment shader has side effects, discards or writes the
+          * depth (Rogue keeps such a render out of a depth-only render).
+          */
+         bool fs_blocks_zonly;
          float blend_constants[4];
          bool dynamic_blend_constants;
          uint32_t fs_fragcoord_vp_start;
@@ -592,6 +596,15 @@ struct pvr_volcanic_sub_cmd {
     * with its own PBE words and end-of-tile program, spm_bgnd reloads them.
     */
    bool spm_scratch;
+   /* A render without a colour attachment and without a colour resolve:
+    * the end of tile writes an empty tile and both background objects
+    * run a program that writes nothing (depth_only_bgnd).
+    */
+   bool depth_only;
+   /* A draw of the render runs a fragment shader that keeps it from
+    * being a depth-only render (pipeline fs_blocks_zonly).
+    */
+   bool frag_blocks_zonly;
    uint32_t pr_pbe_state_words[3];
    uint64_t pr_pbe_reg_words[3];
    uint32_t pr_eot_pds_data_offset;

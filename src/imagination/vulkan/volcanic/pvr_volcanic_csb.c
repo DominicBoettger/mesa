@@ -2228,6 +2228,17 @@ uint32_t pvr_volcanic_pack_cr_isp_aa(uint32_t mode)
    return word;
 }
 
+uint32_t pvr_volcanic_pack_cr_isp_zlsctl_zonly(void)
+{
+   uint32_t word = 0U;
+
+   pvr_csb_pack (&word, CR_ISP_ZLSCTL, ctl) {
+      ctl.zonlyrender = true;
+   }
+
+   return word;
+}
+
 void pvr_volcanic_pack_cr_zls_v2(const struct pvr_volcanic_zls_v2_info *info,
                                  uint32_t *zlsctl_out,
                                  uint64_t zls_words_out[static 3])
