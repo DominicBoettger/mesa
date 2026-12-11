@@ -551,8 +551,14 @@ struct transfer_surface {
    uint8_t *base;
    VkExtent3D extent;
    uint32_t layers;
-   unsigned bw, bh, bytes, copy_bytes, component_offset;
-   uint64_t row_pitch, depth_pitch, layer_pitch, sample_pitch;
+   /* A multisampled image keeps the samples of a pixel next to each
+    * other (sample s of pixel (x, y) at element (y * row + x) * samples + s,
+    * measured on the device in msaa-7 and r7diag-1): its texel is a pixel's
+    * samples together, bytes = samples * sample_bytes, and the row and
+    * depth pitches span every sample.
+    */
+   unsigned bw, bh, bytes, copy_bytes, component_offset, samples, sample_bytes;
+   uint64_t row_pitch, depth_pitch, layer_pitch, level_size;
    bool twiddled;
 };
 
@@ -614,11 +620,22 @@ static bool image_surface(const struct transfer_map *map,
                                    sub->baseArrayLayer };
    VkSubresourceLayout layout;
    pvr_get_image_subresource_layout(image, &resource, &layout);
+   s->samples = image->vk.samples;
+   s->sample_bytes = s->bytes;
    s->row_pitch = layout.rowPitch;
    s->depth_pitch = layout.depthPitch;
    s->layer_pitch = layout.arrayPitch;
-   s->sample_pitch = layout.size / image->vk.samples;
+   s->level_size = layout.size;
    s->twiddled = image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+   if (s->samples > 1) {
+      if (s->twiddled || s->bw != 1 || s->bh != 1)
+         return false;
+      s->bytes *= s->samples;
+      if (s->copy_bytes == s->sample_bytes)
+         s->copy_bytes = s->bytes;
+      s->row_pitch *= s->samples;
+      s->depth_pitch *= s->samples;
+   }
 
    if (!range_fits(layout.offset, layout.size, map->size) ||
        !layout.arrayPitch || layout.size > layout.arrayPitch ||
@@ -626,7 +643,7 @@ static bool image_surface(const struct transfer_map *map,
           (map->size - layout.offset - layout.size) / layout.arrayPitch ||
        (uint64_t)s->extent.width * s->bytes > s->row_pitch || !s->row_pitch ||
        s->extent.height > s->depth_pitch / s->row_pitch || !s->depth_pitch ||
-       s->extent.depth > s->sample_pitch / s->depth_pitch)
+       s->extent.depth > s->level_size / s->depth_pitch)
       return false;
 
    if (s->twiddled) {
@@ -636,7 +653,7 @@ static bool image_surface(const struct transfer_map *map,
       uint64_t width = MAX2(util_next_power_of_two(s->extent.width), 4);
       uint64_t height = MAX2(util_next_power_of_two(s->extent.height), 4);
       uint64_t depth = MAX2(util_next_power_of_two(s->extent.depth), 4);
-      if (width * height > s->sample_pitch / s->bytes / depth)
+      if (width * height > s->level_size / s->bytes / depth)
          return false;
    }
 
@@ -743,10 +760,15 @@ static VkResult exec_image_copy(const VkImageCopy2 *r,
        slices > (dst_3d ? d.extent.depth - doff.z : d.layers))
       return VK_ERROR_UNKNOWN;
 
-   uint8_t *src_base = s.base, *dst_base = d.base;
-   for (unsigned sample = 0; sample < src->image->vk.samples; ++sample) {
-      s.base = src_base + sample * s.sample_pitch;
-      d.base = dst_base + sample * d.sample_pitch;
+   /* A whole texel holds every sample; one aspect of a packed
+    * depth/stencil texel is copied sample by sample.
+    */
+   const unsigned passes = s.copy_bytes == s.bytes ? 1 : s.samples;
+   const unsigned src_component = s.component_offset;
+   const unsigned dst_component = d.component_offset;
+   for (unsigned sample = 0; sample < passes; ++sample) {
+      s.component_offset = src_component + sample * s.sample_bytes;
+      d.component_offset = dst_component + sample * d.sample_bytes;
       for (uint32_t i = 0; i < slices; i++) {
          VkOffset3D src_pos = { so.x, so.y, so.z + (src_3d ? i : 0) };
          VkOffset3D dst_pos = { doff.x, doff.y, doff.z + (dst_3d ? i : 0) };
@@ -1050,15 +1072,17 @@ static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
       struct transfer_surface s;
       if (!image_surface(dst, &sub, &s))
          return VK_ERROR_UNKNOWN;
-      uint8_t *base = s.base;
-      for (unsigned sample = 0; sample < image->samples; ++sample) {
-         s.base = base + sample * s.sample_pitch;
-         for (uint32_t l = 0; l < layers; l++)
-            for (uint32_t z = 0; z < s.extent.depth; z++)
-               for (uint32_t y = 0; y < s.extent.height; y++)
-                  for (uint32_t x = 0; x < s.extent.width; x++)
-                     memcpy(surface_ptr(&s, l, z, y, x), pixel_bytes, s.bytes);
-      }
+      /* The clear value in every sample of the texel. */
+      alignas(16) uint8_t texel[16 * 16];
+      if (s.bytes > sizeof(texel) || s.sample_bytes > sizeof(pixel_bytes))
+         return VK_ERROR_UNKNOWN;
+      for (unsigned i = 0; i < s.samples; i++)
+         memcpy(texel + i * s.sample_bytes, pixel_bytes, s.sample_bytes);
+      for (uint32_t l = 0; l < layers; l++)
+         for (uint32_t z = 0; z < s.extent.depth; z++)
+            for (uint32_t y = 0; y < s.extent.height; y++)
+               for (uint32_t x = 0; x < s.extent.width; x++)
+                  memcpy(surface_ptr(&s, l, z, y, x), texel, s.bytes);
    }
    return VK_SUCCESS;
 }
@@ -1405,64 +1429,50 @@ static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
    return VK_SUCCESS;
 }
 
-/* A multisampled image holds the samples of a pixel next to each other:
- * sample s of pixel (x, y) is element (y * row + x) * samples + s, where
- * row is the row pitch in elements of one sample plane (measured on the
- * device, msaa-7 and r7diag-1; lavapipe differs). Each destination texel
- * is the mean of its samples, taken through util_format so that sRGB is
- * averaged in linear; an integer format takes sample 0, as the spec
- * allows.
+/* Each destination texel is the mean of the source texel's samples
+ * (transfer_surface: a multisampled texel holds a pixel's samples), taken
+ * through util_format so that sRGB is averaged in linear; an integer
+ * format takes sample 0, as the spec allows.
  */
 static VkResult exec_resolve(const VkImageResolve2 *r,
                              const struct transfer_map *src,
                              const struct transfer_map *dst)
 {
-   const unsigned samples = src->image->vk.samples;
    const enum pipe_format pf = vk_format_to_pipe_format(src->image->vk.format);
    VkImageSubresourceLayers src_sub = r->srcSubresource;
    VkImageSubresourceLayers dst_sub = r->dstSubresource;
    src_sub.aspectMask = dst_sub.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
    struct transfer_surface s, d;
    VkOffset3D so, doff;
-   /* Multisampled images are 2D (the valid-usage rules): z is 0 here. */
+   /* Multisampled images are 2D (the valid-usage rules). */
    assert(src->image->vk.image_type == VK_IMAGE_TYPE_2D);
-   if (samples < 2 || dst->image->vk.samples != 1 ||
-       !image_surface(src, &src_sub, &s) || !image_surface(dst, &dst_sub, &d) ||
-       s.twiddled || s.bytes != d.bytes || s.bytes > 16 || s.bw != 1 ||
-       s.bh != 1 || !copy_origin(&s, r->srcOffset, r->extent, &so) ||
-       !copy_origin(&d, r->dstOffset, r->extent, &doff) ||
-       s.layers != d.layers)
+   if (!image_surface(src, &src_sub, &s) || !image_surface(dst, &dst_sub, &d) ||
+       s.samples < 2 || d.samples != 1 || s.sample_bytes != d.bytes ||
+       s.sample_bytes > 16 || d.twiddled ||
+       !copy_origin(&s, r->srcOffset, r->extent, &so) ||
+       !copy_origin(&d, r->dstOffset, r->extent, &doff) || s.layers != d.layers)
       return VK_ERROR_UNKNOWN;
 
-   /* The whole sample-interleaved level: samples planes of sample_pitch. */
-   const uint64_t row = s.row_pitch / s.bytes;
    const bool integer = util_format_is_pure_integer(pf);
    for (uint32_t l = 0; l < s.layers; l++) {
-      for (uint32_t z = 0; z < r->extent.depth; z++) {
-         const uint8_t *plane = s.base + l * s.layer_pitch +
-                                (uint64_t)(so.z + z) * s.depth_pitch * samples;
-         for (uint32_t y = 0; y < r->extent.height; y++) {
-            for (uint32_t x = 0; x < r->extent.width; x++) {
-               const uint64_t element =
-                  ((uint64_t)(so.y + y) * row + so.x + x) * samples;
-               const uint8_t *texel = plane + element * s.bytes;
-               uint8_t *out =
-                  surface_ptr(&d, l, doff.z + z, doff.y + y, doff.x + x);
-               if (integer) {
-                  memcpy(out, texel, s.bytes);
-                  continue;
-               }
-               float sum[4] = { 0 };
-               for (unsigned i = 0; i < samples; i++) {
-                  float rgba[4];
-                  util_format_unpack_rgba(pf, rgba, texel + i * s.bytes, 1);
-                  for (unsigned c = 0; c < 4; c++)
-                     sum[c] += rgba[c];
-               }
-               for (unsigned c = 0; c < 4; c++)
-                  sum[c] /= (float)samples;
-               util_format_pack_rgba(pf, out, sum, 1);
+      for (uint32_t y = 0; y < r->extent.height; y++) {
+         for (uint32_t x = 0; x < r->extent.width; x++) {
+            const uint8_t *texel = surface_ptr(&s, l, so.z, so.y + y, so.x + x);
+            uint8_t *out = surface_ptr(&d, l, doff.z, doff.y + y, doff.x + x);
+            if (integer) {
+               memcpy(out, texel, d.bytes);
+               continue;
             }
+            float sum[4] = { 0 };
+            for (unsigned i = 0; i < s.samples; i++) {
+               float rgba[4];
+               util_format_unpack_rgba(pf, rgba, texel + i * s.sample_bytes, 1);
+               for (unsigned c = 0; c < 4; c++)
+                  sum[c] += rgba[c];
+            }
+            for (unsigned c = 0; c < 4; c++)
+               sum[c] /= (float)s.samples;
+            util_format_pack_rgba(pf, out, sum, 1);
          }
       }
    }
