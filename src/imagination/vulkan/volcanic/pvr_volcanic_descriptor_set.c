@@ -19,6 +19,7 @@
 #include "pvr_image.h"
 #include "pvr_macros.h"
 #include "pvr_sampler.h"
+#include "pvr_volcanic_diag_xfer.h"
 #include "vk_descriptor_update_template.h"
 
 static uint8_t *
@@ -119,6 +120,8 @@ static void pvr_volcanic_write_image(
    if (binding->stride >= sizeof(iview->image_state[0]))
       memcpy(dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE],
              sizeof(iview->image_state[0]));
+   pvr_volcanic_diag_xfer_desc(set, (uint32_t)(binding - set->layout->bindings),
+                               elem, "img", iview);
 }
 
 static void pvr_volcanic_write_buffer_view(
@@ -158,6 +161,8 @@ static void pvr_volcanic_write_combined(
       memcpy(dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE], img_sz);
    else
       memset(dst, 0, img_sz);
+   pvr_volcanic_diag_xfer_desc(set, (uint32_t)(binding - set->layout->bindings),
+                               elem, "comb", iview);
    if (!binding->immutable_samplers)
       pvr_volcanic_write_sampler(set, binding, elem, sampler);
 }

@@ -28,6 +28,7 @@
 #include "vk_enum_to_str.h"
 #include "pvr_physical_device.h"
 #include "pvr_queue.h"
+#include "pvr_volcanic_diag_xfer.h"
 #include "pvr_rt_dataset.h"
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_private.h"
@@ -1221,6 +1222,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       fprintf(stderr, "\n");
    }
 
+   pvr_volcanic_diag_xfer_render(submit_info.job_num, sub_cmd->fb_width,
+                                 sub_cmd->fb_height, sub_cmd->draw_count,
+                                 sub_cmd->pbe_reg_words,
+                                 sub_cmd->pds_bgnd[0] != 0U);
    RANGO_PHASE(winsys, GRAPHICS_WINSYS, sub_cmd, -1, 0);
    result = device->ws->ops->render_submit(render_ctx->ws_ctx,
                                            &submit_info,
@@ -1352,10 +1357,21 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
 static bool
 pvr_volcanic_transfer_op_uses_tdm(const struct pvr_volcanic_transfer_op *op)
 {
-   if (!op->tdm)
+   if (!op->tdm || pvr_volcanic_diag_xfer_force_cpu())
       return false;
    VK_FROM_HANDLE(pvr_buffer, buffer, op->src_buffer);
    return !buffer || !buffer->cached_upload;
+}
+
+/* rango-diag: which path an op takes, and why. */
+static const char *
+pvr_volcanic_transfer_op_path(const struct pvr_volcanic_transfer_op *op)
+{
+   if (!op->tdm)
+      return "cpu-notdm";
+   if (pvr_volcanic_diag_xfer_force_cpu())
+      return "cpu-forced";
+   return pvr_volcanic_transfer_op_uses_tdm(op) ? "tdm" : "cpu-cached";
 }
 
 static VkResult pvr_volcanic_submit_transfer_sub_cmd(
@@ -1363,10 +1379,14 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd)
 {
+   uint32_t op_index = 0U;
    util_dynarray_foreach (&sub_cmd->transfer_ops,
                           struct pvr_volcanic_transfer_op,
                           op) {
       VkResult result;
+
+      pvr_volcanic_diag_xfer_op(op, pvr_volcanic_transfer_op_path(op),
+                                op_index++);
 
       /* TDM jobs wait for the queue's previous work on the GPU. */
       if (pvr_volcanic_transfer_op_uses_tdm(op)) {
