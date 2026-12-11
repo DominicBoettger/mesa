@@ -3010,13 +3010,18 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    const unsigned outputs = DIV_ROUND_UP(bytes, 4);
 
    if (raw_diag) {
-      /* INT.IADD r4, <reg>, sc0: the register's 32 bits, unconverted. */
+      /* INT.IADD r4, <reg>, sc0: the register's 32 bits, unconverted. The
+       * tail has the clear program's form, which runs on the device: no
+       * fence wait on the INT, OLCHK, then the pixel write waits (msaa-11b:
+       * an INT with a fence wait and a write without one hung every
+       * tile).
+       */
       len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
          .op = PCO_VOLCANIC_INT_TEST_NONE,
          .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
          .cc = PCO_VOLCANIC_CC_EXEC_MASK,
          .sf = PCO_VOLCANIC_SF_0,
-         .fence_wait = 1U,
+         .fence_wait = 0U,
          .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
          .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
          .dest_mask = true,
@@ -3040,7 +3045,7 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
             .cc = PCO_VOLCANIC_CC_ALWAYS,
             .sf = PCO_VOLCANIC_SF_1,
             .fence_set = 1U,
-            .fence_wait = 0U,
+            .fence_wait = 1U,
             .wr_mode = 1U,
             .end_flag = i + 1 == outputs,
             .fmt_src0 = 2U,
