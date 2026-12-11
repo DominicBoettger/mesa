@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 
 #include "hwdef/pvr_hw_utils.h"
@@ -896,6 +897,52 @@ pvr_volcanic_joblog_hex(FILE *f, const char *name, const uint8_t *stream, uint32
    }
 }
 
+/* One attachment's image and binding: device address, the subresource's
+ * offset and size, the VMA (address, size, offset in its buffer), the
+ * buffer's size, whether it is imported, the DRM modifier offset, the
+ * external handle types, tiling and samples.
+ */
+static void
+pvr_volcanic_joblog_view(FILE *f, const char *name, const struct pvr_image_view *view)
+{
+   if (!view) {
+      fprintf(f, " %s=none", name);
+      return;
+   }
+   const struct pvr_image *img = pvr_image_view_get_image(view);
+   const struct pvr_winsys_vma *vma = img->vma;
+   const VkImageSubresource res = {
+      .aspectMask = view->vk.aspects,
+      .mipLevel = view->vk.base_mip_level,
+      .arrayLayer = view->vk.base_array_layer,
+   };
+   VkSubresourceLayout layout;
+   pvr_get_image_subresource_layout(img, &res, &layout);
+   fprintf(f,
+           " %s=img:%p,addr:%" PRIx64 ",off:%" PRIx64 ",size:%" PRIx64
+           ",total:%" PRIx64 ",vma:%" PRIx64 "+%" PRIx64 ",bo_off:%" PRIx64
+           ",bo_size:%" PRIx64 ",imported:%u,modoff:%" PRIx64 ",ext:%x"
+           ",mod:%" PRIx64 ",mem:%u,samples:%u,%ux%u,pitch:%u",
+           name, (const void *)img, img->dev_addr.addr, (uint64_t)layout.offset,
+           (uint64_t)layout.size, (uint64_t)img->total_size,
+           vma ? vma->dev_addr.addr : 0U, vma ? vma->size : 0U,
+           vma ? (uint64_t)vma->bo_offset : 0U,
+           vma && vma->bo ? vma->bo->size : 0U,
+           vma && vma->bo ? (unsigned)vma->bo->is_imported : 0U,
+           (uint64_t)img->modifier_offset, (unsigned)img->vk.external_handle_types,
+           (uint64_t)img->vk.drm_format_mod, (unsigned)img->memlayout,
+           (unsigned)img->vk.samples, img->vk.extent.width, img->vk.extent.height,
+           (unsigned)layout.rowPitch);
+}
+
+static void
+pvr_volcanic_joblog_words(FILE *f, const char *name, const uint32_t *w, unsigned n)
+{
+   fprintf(f, " %s=", name);
+   for (unsigned i = 0U; i < n; i++)
+      fprintf(f, "%s%08x", i ? "," : "", w[i]);
+}
+
 static void
 pvr_volcanic_joblog(struct pvr_volcanic_render_ctx *render_ctx,
                     const struct pvr_volcanic_sub_cmd *sub,
@@ -931,6 +978,27 @@ pvr_volcanic_joblog(struct pvr_volcanic_render_ctx *render_ctx,
            (unsigned)sub->spm_scratch, (unsigned)resolve,
            sub->color_clear_mask, sub->color_load_mask,
            info->fragment.fw_stream_len, info->fragment_pr.fw_stream_len);
+   {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      fprintf(stderr, " t=%lld.%06ld cb=%p", (long long)ts.tv_sec,
+              ts.tv_nsec / 1000L, (const void *)sub->joblog_cb);
+   }
+   if (sub->joblog_cb)
+      sub->joblog_cb->joblog_logged = true;
+   if (full || sub->samples > 1U) {
+      pvr_volcanic_joblog_words(stderr, "pbes", sub->pbe_state_words, 3U);
+      pvr_volcanic_joblog_words(stderr, "rpbes", sub->resolve_pbe_state_words, 3U);
+      pvr_volcanic_joblog_words(stderr, "prpbes", sub->pr_pbe_state_words, 3U);
+      fprintf(stderr, " scratch=%" PRIx64 "+%" PRIx64, sub->spm_scratch_addr,
+              sub->spm_scratch_size);
+      pvr_volcanic_joblog_view(stderr, "att_c", sub->joblog_color0_view);
+      pvr_volcanic_joblog_view(stderr, "att_r", sub->color_resolve_view);
+      pvr_volcanic_joblog_view(stderr, "att_ds", ds_view);
+      pvr_volcanic_joblog_words(stderr, "eot_usc", sub->eot_usc_words,
+                                MIN2(sub->eot_usc_dwords, 32U));
+      pvr_volcanic_joblog_words(stderr, "bgnd_blob", sub->bgnd_pds_blob, 9U);
+   }
    if (full) {
       pvr_volcanic_joblog_hex(stderr, "frag", info->fragment.fw_stream,
                               info->fragment.fw_stream_len);

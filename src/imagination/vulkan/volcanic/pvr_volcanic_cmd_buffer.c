@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 
 #include "hwdef/pvr_hw_utils.h"
@@ -471,9 +472,49 @@ pvr_volcanic_cmd_upload(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                           addr_out);
 }
 
+/* PVR_VOLCANIC_JOBLOG: when a command buffer that carried a logged render
+ * is reset or destroyed, one line with the time (CLOCK_MONOTONIC, the
+ * kernel log's clock) and the device address ranges it frees: a range
+ * freed before its render's fragment job is done shows up next to a
+ * reset's time. Test only.
+ */
+static void pvr_volcanic_joblog_free(const struct pvr_volcanic_cmd_buffer *cmd_buffer)
+{
+   if (!cmd_buffer->joblog_logged)
+      return;
+
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   unsigned subs = 0U, bos = 0U;
+   list_for_each_entry (struct pvr_suballoc_bo, s, &cmd_buffer->suballoc_bo_list, link)
+      subs++;
+   list_for_each_entry (struct pvr_bo, b, &cmd_buffer->bo_list, link)
+      bos++;
+
+   flockfile(stderr);
+   fprintf(stderr, "PVR_JOBLOG_FREE t=%lld.%06ld cb=%p subs=%u bos=%u ranges=",
+           (long long)ts.tv_sec, ts.tv_nsec / 1000L, (const void *)cmd_buffer,
+           subs, bos);
+   unsigned i = 0U;
+   list_for_each_entry (struct pvr_suballoc_bo, s, &cmd_buffer->suballoc_bo_list, link) {
+      if (i++ < 64U)
+         fprintf(stderr, "%s%" PRIx64 "+%x", i > 1U ? "," : "", s->dev_addr.addr, s->size);
+   }
+   list_for_each_entry (struct pvr_bo, b, &cmd_buffer->bo_list, link) {
+      if (i++ < 80U)
+         fprintf(stderr, "%s%" PRIx64 "+%" PRIx64, i > 1U ? "," : "",
+                 b->vma->dev_addr.addr, b->vma->size);
+   }
+   fputc('\n', stderr);
+   funlockfile(stderr);
+}
+
 void pvr_volcanic_cmd_buffer_reset_state(
    struct pvr_volcanic_cmd_buffer *cmd_buffer)
 {
+   pvr_volcanic_joblog_free(cmd_buffer);
+   cmd_buffer->joblog_logged = false;
+
    list_for_each_entry_safe (struct pvr_volcanic_sub_cmd,
                              sub_cmd,
                              &cmd_buffer->sub_cmds,
@@ -793,6 +834,7 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
    }
 
    sub_cmd->type = type;
+   sub_cmd->joblog_cb = cmd_buffer;
    sub_cmd->transfer_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->indirect_draws = UTIL_DYNARRAY_INIT;
    if (type == PVR_SUB_CMD_TYPE_COMPUTE) {
@@ -3309,6 +3351,8 @@ static void pvr_volcanic_setup_spm_scratch(
    }
    list_addtail(&bo->link, &cmd_buffer->bo_list);
    const pvr_dev_addr_t addr = bo->vma->dev_addr;
+   sub_cmd->spm_scratch_addr = addr.addr;
+   sub_cmd->spm_scratch_size = size;
 
    const struct pvr_volcanic_pbe_info pbe = {
       .surface_addr = addr,
@@ -3487,6 +3531,7 @@ static void pvr_volcanic_setup_color_eot(
    }
    if (color0_iview)
       sub_cmd->color_format = color0_iview->vk.format;
+   sub_cmd->joblog_color0_view = color0_iview;
 
    pvr_volcanic_pack_pbe_state_words(&pbe_info, sub_cmd->pbe_state_words);
    pvr_volcanic_pack_pbe_reg_words(&pbe_info, sub_cmd->pbe_reg_words);
@@ -3495,6 +3540,7 @@ static void pvr_volcanic_setup_color_eot(
    unsigned emits = 1U;
    memcpy(state_words[0], sub_cmd->pbe_state_words, sizeof(state_words[0]));
    memset(sub_cmd->resolve_pbe_reg_words, 0, sizeof(sub_cmd->resolve_pbe_reg_words));
+   memset(sub_cmd->resolve_pbe_state_words, 0, sizeof(sub_cmd->resolve_pbe_state_words));
    if (resolve && store) {
       struct pvr_volcanic_pbe_info resolve_info = { 0 };
       pvr_volcanic_fill_pbe_info(sub_cmd, resolve, &resolve_info);
@@ -3502,6 +3548,7 @@ static void pvr_volcanic_setup_color_eot(
       resolve_info.mrt_index = 1U;
       pvr_volcanic_pack_pbe_state_words(&resolve_info, state_words[1]);
       pvr_volcanic_pack_pbe_reg_words(&resolve_info, sub_cmd->resolve_pbe_reg_words);
+      memcpy(sub_cmd->resolve_pbe_state_words, state_words[1], sizeof(state_words[1]));
       emits = 2U;
    }
 

@@ -565,6 +565,14 @@ struct pvr_volcanic_sub_cmd {
     * without one.
     */
    uint64_t resolve_pbe_reg_words[3];
+   /* State words of the resolve emit (in the end-of-tile program), and the
+    * partial render's scratch buffer, for PVR_VOLCANIC_JOBLOG.
+    */
+   uint32_t resolve_pbe_state_words[3];
+   uint64_t spm_scratch_addr;
+   uint64_t spm_scratch_size;
+   const struct pvr_image_view *joblog_color0_view;
+   struct pvr_volcanic_cmd_buffer *joblog_cb;
    uint64_t pds_bgnd[3];
    uint64_t spm_bgnd[3];
    bool spm_color_store;
@@ -661,6 +669,10 @@ struct pvr_volcanic_cmd_buffer {
    struct list_head sub_cmds;
    struct list_head bo_list;
    struct list_head suballoc_bo_list;
+   /* PVR_VOLCANIC_JOBLOG: a logged render was submitted from this command
+    * buffer, so its reset logs what it frees.
+    */
+   bool joblog_logged;
    struct pvr_volcanic_upload_chunk shared_regs_upload;
    struct pvr_volcanic_upload_chunk shared_pds_upload;
    struct pvr_volcanic_upload_chunk general_uncached_upload;
