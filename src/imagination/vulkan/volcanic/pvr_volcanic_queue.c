@@ -672,7 +672,15 @@ pack_ds_zls(const struct pvr_device_info *dev_info,
 
    const struct pvr_image *image = pvr_image_view_get_image(view);
    const struct pvr_image_plane *plane = pvr_single_plane_const(image);
-   if (image->vk.format != view->vk.format || image->memlayout != PVR_MEMLAYOUT_LINEAR ||
+   /* A twiddled plane only comes from the test switch
+    * PVR_VOLCANIC_DS_TWIDDLE (multisampled, one level, one layer): CP4A
+    * SetupZLSState then sets word 0 bit 22 with the exact log2 of the
+    * padded axes and leaves the pitch word 0.
+    */
+   const bool twiddled = image->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
+                         image->vk.samples > VK_SAMPLE_COUNT_1_BIT;
+   if (image->vk.format != view->vk.format ||
+       (image->memlayout != PVR_MEMLAYOUT_LINEAR && !twiddled) ||
        image->vk.samples != sub->rt_dataset->samples)
       return false;
    const VkImageSubresource resource = {
@@ -731,7 +739,8 @@ pack_ds_zls(const struct pvr_device_info *dev_info,
       .size_y_log2 = util_logbase2(plane->physical_extent.height),
       .min_x = area->offset.x, .max_x = x_end,
       .min_y = area->offset.y, .max_y = y_end,
-      .stride_pixels = layout.rowPitch / f->bytes_px,
+      .twiddled = twiddled,
+      .stride_pixels = twiddled ? 0U : layout.rowPitch / f->bytes_px,
    };
    uint32_t ctl;
    pvr_volcanic_pack_cr_zls_v2(&info, &ctl, frag->zls_words);

@@ -38,6 +38,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_image.h"
@@ -56,6 +57,18 @@ static void pvr_image_init_memlayout(struct pvr_device *device,
       if (image->vk.wsi_legacy_scanout ||
           vk_format_get_ycbcr_info(image->vk.format))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
+      /* Test only (r7diag): PVR_VOLCANIC_DS_TWIDDLE=1 lays out a
+       * multisampled single-level 2D depth/stencil image twiddled with
+       * power-of-two axes, as CP4A's ImageCreate does every OPTIMAL image.
+       */
+      else if (device->pdevice->dev_info.ident.arch ==
+                  PVR_DEVICE_ARCH_VOLCANIC &&
+               image->vk.image_type == VK_IMAGE_TYPE_2D &&
+               image->vk.samples > VK_SAMPLE_COUNT_1_BIT &&
+               image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
+               vk_format_is_depth_or_stencil(image->vk.format) &&
+               debug_get_bool_option("PVR_VOLCANIC_DS_TWIDDLE", false))
+         image->memlayout = PVR_MEMLAYOUT_TWIDDLED;
       else if (device->pdevice->dev_info.ident.arch ==
                PVR_DEVICE_ARCH_VOLCANIC &&
                (image->vk.image_type == VK_IMAGE_TYPE_1D ||
