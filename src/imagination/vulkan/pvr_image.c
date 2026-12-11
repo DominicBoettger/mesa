@@ -158,10 +158,34 @@ static void pvr_image_init_physical_extent(struct pvr_image *image,
    }
 }
 
+/* Test only (r7diag-7): PVR_VOLCANIC_DS_PAD=N (a power of two, 2 to 256)
+ * gives a linear multisampled single-level 2D depth/stencil plane a row
+ * count that is a multiple of N, so that a store of whole tiles past the
+ * last row stays inside the image. 0 (unset): no padding.
+ */
+static uint32_t pvr_image_ds_row_pad(const struct pvr_image *image)
+{
+   const struct pvr_device *device =
+      container_of(image->vk.base.device, struct pvr_device, vk);
+   const uint64_t pad = debug_get_num_option("PVR_VOLCANIC_DS_PAD", 0);
+
+   if (device->pdevice->dev_info.ident.arch != PVR_DEVICE_ARCH_VOLCANIC ||
+       image->memlayout != PVR_MEMLAYOUT_LINEAR ||
+       image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.samples == VK_SAMPLE_COUNT_1_BIT ||
+       image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
+       !vk_format_is_depth_or_stencil(image->vk.format) || pad < 2 ||
+       pad > 256 || !util_is_power_of_two_nonzero64(pad))
+      return 1;
+
+   return (uint32_t)pad;
+}
+
 static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
 {
    struct pvr_image_plane *plane = &image->planes[i];
    VkFormat plane_format = vk_format_get_plane_format(image->vk.format, i);
+   const uint32_t ds_row_pad = pvr_image_ds_row_pad(image);
 
    const uint32_t extent_alignment =
       image->vk.image_type == VK_IMAGE_TYPE_3D ? 4 : 1;
@@ -177,7 +201,8 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
       struct pvr_mip_level *mip_level = &plane->mip_levels[i];
 
       mip_level->pitch = cpp * align(extent.width, extent_alignment);
-      mip_level->height_pitch = align(extent.height, extent_alignment);
+      mip_level->height_pitch =
+         align(align(extent.height, extent_alignment), ds_row_pad);
       mip_level->size = image->vk.samples * mip_level->pitch *
                         mip_level->height_pitch *
                         align(extent.depth, extent_alignment);
