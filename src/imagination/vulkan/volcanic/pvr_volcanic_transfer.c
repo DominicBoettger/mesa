@@ -409,8 +409,9 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
 /* A resolve the CPU path can do: a multisampled colour source and a
  * single-sampled destination of the same uncompressed format (the
  * valid-usage rules), the source in the linear layout multisampled images
- * have. Anything else is refused and named, for the first few, rather
- * than recorded to leave the destination unwritten.
+ * have. Anything else fails its submit, as a render with more than one
+ * colour attachment does, and is named for the first few, rather than
+ * leaving the destination unwritten.
  */
 static bool resolve_supported(struct pvr_device *device,
                               const struct pvr_image *src,
@@ -445,10 +446,6 @@ void PVR_PER_ARCH(CmdResolveImage2)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    if (!pResolveImageInfo || pResolveImageInfo->regionCount == 0U)
-      return;
-   VK_FROM_HANDLE(pvr_image, src, pResolveImageInfo->srcImage);
-   VK_FROM_HANDLE(pvr_image, dst, pResolveImageInfo->dstImage);
-   if (!resolve_supported(cmd_buffer->device, src, dst))
       return;
    for (uint32_t i = 0U; i < pResolveImageInfo->regionCount; i++) {
       struct pvr_volcanic_transfer_op *op =
@@ -1427,6 +1424,8 @@ static VkResult exec_resolve(const VkImageResolve2 *r,
    src_sub.aspectMask = dst_sub.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
    struct transfer_surface s, d;
    VkOffset3D so, doff;
+   /* Multisampled images are 2D (the valid-usage rules): z is 0 here. */
+   assert(src->image->vk.image_type == VK_IMAGE_TYPE_2D);
    if (samples < 2 || dst->image->vk.samples != 1 ||
        !image_surface(src, &src_sub, &s) || !image_surface(dst, &dst_sub, &d) ||
        s.twiddled || s.bytes != d.bytes || s.bytes > 16 || s.bw != 1 ||
@@ -1560,6 +1559,13 @@ pvr_volcanic_execute_transfer_op(struct pvr_device *device,
 {
    RANGO_PHASE(operation, TRANSFER_OPERATION, sub_cmd, op->kind,
                rango_pvr_span_begin ? rango_transfer_detail(op) : 0);
+   if (op->kind == PVR_VOLCANIC_TRANSFER_OP_RESOLVE_IMAGE) {
+      VK_FROM_HANDLE(pvr_image, src_image, op->src_image);
+      VK_FROM_HANDLE(pvr_image, dst_image, op->dst_image);
+      if (!resolve_supported(device, src_image, dst_image))
+         return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Volcanic resolve of an unsupported image pair");
+   }
    struct transfer_map src = { 0 }, dst = { 0 };
    RANGO_PHASE(map_src, TRANSFER_MAP_SOURCE, sub_cmd, op->kind, 0);
    VK_FROM_HANDLE(pvr_buffer, buffer, op->src_buffer);
