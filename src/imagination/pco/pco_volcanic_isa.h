@@ -116,7 +116,7 @@ enum pco_volcanic_sr {
    PCO_VOLCANIC_SR_LOCAL_MEM_BASE = 9,
    PCO_VOLCANIC_SR_SLOT_NUM = 11,
    PCO_VOLCANIC_SR_INST_NUM = 14, /* 0..127 on 128-wide Volcanic */
-   PCO_VOLCANIC_SR_TASK_OFFSET = 16,
+   PCO_VOLCANIC_SR_SAMP_NUM = 16, /* the sample number of a sample-rate task */
    PCO_VOLCANIC_SR_TILE_LD0 = 17,
    PCO_VOLCANIC_SR_TILE_ST0 = 21,
    PCO_VOLCANIC_SR_PIX_X = 33,
@@ -133,14 +133,6 @@ enum pco_volcanic_sr {
    PCO_VOLCANIC_SR_CLUSTER_NUM = 58,
    PCO_VOLCANIC_SR_UNDEF = 61,
 };
-
-/* The sample number of a fragment task that runs once per sample, which
- * load_sample_id reads. Its register is not known for Laguna yet; the
- * msaa-12 device run (PVR_VOLCANIC_SAMP_NUM_SR) finds it. Until it is
- * defined here load_sample_id does not encode, so every program that reads
- * it, the per-sample background load among them, fails to compile.
- */
-/* #define PCO_VOLCANIC_SR_SAMP_NUM <register index> */
 
 /* ---- ISA_CTRL (0x1c) ---- */
 

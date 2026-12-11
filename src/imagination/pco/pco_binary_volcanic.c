@@ -3844,11 +3844,9 @@ static bool vmap_sr(unsigned pco_sr, uint16_t *volcanic_sr_out)
    case PCO_SR_TILE_Y_P:
       *volcanic_sr_out = PCO_VOLCANIC_SR_PIX_Y;
       return true;
-#ifdef PCO_VOLCANIC_SR_SAMP_NUM
    case PCO_SR_SAMP_NUM:
       *volcanic_sr_out = PCO_VOLCANIC_SR_SAMP_NUM;
       return true;
-#endif
    default:
       return false;
    }

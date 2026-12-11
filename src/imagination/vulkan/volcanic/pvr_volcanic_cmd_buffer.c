@@ -3134,9 +3134,7 @@ static unsigned pvr_volcanic_ms_load_variant(unsigned bytes, bool raw)
 }
 
 /* The compiled per-sample background load for this layout, compiled and
- * uploaded on first use. On failure the command buffer's status says why;
- * a program that reads the sample number does not encode while the sample
- * number's register is not known (PCO_VOLCANIC_SR_SAMP_NUM).
+ * uploaded on first use. On failure the command buffer's status says why.
  */
 static bool
 pvr_volcanic_get_ms_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
