@@ -2721,12 +2721,19 @@ static uint32_t pvr_volcanic_ta_cullmode(VkCullModeFlags cull_mode,
 }
 
 /* One PBE emit per state-word triple: emit e loads its triple into slots
- * 3e..3e+2 and writes the tile through the PBE words of colour attachment
- * e (STATE_WORD2.mrt_index = e, as stock and Rogue number their emits). Only the last
- * emit frees the pixel partition (EMITPIX.FREEP, wr_mode 3) and marks the
- * tile done; the emits before it are plain EMITPIX (wr_mode 2), as stock's
- * EOTInsertEmit (libusc) and Rogue's EOT (pvr_usc.c) do. A FREEP before the
- * last emit lets the next emit read a freed partition: the 3D locks up.
+ * sl0..sl2 and writes the tile through the PBE words of colour attachment
+ * e (STATE_WORD2.mrt_index = e, as stock and Rogue number their emits). Every
+ * emit reuses sl0..sl2: the DXT-48-1536 has only the slot registers sl0..sl3
+ * (sl4 and up do not exist, see vemit_alloc_slot); before the next emit's
+ * CTRL.LIMM overwrites them, a CTRL.NOP waits the previous EMITPIX's D0
+ * fence, as CTRL.END waits it before the end. (A resolve's second emit
+ * loaded into sl3..sl5 read whatever the missing sl4/sl5 returned: right
+ * while the render ran alone, a write to 0xfffffffffff0 while another render
+ * was still in the 3D.) Only the last emit frees the pixel partition
+ * (EMITPIX.FREEP, wr_mode 3) and marks the tile done; the emits before it
+ * are plain EMITPIX (wr_mode 2), as stock's EOTInsertEmit (libusc) and
+ * Rogue's EOT (pvr_usc.c) do. A FREEP before the last emit lets the next
+ * emit read a freed partition: the 3D locks up.
  */
 static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[3],
                                                   unsigned emits,
@@ -2760,6 +2767,15 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[
 
    for (unsigned e = 0U; e < emits; e++) {
    const bool last = e + 1U == emits;
+   if (e > 0U) {
+      /* CTRL.NOP fw=1: the previous EMITPIX has read sl0..sl2. */
+      len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+         .op = PCO_VOLCANIC_CTRL_NOP,
+         .fence_wait = 1U,
+      }, w);
+      assert(len == 1U && n + len <= 32U);
+      out[n++] = w[0];
+   }
    /* Inline CTRL.LIMM sl0..sl2 <- PBE STATE_WORD0..2 (3 consecutive SLOT regs;
     * 2-dw CTRL.LIMM requires bcc=1 / W1[10]=1 on Volcanic silicon).
     */
@@ -2767,12 +2783,12 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[
       len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
          .op = PCO_VOLCANIC_CTRL_LIMM,
          .bcc = 1U,
-         .dst = 3U * e + s,
+         .dst = s,
          .imm = state_words[e][s],
          .min_words = 2U,
       }, w);
-      /* Slots 4 and up take a third word for the destination. */
-      assert(len == (3U * e + s < 4U ? 2U : 3U) && n + len <= 32U);
+      /* sl0..sl3 take the 2-word form. */
+      assert(len == 2U && n + len <= 32U);
       memcpy(&out[n], w, len * sizeof(uint32_t));
       n += len;
    }
@@ -2790,7 +2806,7 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[
    }
 
    /* ISA_PSB_WR wr_mode=3 (EMITPIX.FREEP) on the last emit, wr_mode=2
-    * (EMITPIX) before it; src0=sl(3e), pout0, cc=ALWAYS, sf=D0
+    * (EMITPIX) before it; src0=sl0, pout0, cc=ALWAYS, sf=D0
     * (PCO_VOLCANIC_SF_1), fset=1, emit_tile_done (W1[29]) on the last emit.
     * CTRL.END waits on that D0 fence before releasing the pixel partition.
     */
@@ -2806,7 +2822,7 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[
       .fmt_src0 = last && eot_shipping_fmt2 ? 2U : 0U,
       .fmt_src1 = last && eot_shipping_fmt2 ? 2U : 0U,
       .write_mask = last && eot_shipping_fmt2 ? 1U : 0U,
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 3U * e),
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0U),
       .src1 = pco_vreg_none(),
       .pout = 0U,
    }, w);
