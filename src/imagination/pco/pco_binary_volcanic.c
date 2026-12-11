@@ -11,6 +11,8 @@
  *        backend emitter for DXT-48-1536 and CXTP-48-1536 targets.
  */
 
+#include <stdlib.h>
+
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
@@ -3844,6 +3846,20 @@ static bool vmap_sr(unsigned pco_sr, uint16_t *volcanic_sr_out)
    case PCO_SR_TILE_Y_P:
       *volcanic_sr_out = PCO_VOLCANIC_SR_PIX_Y;
       return true;
+   case PCO_SR_SAMP_NUM: {
+      /* TEST ONLY (msaa-12, not for landing): the Volcanic register of the
+       * sample number is not known. PVR_VOLCANIC_SAMP_NUM_SR=<n> reads
+       * sr<n> for load_sample_id so a device run can find it; unset, the
+       * sample number stays unencodable as before.
+       */
+      const char *env = getenv("PVR_VOLCANIC_SAMP_NUM_SR");
+      char *end = NULL;
+      const long sr = env ? strtol(env, &end, 10) : -1;
+      if (!env || end == env || *end || sr < 0 || sr > 63)
+         return false;
+      *volcanic_sr_out = (uint16_t)sr;
+      return true;
+   }
    default:
       return false;
    }
