@@ -29,6 +29,7 @@
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/texcompress_etc.h"
+#include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -402,6 +403,62 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
       op->dst_image = pBlitImageInfo->dstImage;
       op->blit_region = pBlitImageInfo->pRegions[i];
       op->blit_filter = pBlitImageInfo->filter;
+   }
+}
+
+/* A resolve the CPU path can do: a multisampled colour source and a
+ * single-sampled destination of the same uncompressed format (the
+ * valid-usage rules), the source in the linear layout multisampled images
+ * have. Anything else is refused and named, for the first few, rather
+ * than recorded to leave the destination unwritten.
+ */
+static bool resolve_supported(struct pvr_device *device,
+                              const struct pvr_image *src,
+                              const struct pvr_image *dst)
+{
+   const enum pipe_format pf = vk_format_to_pipe_format(src->vk.format);
+   if (src->vk.samples > VK_SAMPLE_COUNT_1_BIT &&
+       dst->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+       src->vk.format == dst->vk.format &&
+       src->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+       src->memlayout == PVR_MEMLAYOUT_LINEAR && pf != PIPE_FORMAT_NONE &&
+       !util_format_is_compressed(pf) &&
+       vk_format_get_blocksize(src->vk.format) <= 16U)
+      return true;
+
+   if (p_atomic_inc_return(&device->volcanic_resolve_refusal_logged) <= 4U) {
+      mesa_logw("pvr: Volcanic cannot resolve this image pair, resolve "
+                "refused: src %s samples=%u memlayout=%u, dst %s samples=%u",
+                vk_Format_to_str(src->vk.format), (unsigned)src->vk.samples,
+                (unsigned)src->memlayout, vk_Format_to_str(dst->vk.format),
+                (unsigned)dst->vk.samples);
+   }
+   return false;
+}
+
+/* Stock resolves through RGXTQPrepare -> TQ_Blit -> TQ_SetupBlitMSAA, a
+ * TDM job per region. Until that runs here, the CPU path resolves at
+ * submit time (exec_resolve).
+ */
+void PVR_PER_ARCH(CmdResolveImage2)(VkCommandBuffer commandBuffer,
+                                    const VkResolveImageInfo2 *pResolveImageInfo)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pResolveImageInfo || pResolveImageInfo->regionCount == 0U)
+      return;
+   VK_FROM_HANDLE(pvr_image, src, pResolveImageInfo->srcImage);
+   VK_FROM_HANDLE(pvr_image, dst, pResolveImageInfo->dstImage);
+   if (!resolve_supported(cmd_buffer->device, src, dst))
+      return;
+   for (uint32_t i = 0U; i < pResolveImageInfo->regionCount; i++) {
+      struct pvr_volcanic_transfer_op *op =
+         pvr_volcanic_transfer_op_begin(cmd_buffer);
+      if (!op)
+         return;
+      op->kind = PVR_VOLCANIC_TRANSFER_OP_RESOLVE_IMAGE;
+      op->src_image = pResolveImageInfo->srcImage;
+      op->dst_image = pResolveImageInfo->dstImage;
+      op->resolve_region = pResolveImageInfo->pRegions[i];
    }
 }
 
@@ -1351,6 +1408,68 @@ static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
    return VK_SUCCESS;
 }
 
+/* A multisampled image holds the samples of a pixel next to each other:
+ * sample s of pixel (x, y) is element (y * row + x) * samples + s, where
+ * row is the row pitch in elements of one sample plane (measured on the
+ * device, msaa-7 and r7diag-1; lavapipe differs). Each destination texel
+ * is the mean of its samples, taken through util_format so that sRGB is
+ * averaged in linear; an integer format takes sample 0, as the spec
+ * allows.
+ */
+static VkResult exec_resolve(const VkImageResolve2 *r,
+                             const struct transfer_map *src,
+                             const struct transfer_map *dst)
+{
+   const unsigned samples = src->image->vk.samples;
+   const enum pipe_format pf = vk_format_to_pipe_format(src->image->vk.format);
+   VkImageSubresourceLayers src_sub = r->srcSubresource;
+   VkImageSubresourceLayers dst_sub = r->dstSubresource;
+   src_sub.aspectMask = dst_sub.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+   struct transfer_surface s, d;
+   VkOffset3D so, doff;
+   if (samples < 2 || dst->image->vk.samples != 1 ||
+       !image_surface(src, &src_sub, &s) || !image_surface(dst, &dst_sub, &d) ||
+       s.twiddled || s.bytes != d.bytes || s.bytes > 16 || s.bw != 1 ||
+       s.bh != 1 || !copy_origin(&s, r->srcOffset, r->extent, &so) ||
+       !copy_origin(&d, r->dstOffset, r->extent, &doff) ||
+       s.layers != d.layers)
+      return VK_ERROR_UNKNOWN;
+
+   /* The whole sample-interleaved level: samples planes of sample_pitch. */
+   const uint64_t row = s.row_pitch / s.bytes;
+   const bool integer = util_format_is_pure_integer(pf);
+   for (uint32_t l = 0; l < s.layers; l++) {
+      for (uint32_t z = 0; z < r->extent.depth; z++) {
+         const uint8_t *plane = s.base + l * s.layer_pitch +
+                                (uint64_t)(so.z + z) * s.depth_pitch * samples;
+         for (uint32_t y = 0; y < r->extent.height; y++) {
+            for (uint32_t x = 0; x < r->extent.width; x++) {
+               const uint64_t element =
+                  ((uint64_t)(so.y + y) * row + so.x + x) * samples;
+               const uint8_t *texel = plane + element * s.bytes;
+               uint8_t *out =
+                  surface_ptr(&d, l, doff.z + z, doff.y + y, doff.x + x);
+               if (integer) {
+                  memcpy(out, texel, s.bytes);
+                  continue;
+               }
+               float sum[4] = { 0 };
+               for (unsigned i = 0; i < samples; i++) {
+                  float rgba[4];
+                  util_format_unpack_rgba(pf, rgba, texel + i * s.bytes, 1);
+                  for (unsigned c = 0; c < 4; c++)
+                     sum[c] += rgba[c];
+               }
+               for (unsigned c = 0; c < 4; c++)
+                  sum[c] /= (float)samples;
+               util_format_pack_rgba(pf, out, sum, 1);
+            }
+         }
+      }
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
                            const struct transfer_map *src,
                            const struct transfer_map *dst)
@@ -1386,6 +1505,8 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
       break;
    case PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE:
       return exec_blit(&op->blit_region, op->blit_filter, src, dst);
+   case PVR_VOLCANIC_TRANSFER_OP_RESOLVE_IMAGE:
+      return exec_resolve(&op->resolve_region, src, dst);
    }
    return VK_SUCCESS;
 }
@@ -1418,6 +1539,10 @@ rango_transfer_detail(const struct pvr_volcanic_transfer_op *op)
       height = dy < 0 ? -dy : dy;
       break;
    }
+   case PVR_VOLCANIC_TRANSFER_OP_RESOLVE_IMAGE:
+      width = op->resolve_region.extent.width;
+      height = op->resolve_region.extent.height;
+      break;
    case PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE: {
       VK_FROM_HANDLE(pvr_image, image, op->dst_image);
       width = image->vk.extent.width;

@@ -471,6 +471,7 @@ enum pvr_volcanic_transfer_op_kind {
    PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER,
    PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER,
    PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE,
+   PVR_VOLCANIC_TRANSFER_OP_RESOLVE_IMAGE,
 };
 
 
@@ -508,6 +509,7 @@ struct pvr_volcanic_transfer_op {
    void *update_data;
    VkImageBlit2 blit_region;
    VkFilter blit_filter;
+   VkImageResolve2 resolve_region;
 };
 
 struct pvr_volcanic_sub_cmd {
