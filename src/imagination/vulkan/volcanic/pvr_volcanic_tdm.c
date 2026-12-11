@@ -126,6 +126,20 @@ static bool pvr_tdm_raw_format(uint32_t bytes,
    }
 }
 
+/* A base address the TDM path derives from a region's origin: a stride
+ * texture's (a copy's source) or a linear PBE surface's (a buffer
+ * destination). Rogue's TEXSTATE and PBESTATE addresses are in 32-bit
+ * units. Volcanic's fields take bytes, but on the device the TDM copies
+ * have only been seen right from 4-byte aligned bases, and glyph atlas
+ * uploads (1-byte texels at odd origins, so unaligned bases) came out
+ * missing. The TDM path takes a base 4-byte aligned, and aligned to the
+ * texel for 8- and 16-byte texels; other regions go the CPU path.
+ */
+static bool pvr_tdm_base_aligned(uint64_t addr, uint32_t bytes)
+{
+   return addr % MAX2(4U, MIN2(bytes, 16U)) == 0U;
+}
+
 static bool
 pvr_tdm_track_upload(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                      VkResult result,
@@ -559,8 +573,7 @@ bool pvr_volcanic_tdm_record_buffer_to_image(
 
    const pvr_dev_addr_t tex_addr =
       PVR_DEV_ADDR(buffer->dev_addr.addr + layer_offset - origin_bytes);
-   /* Texel-aligned base, as for any stride texture. */
-   if (tex_addr.addr % MIN2(bytes, 16U))
+   if (!pvr_tdm_base_aligned(tex_addr.addr, bytes))
       return false;
 
    struct pvr_volcanic_tex_image_info tex_info = {
@@ -673,7 +686,7 @@ bool pvr_volcanic_tdm_record_image_to_buffer(
 
    const pvr_dev_addr_t surface_addr = PVR_DEV_ADDR(
       buffer->dev_addr.addr + region->bufferOffset - origin_bytes);
-   if (surface_addr.addr % MIN2(bytes, 16U))
+   if (!pvr_tdm_base_aligned(surface_addr.addr, bytes))
       return false;
 
    uint64_t image_words[4];
@@ -752,7 +765,7 @@ bool pvr_volcanic_tdm_record_image_to_image(
                             (int64_t)src_bytes;
       const uint64_t base = src->dev_addr.addr + layout.offset;
       if (row_texels > 0x8000U || (shift > 0 && base < (uint64_t)shift) ||
-          (base - shift) % MIN2(src_bytes, 16U))
+          !pvr_tdm_base_aligned(base - shift, src_bytes))
          return false;
       const struct pvr_volcanic_tex_image_info info = {
          .width = x1,
