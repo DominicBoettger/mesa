@@ -716,6 +716,10 @@ pack_ds_zls(const struct pvr_device_info *dev_info,
        y_end > MIN2(view->vk.extent.height, UINT16_MAX) ||
        !layout.rowPitch || layout.rowPitch % f->bytes_px ||
        layout.rowPitch / f->bytes_px > UINT16_MAX ||
+       /* The ZLS rounds the row pitch up to 8 pixels (pvr_image.c). An
+        * image laid out with a smaller pitch (an explicit DRM modifier
+        * layout) would be stored past its rows. */
+       (layout.rowPitch / f->bytes_px) % 8 ||
        !layout.arrayPitch || layout.arrayPitch > UINT32_MAX)
       return false;
 
