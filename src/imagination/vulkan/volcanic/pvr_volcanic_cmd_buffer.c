@@ -2862,10 +2862,10 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    unsigned len;
 
    if (per_sample) {
-      /* A program that runs once per sample (4x, as stock's 4X SPM load
-       * program) first forms the sample's lookup word in r2: a BIT with
-       * the 16-bit LUT 0xcccc over sc31 and sr16. The sample below reads it
-       * with its sample-index flag.
+      /* A program that runs once per sample (2x or 4x: stock's 2X and 4X
+       * SPM load programs have the same code) first forms the sample's
+       * lookup word in r2: a BIT with the 16-bit LUT 0xcccc over sc31 and
+       * sr16. The sample below reads it with its sample-index flag.
        */
       len = pco_volcanic_encode_bit(&(struct pco_volcanic_bit){
          .cc = PCO_VOLCANIC_CC_EXEC_MASK,
@@ -3285,7 +3285,7 @@ fail:
  * stores every sample of the tile raw (the output registers, whatever the
  * attachment's format: one to four dwords per sample, the output registers
  * the format's accumulator takes) into a twiddled scratch surface, and its
- * background object reads them back, once per sample for 4x.
+ * background object reads them back, once per sample when multisampled.
  */
 static void pvr_volcanic_setup_spm_scratch(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -3360,11 +3360,11 @@ static void pvr_volcanic_setup_spm_scratch(
                                   : VOLCANIC_TEXSTATE_FORMAT_U32,
       .textype = VOLCANIC_TEXSTATE_TEXTYPE_2D,
       .num_mip_levels = 1U,
-      .smpcnt = samples == VK_SAMPLE_COUNT_4_BIT ? VOLCANIC_TEXSTATE_SMPCNT_4X
-                                                 : VOLCANIC_TEXSTATE_SMPCNT_1X,
+      .smpcnt = pvr_volcanic_smpcnt_from_samples(samples),
       .texaddr = addr,
    };
-   assert(samples == VK_SAMPLE_COUNT_1_BIT || samples == VK_SAMPLE_COUNT_4_BIT);
+   assert(samples == VK_SAMPLE_COUNT_1_BIT || samples == VK_SAMPLE_COUNT_2_BIT ||
+          samples == VK_SAMPLE_COUNT_4_BIT);
    uint64_t image_words[4] = { 0 };
    pvr_volcanic_pack_tex_image_words(&tex, image_words);
 
@@ -3373,7 +3373,7 @@ static void pvr_volcanic_setup_spm_scratch(
    uint32_t usc_dwords;
    uint32_t blob[9];
    pvr_volcanic_upload_bgnd_load(cmd_buffer, image_words, dwords * 4U, true,
-                                 samples == VK_SAMPLE_COUNT_4_BIT,
+                                 samples != VK_SAMPLE_COUNT_1_BIT,
                                  sub_cmd->spm_bgnd, &tex_addr, usc_words,
                                  &usc_dwords, blob);
 }
@@ -3716,7 +3716,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
     * colour format stores the tile's output registers raw into a scratch
     * buffer and reloads them, as stock does for every format and sample
     * count (CreateSPMScratchBuffer, SetupNextPBEStateForSPM) and Rogue
-    * does; for 4x every sample. The scratch keeps as many dwords per
+    * does; multisampled, every sample. The scratch keeps as many dwords per
     * sample as the accumulator takes output registers (pout_dwords): one
     * up to four bytes (R8, RG8, R16F, RGB8, RGBA8), two up to eight (sRGB
     * and the 16-bit float formats), three or four beyond. Laguna refuses a colour render without the partial-render
@@ -3746,10 +3746,11 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    sub_cmd->spm_scratch =
       spm_base && !spm_direct &&
       (sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT ||
+       sub_cmd->samples == VK_SAMPLE_COUNT_2_BIT ||
        sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT) &&
       spm_dwords >= 1U && spm_dwords <= 4U;
-   /* A 4x load runs once per sample and reads that sample. */
-   const bool per_sample = sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT;
+   /* A multisampled load runs once per sample and reads that sample. */
+   const bool per_sample = sub_cmd->samples != VK_SAMPLE_COUNT_1_BIT;
    /* DONT_CARE permits loading the existing contents. Use a valid normal
     * bank too, so both banks can run with the background tag enabled.
     */
