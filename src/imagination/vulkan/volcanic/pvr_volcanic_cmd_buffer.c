@@ -2853,9 +2853,11 @@ uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t (*state_words)[3],
    return n;
 }
 
-uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
-                                          bool per_sample,
-                                          uint32_t out[static 32])
+static uint32_t pvr_volcanic_build_pixel_load_usc(unsigned bytes,
+                                                 bool raw,
+                                                 bool per_sample,
+                                                 bool fetch_offset,
+                                                 uint32_t out[static 32])
 {
    uint32_t n = 0U;
    uint32_t w[4];
@@ -2911,6 +2913,37 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    memcpy(&out[n], w, len * sizeof(uint32_t));
    n += len;
 
+   if (fetch_offset) {
+      /* r0 += sh6: the packed fetch offset (y << 16) + x, added as one
+       * 32-bit integer. The pack above sets wait fence W0; this add waits
+       * on it and sets W1, which the sample waits on (the shipping
+       * compiler's alternation for a producer with a distance-1 consumer).
+       */
+      len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_ALT,
+         .fence_wait = 1U,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SH, 6U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      }, w);
+      assert(len > 0U && n + len <= 32U);
+      memcpy(&out[n], w, len * sizeof(uint32_t));
+      n += len;
+   }
+
    const unsigned outputs = DIV_ROUND_UP(bytes, 4);
 
    /* A U32-vector view yields one accumulator word per sample channel.
@@ -2919,7 +2952,7 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    len = pco_volcanic_encode_smp(&(struct pco_volcanic_smp){
       .cc = PCO_VOLCANIC_CC_EXEC_MASK,
       .sf = PCO_VOLCANIC_SF_1,
-      .fence_wait = 1U,
+      .fence_wait = fetch_offset ? 2U : 1U,
       .fence_set = 0U,
       .dmn = 1U,
       .lodm = 1U,
@@ -3003,6 +3036,18 @@ uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    out[n++] = 0x8000031cU;
 
    return n;
+}
+
+uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
+                                          bool per_sample,
+                                          uint32_t out[static 32])
+{
+   return pvr_volcanic_build_pixel_load_usc(bytes, raw, per_sample, false, out);
+}
+
+uint32_t pvr_volcanic_build_tdm_copy_usc(unsigned bytes, uint32_t out[static 32])
+{
+   return pvr_volcanic_build_pixel_load_usc(bytes, true, false, true, out);
 }
 
 static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
